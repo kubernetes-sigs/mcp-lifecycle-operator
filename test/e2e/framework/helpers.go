@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
 	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	mcpcontroller "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller"
@@ -64,7 +65,8 @@ func ServerFromContext(ctx context.Context) *mcpv1beta1.MCPServer {
 
 // SetupMCPServer creates an MCPServer, optionally waits for it to become available,
 // and stores it in context. Pass waitForReady=true to block until the server reaches
-// Available=True before returning.
+// Available=True before returning. Creation is retried on transient API errors
+// (e.g. conversion-webhook restarts) to avoid flaking on short-lived outages.
 func SetupMCPServer(ctx context.Context, t *testing.T, cfg *envconf.Config, name string, waitForReady bool, opts ...MCPServerOption) context.Context {
 	t.Helper()
 	ns, ok := ctx.Value(NsKey).(string)
@@ -74,7 +76,13 @@ func SetupMCPServer(ctx context.Context, t *testing.T, cfg *envconf.Config, name
 	r := cfg.Client().Resources()
 
 	server := NewMCPServer(name, ns, opts...)
-	if err := r.Create(ctx, server); err != nil {
+	webhookRestartBackoff := retry.DefaultBackoff
+	webhookRestartBackoff.Steps = 8
+	webhookRestartBackoff.Duration = time.Second
+	webhookRestartBackoff.Factor = 1.5
+	if err := retry.OnError(webhookRestartBackoff, apierrors.IsInternalError, func() error {
+		return r.Create(ctx, server)
+	}); err != nil {
 		t.Fatalf("failed to create MCPServer: %v", err)
 	}
 	t.Logf("created MCPServer %s/%s", ns, server.Name)
@@ -586,7 +594,7 @@ func DumpDiagnostics(ctx context.Context, t *testing.T, cfg *envconf.Config, ns 
 	t.Log("=== DIAGNOSTICS DUMP (test failed) ===")
 	r := cfg.Client().Resources(ns)
 
-	var servers mcpv1alpha1.MCPServerList
+	var servers mcpv1.MCPServerList
 	if err := r.List(ctx, &servers); err == nil {
 		for _, s := range servers.Items {
 			t.Logf("MCPServer %s/%s generation=%d observedGeneration=%d",
