@@ -134,6 +134,8 @@ cover-clean: ## Remove cover.out and out/coverage.{txt,html} from test-cover.
 	rm -f $(COVER_PROFILE) $(COVER_PROFILE_E2ECOVERAGE) $(COVER_OUTPUT_DIR)/coverage.txt $(COVER_OUTPUT_DIR)/coverage.html
 
 KIND_CLUSTER ?= mcp-lifecycle-operator-test-e2e
+UPGRADE_KIND_CLUSTER ?= mcp-lifecycle-operator-upgrade
+UPGRADE_KUBECONFIG ?= $(LOCALBIN)/upgrade.kubeconfig
 CERT_MANAGER_VERSION ?= v1.17.2
 ENVOY_GATEWAY_VERSION ?= v1.9.0
 ISTIO_VERSION ?= 1.31.0
@@ -236,6 +238,22 @@ stop-cloud-provider-kind: ## Stop cloud-provider-kind if running.
 .PHONY: test-e2e
 test-e2e: ## Run the e2e tests (requires operator already deployed, see deploy-test-e2e).
 	go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 1h
+
+.PHONY: setup-test-upgrade
+setup-test-upgrade: ## Create a fresh dedicated Kind cluster with an isolated kubeconfig for upgrade tests.
+	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
+	@clusters="$$($(KIND) get clusters)"; \
+	if printf '%s\n' "$$clusters" | grep -Fxq '$(UPGRADE_KIND_CLUSTER)'; then \
+		echo "Upgrade tests require a fresh cluster. Remove '$(UPGRADE_KIND_CLUSTER)' or choose another UPGRADE_KIND_CLUSTER."; \
+		exit 1; \
+	fi
+	@mkdir -p "$(dir $(abspath $(UPGRADE_KUBECONFIG)))"
+	$(KIND) create cluster --name $(UPGRADE_KIND_CLUSTER) --kubeconfig "$(abspath $(UPGRADE_KUBECONFIG))"
+
+.PHONY: test-upgrade
+test-upgrade: setup-test-upgrade ## Run the opt-in disruptive upgrade suite against a fresh dedicated Kind cluster.
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" $(MAKE) deploy-certmanager KUBECTL='$(KUBECTL) --context=kind-$(UPGRADE_KIND_CLUSTER)'
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" KIND_CLUSTER=$(UPGRADE_KIND_CLUSTER) go test -tags=e2e ./test/e2e/upgrade/ -v -count=1 -timeout 1h
 
 .PHONY: test-e2e-networkpolicy
 test-e2e-networkpolicy: ## Run only the NetworkPolicy e2e tests (honors E2E_NETWORK_POLICY_POSTURE; requires a matching deploy).
