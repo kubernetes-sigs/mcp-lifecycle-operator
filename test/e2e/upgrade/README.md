@@ -45,3 +45,36 @@ go test -tags=e2e ./test/e2e/upgrade \
 Both invocations must use the same cluster, state location, and unique `UPGRADE_TEST_RUN_ID`. The state ConfigMap defaults to `default/mcp-upgrade-test-state`; override its location with `UPGRADE_TEST_STATE_NAMESPACE` and `UPGRADE_TEST_STATE_NAME`. The state namespace must exist, and the test identity needs permission to manage that ConfigMap and the test-owned workload namespace.
 
 The post profile fails if saved state is missing, incompatible, or belongs to another run. It does not create replacement workloads or capture a new baseline. Existing state is not overwritten, and a partially completed hook is not an automatic resume. If the post profile does not run, delete the disposable cluster to remove the retained fixtures and state. State is removed only after fixture cleanup succeeds.
+
+## Reuse in platform integration tests
+
+Choose the integration point that matches who owns the test lifecycle:
+
+1. **Run the complete scenario with platform installation mechanics.** Implement `disruptive.Installer` with `Base() disruptive.Operation` and `Disrupt() disruptive.Operation`, then register it at `disruptive.Platform`. The registry resolves `Explicit`, then `Platform`, then `Fallback`; the built-in installer is the fallback when none is registered. `RunSelected` runs the shared scenario for the selected profile:
+
+   ```go
+   func registerPlatformInstaller(installer disruptive.Installer) error {
+       return upgrade.RegisterInstaller(disruptive.Platform, installer)
+   }
+
+   func TestUpgrade(t *testing.T) {
+       upgrade.RunSelected(t, cfg, upgrade.ModeUpgrade)
+   }
+   ```
+
+   Register the platform installer before the test runs. Its `Base` and `Disrupt` operations provide the installation and upgrade actions; the reusable test owns the workload setup, availability checks, and post-upgrade assertions. `RunSelected` requires the matching profile label. See Profiles above for invocation and runtime requirements.
+
+2. **Use the pre/post-upgrade hooks.** Let the platform own installation and the upgrade itself. Invoke the `pre-upgrade` profile before the upgrade and `post-upgrade` afterward, as shown in [Profiles](#profiles). These hooks do not invoke an installer. They retain workloads and save/load their baseline between processes; both calls need the same unique run ID and state location. The platform must arrange cleanup if the post hook never runs.
+
+3. **Import features and build a custom test.** Import `github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/upgrade` and compose the exported builders with the platform's own features:
+
+   ```go
+   state := &upgrade.State{}
+   prepare := upgrade.PrepareFeature(namespace, state)
+   baseline := upgrade.BaselineFeature(state)(namespace)
+   post := upgrade.PostUpgradeFeature(state)
+   ```
+
+   Execute `prepare`, then `baseline`, then the platform upgrade, and finally `post`. Stop before the upgrade if preparation or the baseline transition fails. The caller owns namespace creation and cleanup. Use an environment whose filters do not skip these required features; profile mode labels select the complete hooks, not these individual builders.
+
+   The builders share a `*upgrade.State`, populated when features execute rather than when they are constructed. Separate-process tests can persist the completed baseline with `SaveState` and restore it with `LoadState`. For through-upgrade sampling, add `StableAvailabilityCheck(state)` to `disruptive.Suite.Tests.Continual`. A custom `disruptive.Suite` can combine these operations with other checks and owns its namespace lifecycle and native subtest scheduling.
