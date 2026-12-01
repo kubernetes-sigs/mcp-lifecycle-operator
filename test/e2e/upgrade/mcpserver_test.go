@@ -10,7 +10,7 @@ You may obtain a copy of the License at
     http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
+distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
@@ -23,33 +23,152 @@ import (
 	"errors"
 	"testing"
 
+	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
+	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/e2e-framework/klient/k8s"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 )
 
-func TestWaitForAPIWrite(t *testing.T) {
-	resource := schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}
-	for _, tc := range []struct {
-		name      string
-		firstErr  error
-		wantCalls int
-	}{
-		{"webhook startup", apierrors.NewInternalError(errors.New("webhook not listening")), 2},
-		{"update conflict", apierrors.NewConflict(resource, "probe", errors.New("changed")), 2},
-		{"forbidden", apierrors.NewForbidden(resource, "probe", errors.New("denied")), 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			calls := 0
-			err := waitForAPIWrite(t.Context(), func(context.Context) error {
-				calls++
-				if calls == 1 {
-					return tc.firstErr
-				}
-				return nil
-			})
-			if calls != tc.wantCalls || (err != nil) != (tc.wantCalls == 1) {
-				t.Fatalf("API write calls=%d, error=%v; want calls=%d", calls, err, tc.wantCalls)
-			}
-		})
+func TestCreateMCPServerRecoversPersistedCreate(t *testing.T) {
+	server := &mcpv1beta1.MCPServer{}
+	server.Name, server.Namespace = "server", "ns"
+	persisted := (*mcpv1beta1.MCPServer)(nil)
+	calls := 0
+	err := createMCPServerWith(t.Context(), server, func(_ context.Context, requested *mcpv1beta1.MCPServer) error {
+		calls++
+		if calls == 1 {
+			persisted = requested.DeepCopy()
+			persisted.Spec.Config.Path = "/mcp" // API-server CRD default.
+			return apierrors.NewTimeoutError("response lost after persistence", 1)
+		}
+		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}, requested.Name)
+	}, func(_ context.Context, _, _ string, out *mcpv1beta1.MCPServer) error {
+		*out = *persisted.DeepCopy()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if calls != 2 {
+		t.Fatalf("create calls=%d, want 2", calls)
+	}
+}
+
+func TestCreateMCPServerRejectsUnrelatedCollision(t *testing.T) {
+	server := &mcpv1beta1.MCPServer{}
+	server.Name, server.Namespace = "server", "ns"
+	unrelated := server.DeepCopy() // Even an identical spec is not proof of ownership.
+	err := createMCPServerWith(t.Context(), server, func(context.Context, *mcpv1beta1.MCPServer) error {
+		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}, server.Name)
+	}, func(_ context.Context, _, _ string, out *mcpv1beta1.MCPServer) error {
+		*out = *unrelated.DeepCopy()
+		return nil
+	})
+	if err == nil {
+		t.Fatal("unrelated same-name/same-spec object was accepted")
+	}
+}
+
+func TestCreateMCPServerReturnsReadbackError(t *testing.T) {
+	readErr := errors.New("API read failed")
+	server := &mcpv1beta1.MCPServer{}
+	server.Name, server.Namespace = "server", "ns"
+	err := createMCPServerWith(t.Context(), server, func(context.Context, *mcpv1beta1.MCPServer) error {
+		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}, server.Name)
+	}, func(context.Context, string, string, *mcpv1beta1.MCPServer) error { return readErr })
+	if !errors.Is(err, readErr) {
+		t.Fatalf("readback error was lost: %v", err)
+	}
+}
+
+type replicaTestClient struct {
+	server       mcpv1beta1.MCPServer
+	updateErrors []error
+	updates      int
+	gets         int
+	persistError bool
+}
+
+func (c *replicaTestClient) Get(_ context.Context, _, _ string, obj k8s.Object) error {
+	c.gets++
+	*obj.(*mcpv1beta1.MCPServer) = *c.server.DeepCopy()
+	return nil
+}
+
+func (c *replicaTestClient) Update(_ context.Context, obj k8s.Object, _ ...resources.UpdateOption) error {
+	c.updates++
+	server := obj.(*mcpv1beta1.MCPServer)
+	if len(c.updateErrors) > 0 {
+		err := c.updateErrors[0]
+		c.updateErrors = c.updateErrors[1:]
+		if c.persistError {
+			c.server = *server.DeepCopy()
+			c.server.Generation++
+		}
+		return err
+	}
+	c.server = *server.DeepCopy()
+	c.server.Generation++
+	return nil
+}
+
+func TestRequestReplicaTransitionRetriesConflict(t *testing.T) {
+	client := newReplicaTestClient(1)
+	client.updateErrors = []error{apierrors.NewConflict(schema.GroupResource{Resource: "mcpservers"}, "server", errors.New("conflict"))}
+	generation, err := requestReplicaTransition(t.Context(), client, replicaTestIDs(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation != 4 || client.gets != 2 || client.updates != 2 || *client.server.Spec.Runtime.Replicas != 2 || client.server.Generation != 5 {
+		t.Fatalf("generation=%d gets=%d updates=%d server=%+v", generation, client.gets, client.updates, client.server)
+	}
+}
+
+func TestRequestReplicaTransitionRetriesWebhookTimeout(t *testing.T) {
+	client := newReplicaTestClient(1)
+	client.updateErrors = []error{apierrors.NewTimeoutError("webhook temporarily unavailable", 1)}
+	generation, err := requestReplicaTransition(t.Context(), client, replicaTestIDs(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation != 4 || client.gets != 2 || client.updates != 2 || *client.server.Spec.Runtime.Replicas != 2 {
+		t.Fatalf("generation=%d gets=%d updates=%d server=%+v", generation, client.gets, client.updates, client.server)
+	}
+}
+
+func TestRequestReplicaTransitionRecoversPersistedTimeout(t *testing.T) {
+	client := newReplicaTestClient(1)
+	client.updateErrors = []error{apierrors.NewTimeoutError("response lost after persistence", 1)}
+	client.persistError = true
+	generation, err := requestReplicaTransition(t.Context(), client, replicaTestIDs(), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation != 4 || client.gets != 2 || client.updates != 1 || client.server.Generation != 5 || *client.server.Spec.Runtime.Replicas != 2 {
+		t.Fatalf("generation=%d gets=%d updates=%d server=%+v", generation, client.gets, client.updates, client.server)
+	}
+}
+
+func TestRequestReplicaTransitionRejectsStartingDesiredReplicas(t *testing.T) {
+	client := newReplicaTestClient(2)
+	if _, err := requestReplicaTransition(t.Context(), client, replicaTestIDs(), 2); err == nil {
+		t.Fatal("already desired replica count was accepted as a transition")
+	}
+	if client.updates != 0 {
+		t.Fatalf("updates=%d, want 0", client.updates)
+	}
+}
+
+func newReplicaTestClient(replicas int32) *replicaTestClient {
+	return &replicaTestClient{server: mcpv1beta1.MCPServer{
+		ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid", Generation: 4},
+		Spec:       mcpv1beta1.MCPServerSpec{Runtime: mcpv1beta1.RuntimeConfig{Replicas: &replicas}},
+	}}
+}
+
+func replicaTestIDs() framework.UpgradeResources {
+	return framework.UpgradeResources{Name: "server", Namespace: "ns", MCPServerUID: "server-uid"}
 }

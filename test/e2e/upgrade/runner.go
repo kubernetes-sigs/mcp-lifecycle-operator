@@ -29,13 +29,25 @@ import (
 	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/framework/disruptive"
-	"sigs.k8s.io/e2e-framework/klient/k8s"
-	"sigs.k8s.io/e2e-framework/klient/wait"
-	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 )
 
-type upgradeState struct{ ids framework.UpgradeResources }
+type upgradeState struct {
+	stable  framework.UpgradeResources
+	mutable framework.UpgradeResources
+}
+
+func newScenarioReader(config *rest.Config, shared *resources.Resources) (*resources.Resources, error) {
+	if err := mcpv1beta1.AddToScheme(shared.GetScheme()); err != nil {
+		return nil, err
+	}
+	if err := mcpv1.AddToScheme(shared.GetScheme()); err != nil {
+		return nil, err
+	}
+	return resources.New(config)
+}
 
 var installers disruptive.Registry
 
@@ -64,84 +76,88 @@ func Run(t *testing.T, cfg *envconf.Config) {
 	if _, err := framework.PrewarmImages(framework.DefaultMCPServerImage, framework.UpgradeProbeImage)(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	r := cfg.Client().Resources()
-	if err := mcpv1beta1.AddToScheme(r.GetScheme()); err != nil {
-		t.Fatal(err)
-	}
-	if err := mcpv1.AddToScheme(r.GetScheme()); err != nil {
+	r, err := newScenarioReader(cfg.Client().RESTConfig(), cfg.Client().Resources())
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	state := upgradeState{}
 	probePod := "mcp-upgrade-probe-" + envconf.RandomName("", 8)
 	var probe *mcpProbe
-	check := func(ctx context.Context, _ disruptive.T, _ *envconf.Config, _ string) error {
-		if state.ids.Name == "" {
-			return fmt.Errorf("MCPServer baseline was not captured")
+	stableCheck := func(ctx context.Context, _ disruptive.T, _ *envconf.Config, _ string) error {
+		if state.stable.Name == "" || probe == nil {
+			return fmt.Errorf("stable MCPServer or in-cluster MCP probe was not prepared")
 		}
-		if probe == nil {
-			return fmt.Errorf("in-cluster MCP probe was not prepared")
-		}
-		return framework.CheckUpgradeSample(ctx, r, state.ids,
-			func(ctx context.Context) error { return probeMCP(ctx, probe, state.ids.Namespace, state.ids.Name) })
+		return framework.CheckUpgradeSample(ctx, r, state.stable,
+			func(ctx context.Context) error {
+				return probeMCP(ctx, probe, state.stable.Namespace, state.stable.Name)
+			})
 	}
-	name := "upgrade-" + envconf.RandomName("probe", 8)
+	stableName := "upgrade-stable-" + envconf.RandomName("probe", 8)
+	mutableName := "upgrade-mutable-" + envconf.RandomName("probe", 8)
+
+	disrupt := selected.Disrupt()
+	disruptWithBaselineScale := func(ctx context.Context, t *testing.T, config *envconf.Config, ns string) error {
+		if err := scaleAndWait(ctx, r, state.mutable, 2, probe, mutableName); err != nil {
+			return fmt.Errorf("scale mutable MCPServer to two replicas under baseline operator: %w", err)
+		}
+		return disrupt(ctx, t, config, ns)
+	}
 
 	disruptive.Suite{
 		Base: selected.Base(),
 		Pre: []disruptive.Operation{func(ctx context.Context, _ *testing.T, config *envconf.Config, ns string) error {
-			server := framework.NewMCPServer(name, ns, framework.WithReplicas(1))
-			if err := createMCPServer(ctx, config, server); err != nil {
+			stable := framework.NewMCPServer(stableName, ns, framework.WithReplicas(1))
+			if err := createMCPServer(ctx, config, stable); err != nil {
 				return err
 			}
-			if err := waitForMCPServerReady(ctx, config, ns, name); err != nil {
+			if err := waitForMCPServerReady(ctx, config, ns, stableName); err != nil {
 				return err
 			}
-			ids, err := framework.CaptureUpgradeResources(ctx, config.Client().Resources(), ns, name)
+			mutable := framework.NewMCPServer(mutableName, ns, framework.WithReplicas(1))
+			if err := createMCPServer(ctx, config, mutable); err != nil {
+				return err
+			}
+			if err := waitForMCPServerReady(ctx, config, ns, mutableName); err != nil {
+				return err
+			}
+			state.stable, err = framework.CaptureUpgradeResources(ctx, r, ns, stableName)
 			if err != nil {
 				return err
 			}
-			state.ids = ids
-			return nil
-		}},
-		Disrupt: selected.Disrupt(),
-		Post: []disruptive.Operation{func(ctx context.Context, _ *testing.T, _ *envconf.Config, _ string) error {
-			server := &mcpv1beta1.MCPServer{}
-			if err := waitForAPIWrite(ctx, func(ctx context.Context) error {
-				if err := r.Get(ctx, state.ids.Name, state.ids.Namespace, server); err != nil {
-					return err
-				}
-				if string(server.UID) != state.ids.MCPServerUID {
-					return fmt.Errorf("MCPServer UID changed before post-upgrade reconciliation: got %q, want %q", server.UID, state.ids.MCPServerUID)
-				}
-				if server.Spec.ExtraAnnotations == nil {
-					server.Spec.ExtraAnnotations = map[string]string{}
-				}
-				server.Spec.ExtraAnnotations["upgrade-test.mcp.x-k8s.io/reconcile"] = time.Now().UTC().Format(time.RFC3339Nano)
-				return r.Update(ctx, server)
-			}); err != nil {
-				return fmt.Errorf("request post-upgrade MCPServer reconciliation: %w", err)
-			}
-			if err := wait.For(conditions.New(r).ResourceMatch(server, func(obj k8s.Object) bool {
-				current := obj.(*mcpv1beta1.MCPServer)
-				return current.Generation > state.ids.Generation && framework.MCPServerReadyAtGeneration(current)
-			}), wait.WithContext(ctx), wait.WithTimeout(5*time.Minute), wait.WithInterval(time.Second)); err != nil {
-				return fmt.Errorf("wait for post-upgrade MCPServer reconciliation: %w", err)
-			}
-			if err := framework.CheckUpgradeV1Read(ctx, r, state.ids.Namespace, state.ids.Name, state.ids.MCPServerUID); err != nil {
+			state.mutable, err = framework.CaptureUpgradeResources(ctx, r, ns, mutableName)
+			if err != nil {
 				return err
 			}
-			return framework.CheckUpgradeSample(ctx, r, state.ids,
-				func(ctx context.Context) error { return probeMCP(ctx, probe, state.ids.Namespace, state.ids.Name) })
+			if err := framework.CheckMutableReplicaState(ctx, r, state.stable, state.stable.Generation-1, 1); err != nil {
+				return fmt.Errorf("stable baseline is not ready at one replica: %w", err)
+			}
+			if err := framework.CheckMutableReplicaState(ctx, r, state.mutable, state.mutable.Generation-1, 1); err != nil {
+				return fmt.Errorf("mutable baseline is not ready at one replica: %w", err)
+			}
+			return nil
+		}},
+		Disrupt: disruptWithBaselineScale,
+		Post: []disruptive.Operation{func(ctx context.Context, _ *testing.T, _ *envconf.Config, _ string) error {
+			if err := scaleAndWait(ctx, r, state.mutable, 3, probe, mutableName); err != nil {
+				return fmt.Errorf("scale mutable MCPServer to three replicas after operator upgrade: %w", err)
+			}
+			if err := framework.CheckUpgradeV1Read(ctx, r, state.stable.Namespace, state.stable.Name, state.stable.MCPServerUID); err != nil {
+				return err
+			}
+			if err := framework.CheckUpgradeV1Read(ctx, r, state.mutable.Namespace, state.mutable.Name, state.mutable.MCPServerUID); err != nil {
+				return err
+			}
+			return stableCheck(ctx, nil, nil, "")
 		}},
 		Checks: []disruptive.ContinualCheck{{
-			Name: "MCPServer remains available and functional",
+			Name: "stable MCPServer remains available and unchanged",
 			Setup: func(ctx context.Context, _ *testing.T, config *envconf.Config, ns string) error {
 				var err error
 				probe, err = createProbePod(ctx, config, ns, probePod)
 				return err
 			},
-			Check:    check,
+			Check:    stableCheck,
 			Interval: time.Second,
 		}},
 		Namespace: "mcp-upgrade-" + envconf.RandomName("suite", 8),

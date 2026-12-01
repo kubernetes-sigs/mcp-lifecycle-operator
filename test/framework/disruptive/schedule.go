@@ -100,16 +100,9 @@ func (s schedule) run(ctx context.Context, t T) bool {
 				case <-windowCtx.Done():
 					return
 				case <-ticker.C:
-					sampleCtx, sampleCancel := context.WithTimeout(windowCtx, sampleTimeout)
-					if err := check.sample(sampleCtx); err != nil {
-						// Closing a successful window interrupts an unfinished sample.
-						// It is not an outage; the fresh final sample still has to pass.
-						if windowCtx.Err() == nil || ctx.Err() != nil || !cancellationOnly(err) {
-							t.Errorf("continual sample %s failed: %v", check.name, err)
-							failed.Store(true)
-						}
+					if !samplePeriodic(windowCtx, ctx, check, t, &failed) {
+						return
 					}
-					sampleCancel()
 				}
 			}
 		}(check)
@@ -141,6 +134,23 @@ func (s schedule) run(ctx context.Context, t T) bool {
 		finalCancel()
 	}
 	return ok && !failed.Load()
+}
+
+func samplePeriodic(windowCtx, ctx context.Context, check continualCheck, t T, failed *atomic.Bool) bool {
+	if windowCtx.Err() != nil {
+		return false
+	}
+	sampleCtx, sampleCancel := context.WithTimeout(windowCtx, sampleTimeout)
+	defer sampleCancel()
+	if err := check.sample(sampleCtx); err != nil {
+		// Closing a successful window interrupts an unfinished sample.
+		// It is not an outage; the fresh final sample still has to pass.
+		if windowCtx.Err() == nil || ctx.Err() != nil || !cancellationOnly(err) {
+			t.Errorf("continual sample %s failed: %v", check.name, err)
+			failed.Store(true)
+		}
+	}
+	return true
 }
 
 // cancellationOnly distinguishes an interrupted request from a sample that also

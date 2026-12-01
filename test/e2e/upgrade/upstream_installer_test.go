@@ -25,6 +25,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/client-go/rest"
 )
@@ -32,6 +33,15 @@ import (
 type responseTransport func(*http.Request) (*http.Response, error)
 
 func (f responseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type stalledResponseBody struct{ ctx context.Context }
+
+func (b stalledResponseBody) Read([]byte) (int, error) {
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (stalledResponseBody) Close() error { return nil }
 
 func TestCommandOutputSeparatesDiagnostics(t *testing.T) {
 	t.Setenv("MCPLO_COMMAND_OUTPUT_HELPER", "success")
@@ -122,6 +132,59 @@ func TestValidateKindRESTConfig(t *testing.T) {
 			t.Errorf("mismatched Kubernetes endpoint accepted: %+v", selected)
 		}
 	}
+}
+
+func TestLatestStableManifestTimeout(t *testing.T) {
+	client := &http.Client{Transport: responseTransport(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		remaining := time.Until(deadline)
+		if !ok || remaining <= 0 || remaining > latestStableManifestTimeout {
+			t.Errorf("request deadline = %v, remaining %v", ok, remaining)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v1.2.3"}`)), Header: make(http.Header)}, nil
+	})}
+	if _, err := latestStableManifest(context.Background(), client); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLatestStableManifestParentDeadline(t *testing.T) {
+	parentDeadline := time.Now().Add(10 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), parentDeadline)
+	defer cancel()
+	client := &http.Client{Transport: responseTransport(func(r *http.Request) (*http.Response, error) {
+		deadline, ok := r.Context().Deadline()
+		if !ok || !deadline.Equal(parentDeadline) {
+			t.Errorf("request deadline = %v, want parent deadline %v", deadline, parentDeadline)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v1.2.3"}`)), Header: make(http.Header)}, nil
+	})}
+	if _, err := latestStableManifest(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLatestStableManifestCancelsStalledResponse(t *testing.T) {
+	t.Run("headers", func(t *testing.T) {
+		client := &http.Client{Timeout: 50 * time.Millisecond, Transport: responseTransport(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		if _, err := latestStableManifest(context.Background(), client); err == nil {
+			t.Fatal("latestStableManifest succeeded with stalled response headers")
+		}
+	})
+
+	t.Run("body", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		client := &http.Client{Transport: responseTransport(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: stalledResponseBody{ctx: r.Context()}, Header: make(http.Header)}, nil
+		})}
+		if _, err := latestStableManifest(ctx, client); err == nil {
+			t.Fatal("latestStableManifest succeeded with stalled response body")
+		}
+	})
 }
 
 func TestLatestStableManifest(t *testing.T) {

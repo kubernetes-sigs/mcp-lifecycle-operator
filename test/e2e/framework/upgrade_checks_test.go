@@ -26,7 +26,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
+	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
@@ -34,14 +37,16 @@ import (
 )
 
 type sampleClient struct {
-	server mcpv1beta1.MCPServer
-	v1     mcpv1.MCPServer
-	dep    appsv1.Deployment
-	svc    corev1.Service
-	netpol networkingv1.NetworkPolicy
-	err    error
-	failAt int
-	gets   int
+	server      mcpv1beta1.MCPServer
+	v1          mcpv1.MCPServer
+	dep         appsv1.Deployment
+	svc         corev1.Service
+	netpol      networkingv1.NetworkPolicy
+	err         error
+	failAt      int
+	gets        int
+	pods        corev1.PodList
+	listOptions []metav1.ListOptions
 }
 
 func (c *sampleClient) Get(_ context.Context, name, namespace string, obj k8s.Object) error {
@@ -66,6 +71,39 @@ func (c *sampleClient) Get(_ context.Context, name, namespace string, obj k8s.Ob
 	return nil
 }
 
+func (c *sampleClient) List(_ context.Context, obj k8s.ObjectList, options ...resources.ListOption) error {
+	if out, ok := obj.(*corev1.PodList); ok {
+		listOptions := &metav1.ListOptions{}
+		for _, option := range options {
+			option(listOptions)
+		}
+		c.listOptions = append(c.listOptions, *listOptions)
+		fieldSelector, err := fields.ParseSelector(listOptions.FieldSelector)
+		if err != nil {
+			return err
+		}
+		labelSelector, err := labels.Parse(listOptions.LabelSelector)
+		if err != nil {
+			return err
+		}
+		out.Items = nil
+		for _, pod := range c.pods.Items {
+			if fieldSelector.Matches(fields.Set{"metadata.namespace": pod.Namespace}) && labelSelector.Matches(labels.Set(pod.Labels)) {
+				out.Items = append(out.Items, *pod.DeepCopy())
+			}
+		}
+		return nil
+	}
+	return errors.New("unexpected list")
+}
+
+func assertPodListSelectors(t *testing.T, options metav1.ListOptions) {
+	t.Helper()
+	if options.FieldSelector != "metadata.namespace=ns" || options.LabelSelector != "app=server" {
+		t.Fatalf("pod list selectors = field %q, label %q", options.FieldSelector, options.LabelSelector)
+	}
+}
+
 func TestCheckUpgradeSampleContinuesByReturningErrors(t *testing.T) {
 	client := &sampleClient{
 		server: mcpv1beta1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid"}, Status: mcpv1beta1.MCPServerStatus{Conditions: []metav1.Condition{
@@ -73,25 +111,62 @@ func TestCheckUpgradeSampleContinuesByReturningErrors(t *testing.T) {
 			{Type: mcpcontroller.ConditionTypeAccepted, Status: metav1.ConditionTrue},
 			{Type: "Verified", Status: metav1.ConditionTrue},
 		}}},
-		v1:     mcpv1.MCPServer{ObjectMeta: metav1.ObjectMeta{UID: "server-uid"}},
-		dep:    appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{UID: "dep-uid"}},
+		v1:  mcpv1.MCPServer{ObjectMeta: metav1.ObjectMeta{UID: "server-uid"}},
+		dep: appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", UID: "dep-uid"}, Spec: appsv1.DeploymentSpec{Replicas: new(int32(1)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "server"}}}},
+		pods: corev1.PodList{Items: []corev1.Pod{
+			//nolint:modernize // Keep keyed fields for external Kubernetes API structs.
+			{ObjectMeta: metav1.ObjectMeta{Name: "server-0", Namespace: "ns", UID: "pod-uid", Labels: map[string]string{"app": "server"}}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "server", RestartCount: 0}}}},
+			//nolint:modernize // Keep keyed fields for external Kubernetes API structs.
+			{ObjectMeta: metav1.ObjectMeta{Name: "server-0", Namespace: "other-ns", UID: "other-pod-uid", Labels: map[string]string{"app": "server"}}},
+		}},
 		svc:    corev1.Service{ObjectMeta: metav1.ObjectMeta{UID: "svc-uid"}},
 		netpol: networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{UID: "netpol-uid"}},
 	}
-	ids := UpgradeResources{Namespace: "ns", Name: "server", MCPServerUID: "server-uid", DeploymentUID: "dep-uid", ServiceUID: "svc-uid", NetworkPolicyUID: "netpol-uid"}
 	captured, err := CaptureUpgradeResources(context.Background(), client, "ns", "server")
-	if err != nil || captured != ids {
-		t.Fatalf("captured baseline = %+v, error %v; want %+v", captured, err, ids)
+	if err != nil {
+		t.Fatal(err)
 	}
+	ids := captured
+	if ids.Namespace != "ns" || ids.Name != "server" || ids.MCPServerUID != "server-uid" || ids.DeploymentUID != "dep-uid" || ids.ServiceUID != "svc-uid" || ids.NetworkPolicyUID != "netpol-uid" || len(ids.Pods) != 1 || ids.Pods["server-0"].UID != "pod-uid" {
+		t.Fatalf("captured baseline = %+v", ids)
+	}
+	assertPodListSelectors(t, client.listOptions[0])
 	if err := CheckUpgradeSample(context.Background(), client, ids, func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	// An intentional post-upgrade spec update must not manufacture an outage
-	// merely because the healthy status still describes the baseline generation.
-	client.server.Generation = 1
+	assertPodListSelectors(t, client.listOptions[1])
+	client.server.ResourceVersion = "changed"
+	client.server.Status.Replicas = 1
 	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err != nil {
-		t.Fatalf("healthy server awaiting postcheck reconciliation was rejected: %v", err)
+		t.Fatalf("bookkeeping status update was rejected: %v", err)
 	}
+	client.pods.Items[0].UID = "replacement"
+	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err == nil || !strings.Contains(err.Error(), "UID changed") {
+		t.Fatalf("stable pod replacement was accepted: %v", err)
+	}
+	client.pods.Items[0].UID = "pod-uid"
+	client.pods.Items[0].Status.ContainerStatuses[0].RestartCount++
+	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err == nil || !strings.Contains(err.Error(), "restart counts changed") {
+		t.Fatalf("stable pod restart was accepted: %v", err)
+	}
+	client.pods.Items[0].Status.ContainerStatuses[0].RestartCount--
+	client.dep.Spec.Template.Labels = map[string]string{"changed": "true"}
+	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err == nil || !strings.Contains(err.Error(), "template changed") {
+		t.Fatalf("stable template change was accepted: %v", err)
+	}
+	client.dep.Spec.Template.Labels = nil
+	client.dep.Spec.Replicas = new(int32(2))
+	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err == nil || !strings.Contains(err.Error(), "desired replicas changed") {
+		t.Fatalf("stable Deployment replica change was accepted: %v", err)
+	}
+	client.dep.Spec.Replicas = new(int32(1))
+	client.server.Generation++
+	client.server.Spec.ExtraAnnotations = map[string]string{"changed": "true"}
+	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err == nil || !strings.Contains(err.Error(), "desired state changed") {
+		t.Fatalf("stable desired state change was accepted: %v", err)
+	}
+	client.server.Generation--
+	client.server.Spec.ExtraAnnotations = nil
 	probeErr := errors.New("temporarily unavailable")
 	calls := 0
 	if err := CheckUpgradeSample(context.Background(), client, ids, func(context.Context) error { calls++; return probeErr }); !errors.Is(err, probeErr) {
@@ -120,6 +195,32 @@ func TestCheckUpgradeSampleContinuesByReturningErrors(t *testing.T) {
 	}
 	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err == nil {
 		t.Fatal("API error not returned")
+	}
+}
+
+func TestCheckMutableReplicaStateRequiresFreshGenerationAndReadyDeployment(t *testing.T) {
+	replicas := int32(3)
+	client := &sampleClient{
+		server: mcpv1beta1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid", Generation: 2}, Spec: mcpv1beta1.MCPServerSpec{Runtime: mcpv1beta1.RuntimeConfig{Replicas: &replicas}}, Status: mcpv1beta1.MCPServerStatus{ObservedGeneration: 2, Conditions: []metav1.Condition{
+			{Type: mcpcontroller.ConditionTypeAvailable, Status: metav1.ConditionTrue, ObservedGeneration: 2},
+			{Type: mcpcontroller.ConditionTypeAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 2},
+		}}},
+		dep:    appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{UID: "dep-uid", Generation: 2}, Spec: appsv1.DeploymentSpec{Replicas: &replicas}, Status: appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, ReadyReplicas: 3, AvailableReplicas: 3}},
+		svc:    corev1.Service{ObjectMeta: metav1.ObjectMeta{UID: "svc-uid"}},
+		netpol: networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{UID: "netpol-uid"}},
+	}
+	ids := UpgradeResources{Namespace: "ns", Name: "server", MCPServerUID: "server-uid", DeploymentUID: "dep-uid", ServiceUID: "svc-uid", NetworkPolicyUID: "netpol-uid"}
+	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3); err != nil {
+		t.Fatal(err)
+	}
+	client.server.Status.ObservedGeneration = 1
+	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3); err == nil {
+		t.Fatal("stale MCPServer generation was accepted")
+	}
+	client.server.Status.ObservedGeneration = 2
+	client.dep.Status.ReadyReplicas = 2
+	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3); err == nil {
+		t.Fatal("Deployment below desired ready replicas was accepted")
 	}
 }
 

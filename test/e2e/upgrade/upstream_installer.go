@@ -49,9 +49,10 @@ import (
 )
 
 const (
-	operatorNamespace  = "mcp-lifecycle-operator-system"
-	operatorDeployment = "mcp-lifecycle-operator-controller-manager"
-	operatorContainer  = "manager"
+	operatorNamespace           = "mcp-lifecycle-operator-system"
+	operatorDeployment          = "mcp-lifecycle-operator-controller-manager"
+	operatorContainer           = "manager"
+	latestStableManifestTimeout = 30 * time.Second
 )
 
 type upstreamInstaller struct {
@@ -185,7 +186,9 @@ func ValidateImageTransition(base, upgraded string) error {
 }
 
 func latestStableManifest(ctx context.Context, client *http.Client) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/kubernetes-sigs/mcp-lifecycle-operator/releases/latest", nil)
+	requestCtx, cancel := context.WithTimeout(ctx, latestStableManifestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "https://api.github.com/repos/kubernetes-sigs/mcp-lifecycle-operator/releases/latest", nil)
 	if err != nil {
 		return "", err
 	}

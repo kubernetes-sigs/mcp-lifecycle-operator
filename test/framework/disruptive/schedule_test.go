@@ -55,7 +55,10 @@ func TestScheduleContinuesSamplingThroughPostAfterTransientFailure(t *testing.T)
 		if n == 1 { // initial sample
 			return nil
 		}
-		periodic <- struct{}{}
+		select {
+		case periodic <- struct{}{}:
+		default:
+		}
 		if inPost.Load() {
 			select {
 			case postSampling <- struct{}{}:
@@ -279,6 +282,21 @@ func TestCancellationOnly(t *testing.T) {
 		if got := cancellationOnly(tc.err); got != tc.want {
 			t.Errorf("cancellationOnly(%v) = %v, want %v", tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestSamplePeriodicSkipsCanceledWindow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if samplePeriodic(ctx, context.Background(), continualCheck{sample: func(context.Context) error {
+		called = true
+		return nil
+	}}, &report{}, &atomic.Bool{}) {
+		t.Fatal("canceled window was treated as active")
+	}
+	if called {
+		t.Fatal("sample ran after window cancellation")
 	}
 }
 
