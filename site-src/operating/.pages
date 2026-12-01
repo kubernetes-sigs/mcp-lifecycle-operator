@@ -3,4 +3,3 @@ nav:
   - Metrics: metrics.md
   - TLS: tls.md
   - Storage Version Migration: storage-version-migration.md
-  - Upgrade E2E Testing: upgrade-e2e.md
