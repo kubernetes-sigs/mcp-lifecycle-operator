@@ -237,7 +237,7 @@ stop-cloud-provider-kind: ## Stop cloud-provider-kind if running.
 
 .PHONY: test-e2e
 test-e2e: ## Run the e2e tests (requires operator already deployed, see deploy-test-e2e).
-	go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 1h
+	go test -tags=e2e ./test/e2e/ -count=1 -timeout 1h
 
 .PHONY: setup-test-upgrade
 setup-test-upgrade: ## Create a fresh dedicated Kind cluster with an isolated kubeconfig for upgrade tests.
@@ -253,11 +253,11 @@ setup-test-upgrade: ## Create a fresh dedicated Kind cluster with an isolated ku
 .PHONY: test-upgrade
 test-upgrade: setup-test-upgrade ## Run the opt-in disruptive upgrade suite against a fresh dedicated Kind cluster.
 	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" $(MAKE) deploy-certmanager KUBECTL='$(KUBECTL) --context=kind-$(UPGRADE_KIND_CLUSTER)'
-	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" KIND_CLUSTER=$(UPGRADE_KIND_CLUSTER) go test -tags=e2e ./test/e2e/upgrade/ -v -count=1 -parallel=8 -timeout 1h -profile=upgrade
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" KIND_CLUSTER=$(UPGRADE_KIND_CLUSTER) go test -tags=e2e ./test/e2e/upgrade/ -count=1 -parallel=8 -timeout 1h -profile=upgrade
 
 .PHONY: test-e2e-networkpolicy
 test-e2e-networkpolicy: ## Run only the NetworkPolicy e2e tests (honors E2E_NETWORK_POLICY_POSTURE; requires a matching deploy).
-	go test -tags=e2e ./test/e2e/ -run 'TestNetworkPolicy' -v -count=1 -timeout 1h
+	go test -tags=e2e ./test/e2e/ -run 'TestNetworkPolicy' -count=1 -timeout 1h
 
 .PHONY: deploy-test-e2e-restricted
 deploy-test-e2e-restricted: ## Deploy the operator with the restricted NetworkPolicy posture for e2e.
@@ -304,7 +304,7 @@ deploy-test-e2e-gateway: deploy-test-e2e deploy-cloud-provider-kind ## Deploy op
 
 .PHONY: test-e2e-gateway
 test-e2e-gateway: ## Run gateway e2e tests for a specific provider (set GATEWAY_PROVIDER=httproute|kuadrant).
-	go test -tags=e2e ./test/e2e/gateway/$(GATEWAY_PROVIDER)/... -v -count=1 -timeout 1h -profile gateway-$(GATEWAY_PROVIDER)
+	go test -tags=e2e ./test/e2e/gateway/$(GATEWAY_PROVIDER)/... -count=1 -timeout 1h -profile gateway-$(GATEWAY_PROVIDER)
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: stop-cloud-provider-kind ## Tear down the Kind cluster used for e2e tests
