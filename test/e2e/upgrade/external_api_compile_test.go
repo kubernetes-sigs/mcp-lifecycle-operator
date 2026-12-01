@@ -19,16 +19,24 @@ limitations under the License.
 package upgrade_test
 
 import (
+	"context"
 	"testing"
+
+	"k8s.io/client-go/kubernetes"
 
 	upgrade "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/upgrade"
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/framework/disruptive"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
+	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
-// These assignments check only the external API shape. They do not run an
-// upgrade or exercise vendor behavior.
 var (
-	_ func(*testing.T, *envconf.Config)                 = upgrade.Run
-	_ func(disruptive.Tier, disruptive.Installer) error = upgrade.RegisterInstaller
+	_ func(*testing.T, *envconf.Config, string)                                  = upgrade.RunSelected
+	_ func(disruptive.Tier, disruptive.Installer) error                          = upgrade.RegisterInstaller
+	_ func(string, *upgrade.State) features.Feature                              = upgrade.PrepareFeature
+	_ func(*upgrade.State) disruptive.Operation                                  = upgrade.BaselineFeature
+	_ func(*upgrade.State) features.Feature                                      = upgrade.PostUpgradeFeature
+	_ func(*upgrade.State) disruptive.ContinualCheck                             = upgrade.StableAvailabilityCheck
+	_ func(context.Context, kubernetes.Interface, upgrade.State) error           = upgrade.SaveState
+	_ func(context.Context, kubernetes.Interface, string) (upgrade.State, error) = upgrade.LoadState
 )

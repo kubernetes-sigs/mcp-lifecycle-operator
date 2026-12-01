@@ -27,8 +27,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/framework/disruptive"
 	"k8s.io/client-go/rest"
 )
+
+var _ disruptive.Installer = (*upstreamInstaller)(nil)
+
+func TestUpstreamInstallerBuildsFeatureOperations(t *testing.T) {
+	installer := newUpstreamInstaller("dedicated-cluster")
+	for _, operation := range []disruptive.Operation{installer.Base(), installer.Disrupt()} {
+		feature := operation("scenario-namespace")
+		if feature == nil || len(feature.Steps()) == 0 {
+			t.Fatal("upstream installer returned an empty feature operation")
+		}
+	}
+}
 
 type responseTransport func(*http.Request) (*http.Response, error)
 

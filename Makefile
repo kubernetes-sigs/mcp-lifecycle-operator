@@ -253,7 +253,7 @@ setup-test-upgrade: ## Create a fresh dedicated Kind cluster with an isolated ku
 .PHONY: test-upgrade
 test-upgrade: setup-test-upgrade ## Run the opt-in disruptive upgrade suite against a fresh dedicated Kind cluster.
 	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" $(MAKE) deploy-certmanager KUBECTL='$(KUBECTL) --context=kind-$(UPGRADE_KIND_CLUSTER)'
-	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" KIND_CLUSTER=$(UPGRADE_KIND_CLUSTER) go test -tags=e2e ./test/e2e/upgrade/ -v -count=1 -timeout 1h
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" KIND_CLUSTER=$(UPGRADE_KIND_CLUSTER) go test -tags=e2e ./test/e2e/upgrade/ -v -count=1 -parallel=8 -timeout 1h -profile=upgrade
 
 .PHONY: test-e2e-networkpolicy
 test-e2e-networkpolicy: ## Run only the NetworkPolicy e2e tests (honors E2E_NETWORK_POLICY_POSTURE; requires a matching deploy).

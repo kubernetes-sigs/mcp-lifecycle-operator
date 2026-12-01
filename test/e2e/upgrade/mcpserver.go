@@ -25,6 +25,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"time"
 
 	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
@@ -111,7 +112,7 @@ func waitForMCPServerReady(ctx context.Context, cfg *envconf.Config, namespace, 
 	}), wait.WithContext(ctx), wait.WithTimeout(5*time.Minute), wait.WithInterval(time.Second))
 }
 func scaleAndWait(ctx context.Context, r *resources.Resources, ids framework.UpgradeResources, replicas int32, probe *mcpProbe, service string) error {
-	previousGeneration, err := requestReplicaTransition(ctx, r, ids, replicas)
+	previousGeneration, err := requestReplicaTransition(ctx, r, ids, replicas, &ids)
 	if err != nil {
 		return err
 	}
@@ -133,7 +134,11 @@ type replicaClient interface {
 	Update(context.Context, k8s.Object, ...resources.UpdateOption) error
 }
 
-func requestReplicaTransition(ctx context.Context, r replicaClient, ids framework.UpgradeResources, replicas int32) (int64, error) {
+func requestReplicaTransition(ctx context.Context, r replicaClient, ids framework.UpgradeResources, replicas int32, baseline ...*framework.UpgradeResources) (int64, error) {
+	var expected *framework.UpgradeResources
+	if len(baseline) > 0 {
+		expected = baseline[0]
+	}
 	var previousGeneration int64
 	transitionStarted := false
 	var lastErr error
@@ -151,6 +156,12 @@ func requestReplicaTransition(ctx context.Context, r replicaClient, ids framewor
 		}
 		currentReplicas := server.Spec.Runtime.Replicas
 		if !transitionStarted {
+			if expected != nil {
+				if server.Generation != expected.Generation || expected.Spec.Runtime.Replicas == nil || currentReplicas == nil || *currentReplicas != *expected.Spec.Runtime.Replicas ||
+					!reflect.DeepEqual(server.Spec, expected.Spec) {
+					return false, fmt.Errorf("MCPServer does not match saved transition baseline (generation/spec/replicas)")
+				}
+			}
 			if currentReplicas != nil && *currentReplicas == replicas {
 				return false, fmt.Errorf("MCPServer already has desired replica count %d before transition", replicas)
 			}

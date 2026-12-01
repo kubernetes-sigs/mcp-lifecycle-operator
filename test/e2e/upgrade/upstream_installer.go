@@ -44,6 +44,7 @@ import (
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/klient/conf"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
+	"sigs.k8s.io/e2e-framework/pkg/features"
 
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/framework/disruptive"
 )
@@ -66,8 +67,27 @@ type upstreamInstaller struct {
 func newUpstreamInstaller(cluster string) *upstreamInstaller {
 	return &upstreamInstaller{cluster: cluster}
 }
-func (i *upstreamInstaller) Base() disruptive.Operation    { return i.installLatest }
-func (i *upstreamInstaller) Disrupt() disruptive.Operation { return i.upgradeCurrent }
+func (i *upstreamInstaller) Base() disruptive.Operation {
+	return func(string) features.Feature {
+		return features.New("install latest stable operator").Assess("install and record base image", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			if err := i.installLatest(ctx, t, cfg, ""); err != nil {
+				t.Fatal(err)
+			}
+			return ctx
+		}).Feature()
+	}
+}
+
+func (i *upstreamInstaller) Disrupt() disruptive.Operation {
+	return func(string) features.Feature {
+		return features.New("upgrade operator to current working tree").Assess("apply and verify actual image transition", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+			if err := i.upgradeCurrent(ctx, t, cfg, ""); err != nil {
+				t.Fatal(err)
+			}
+			return ctx
+		}).Feature()
+	}
+}
 
 func (i *upstreamInstaller) installLatest(ctx context.Context, _ *testing.T, cfg *envconf.Config, _ string) error {
 	manifest, err := latestStableManifest(ctx, http.DefaultClient)

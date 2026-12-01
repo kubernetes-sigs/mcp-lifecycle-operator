@@ -20,4 +20,6 @@ package upgrade
 
 import "testing"
 
-func TestUpgrade(t *testing.T) { Run(t, cfg) }
+func TestUpgrade(t *testing.T)     { RunSelected(t, cfg, ModeUpgrade) }
+func TestPreUpgrade(t *testing.T)  { RunSelected(t, cfg, ModePreUpgrade) }
+func TestPostUpgrade(t *testing.T) { RunSelected(t, cfg, ModePostUpgrade) }

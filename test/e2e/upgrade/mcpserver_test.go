@@ -178,6 +178,49 @@ func TestRequestReplicaTransitionRejectsStartingDesiredReplicas(t *testing.T) {
 	}
 }
 
+func TestRequestReplicaTransitionRequiresSavedBaseline(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*replicaTestClient)
+	}{
+		{name: "replica rollback", mutate: func(c *replicaTestClient) { one := int32(1); c.server.Spec.Runtime.Replicas = &one }},
+		{name: "generation changed", mutate: func(c *replicaTestClient) { c.server.Generation++ }},
+		{name: "spec changed", mutate: func(c *replicaTestClient) { c.server.Spec.Config.Port++ }},
+		{name: "UID changed", mutate: func(c *replicaTestClient) { c.server.UID = "replacement" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newReplicaTestClient(2)
+			expected := replicaBaseline(client.server)
+			tc.mutate(client)
+			if _, err := requestReplicaTransition(t.Context(), client, replicaTestIDs(), 3, &expected); err == nil {
+				t.Fatal("transition accepted a changed saved baseline")
+			}
+			if client.updates != 0 {
+				t.Fatalf("updates=%d, want no write", client.updates)
+			}
+		})
+	}
+}
+
+func TestRequestReplicaTransitionAcceptsSavedTwoReplicaBaseline(t *testing.T) {
+	client := newReplicaTestClient(2)
+	expected := replicaBaseline(client.server)
+	generation, err := requestReplicaTransition(t.Context(), client, replicaTestIDs(), 3, &expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if generation != 4 || client.updates != 1 || *client.server.Spec.Runtime.Replicas != 3 {
+		t.Fatalf("generation=%d updates=%d server=%+v", generation, client.updates, client.server)
+	}
+}
+
+func replicaBaseline(server mcpv1beta1.MCPServer) framework.UpgradeResources {
+	return framework.UpgradeResources{
+		Name: server.Name, Namespace: server.Namespace, Generation: server.Generation,
+		MCPServerUID: string(server.UID), Spec: *server.Spec.DeepCopy(),
+	}
+}
+
 func newReplicaTestClient(replicas int32) *replicaTestClient {
 	return &replicaTestClient{server: mcpv1beta1.MCPServer{
 		ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid", Generation: 4},

@@ -27,6 +27,7 @@ import (
 
 	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -44,6 +45,17 @@ type mcpProbe struct {
 	config *rest.Config
 	pod    string
 	ns     string
+}
+
+func deleteProbePod(ctx context.Context, probe *mcpProbe) error {
+	if probe == nil {
+		return nil
+	}
+	err := probe.client.CoreV1().Pods(probe.ns).Delete(ctx, probe.pod, metav1.DeleteOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 func createProbePod(ctx context.Context, cfg *envconf.Config, namespace, name string) (*mcpProbe, error) {

@@ -8,7 +8,7 @@ You may obtain a copy of the License at
     http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
+ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
@@ -18,142 +18,510 @@ package disruptive
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/e2e-framework/klient"
+	"sigs.k8s.io/e2e-framework/pkg/env"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
+	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
-func TestSuiteKeepsNamespaceUntilAllSamplesComplete(t *testing.T) {
+type testContextKey string
+
+//nolint:gocyclo // This covers the full native subtest lifecycle and caller boundary.
+func TestSuiteRunsFeaturesAndCleansNamespaceAfterContinualChildren(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	var samples atomic.Int32
-	var namespaceCreates atomic.Int32
-	var deletedAfterSamples int32
+	var creates, deletes, samples atomic.Int32
+	var deleteFinished atomic.Bool
+	var deletedAfter int32
+	var createdUID, deleteUID types.UID
 	crClient := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			obj.SetUID(types.UID(fmt.Sprintf("suite-test-%d", namespaceCreates.Add(1))))
+			if ns, ok := obj.(*corev1.Namespace); ok {
+				createdUID = types.UID(fmt.Sprintf("suite-%d", creates.Add(1)))
+				ns.UID = createdUID
+			}
 			return c.Create(ctx, obj, opts...)
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			deletedAfterSamples = samples.Load()
+			deletedAfter = samples.Load()
+			deletes.Add(1)
+			var deleteOptions client.DeleteOptions
+			for _, opt := range opts {
+				opt.ApplyToDelete(&deleteOptions)
+			}
+			if deleteOptions.Preconditions != nil && deleteOptions.Preconditions.UID != nil {
+				deleteUID = *deleteOptions.Preconditions.UID
+			}
+			err := c.Delete(ctx, obj, opts...)
+			if err == nil {
+				deleteFinished.Store(true)
+			}
+			return err
+		},
+	}).Build()
+	cfg := envconf.New().WithClient(klient.NewFromCRClient(crClient))
+	testenv, err := env.NewWithContext(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var order []string
+	add := func(value string) {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, value)
+	}
+	periodicStarted := make(chan struct{})
+	releasePeriodic := make(chan struct{})
+	postSample := make(chan struct{}, 1)
+	inPost := atomic.Bool{}
+	inSample := atomic.Bool{}
+	var namespace string
+	operation := func(name string, fn func(*testing.T)) Operation {
+		return func(ns string) features.Feature {
+			if namespace == "" {
+				namespace = ns
+			} else if namespace != ns {
+				t.Errorf("operations received namespaces %q and %q", namespace, ns)
+			}
+			return features.New(name).Assess("run", func(ctx context.Context, step *testing.T, _ *envconf.Config) context.Context {
+				if fn != nil {
+					fn(step)
+				}
+				return ctx
+			}).Feature()
+		}
+	}
+	t.Cleanup(func() {
+		if creates.Load() != 1 || deletes.Load() != 1 || createdUID == "" || deleteUID != createdUID {
+			t.Errorf("namespace ownership create/delete = %d/%d, UIDs %q/%q; want one create and UID-preconditioned cleanup", creates.Load(), deletes.Load(), createdUID, deleteUID)
+		}
+		if deletedAfter < 3 {
+			t.Errorf("namespace deleted after %d samples, want initial, periodic, and final", deletedAfter)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(order) < 5 || strings.Join(order[:2], ",") != "base,pre" || order[len(order)-2] != "post" || order[len(order)-1] != "suite-returned" {
+			t.Errorf("unexpected feature order or premature Suite.Run return: %v", order)
+		}
+	})
+
+	suite := Suite{
+		Installations: Installations{
+			Base: []Operation{operation("base", func(*testing.T) { add("base") })},
+			Disrupt: []Operation{operation("disrupt", func(step *testing.T) {
+				add("disrupt")
+				select {
+				case <-periodicStarted:
+				case <-time.After(5 * time.Second):
+					step.Error("periodic sample did not run")
+				}
+			})},
+		},
+		Tests: Tests{
+			PreDisrupt: []Operation{func(string) features.Feature {
+				return features.New("pre").Assess("run", func(ctx context.Context, _ *testing.T, _ *envconf.Config) context.Context {
+					add("pre")
+					return context.WithValue(ctx, testContextKey("pre"), "available")
+				}).Feature()
+			}},
+			PostDisrupt: []Operation{operation("post", func(step *testing.T) {
+				add("post")
+				inPost.Store(true)
+				close(releasePeriodic)
+				select {
+				case <-postSample:
+				case <-time.After(5 * time.Second):
+					step.Error("continual sampling stopped before post-check")
+				}
+				if inSample.Load() {
+					step.Error("post-check overlapped an unfinished sample")
+				}
+			})},
+			Continual: []ContinualCheck{{
+				Name: "stable availability",
+				Setup: func(ctx context.Context, child *testing.T, _ *envconf.Config) context.Context {
+					if ctx.Value(testContextKey("pre")) != "available" {
+						child.Error("continual setup lost the pre-operation context")
+					}
+					return context.WithValue(ctx, testContextKey("setup"), "available")
+				},
+				Check: func(ctx context.Context, reporter T, _ *envconf.Config) {
+					if ctx.Value(testContextKey("pre")) != "available" || ctx.Value(testContextKey("setup")) != "available" {
+						reporter.Errorf("continual sample lost setup context values")
+					}
+					n := samples.Add(1)
+					if n == 2 {
+						inSample.Store(true)
+						close(periodicStarted)
+						select {
+						case <-releasePeriodic:
+						case <-ctx.Done():
+							reporter.Errorf("normal completion canceled an in-flight sample: %v", ctx.Err())
+						case <-time.After(5 * time.Second):
+							reporter.Errorf("in-flight sample was not released")
+						}
+						inSample.Store(false)
+					}
+					if inPost.Load() && n >= 3 {
+						select {
+						case postSample <- struct{}{}:
+						default:
+						}
+					}
+					reporter.Logf("sample %d", n)
+				},
+				Interval: time.Millisecond,
+			}},
+		},
+	}
+	outerFeature := features.New("outer").Assess("suite", func(ctx context.Context, assess *testing.T, _ *envconf.Config) context.Context {
+		featureCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		featureEnv, err := env.NewWithContext(featureCtx, cfg)
+		if err != nil {
+			assess.Fatal(err)
+		}
+		suite.Run(assess, featureEnv)
+		if inSample.Load() || !deleteFinished.Load() {
+			assess.Error("Suite.Run returned before samples finished or namespace cleanup completed")
+		}
+		add("suite-returned")
+		return ctx
+	}).Feature()
+	testenv.Test(t, outerFeature)
+}
+
+func TestValidateChecksLeavesSubtestUniquificationToGo(t *testing.T) {
+	check := func(name string) ContinualCheck {
+		return ContinualCheck{Name: name, Setup: func(ctx context.Context, _ *testing.T, _ *envconf.Config) context.Context {
+			return ctx
+		}, Check: func(context.Context, T, *envconf.Config) {}, Interval: time.Second}
+	}
+	for _, name := range []string{"same name", "same_name", "same", "same"} {
+		if err := validateChecks([]ContinualCheck{check(name)}); err != nil {
+			t.Errorf("rejected printable continual subtest name %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"bad/name", "bad\nname", "bad\x01name"} {
+		if err := validateChecks([]ContinualCheck{check(name)}); err == nil {
+			t.Errorf("accepted invalid continual subtest name %q", name)
+		}
+	}
+}
+
+func TestSuiteFaultsAndCancellationSubprocesses(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      string
+		args      []string
+		want      []string
+		omit      []string
+		wantOrder []string
+	}{
+		{name: "failed required base gates later phases", mode: "fault", want: []string{"Base/01", "base-feature"}, omit: []string{"pre-ran", "disrupt-ran"}},
+		{name: "skipped required feature gates later phases", mode: "skip", want: []string{`required feature "base-feature" was skipped`}, omit: []string{"pre-ran", "disrupt-ran"}},
+		{name: "skipped mandatory step gates later phases", mode: "step-skip", want: []string{`required feature "base-feature" was skipped`}, omit: []string{"pre-ran", "disrupt-ran"}},
+		{name: "skipped continual setup gates disruption", mode: "setup-skip", want: []string{`required continual check setup "setup" was skipped`}, omit: []string{"disrupt-ran"}},
+		{name: "failed continual setup gates its check", mode: "setup-error", want: []string{"setup failed"}, omit: []string{"setup-check-ran", "disrupt-ran"}, wantOrder: []string{"queued-final-marker", "NAMESPACE_DELETE_MARKER"}},
+		{name: "failed later initial sample releases earlier child", mode: "initial-error", want: []string{"initial sample failed"}, omit: []string{"disrupt-ran"}, wantOrder: []string{"queued-final-marker", "NAMESPACE_DELETE_MARKER"}},
+		{name: "canceled startup releases queued child", mode: "setup-cancel", want: []string{"context canceled before initial sample"}, omit: []string{"disrupt-ran"}, wantOrder: []string{"queued-final-marker", "NAMESPACE_DELETE_MARKER"}},
+		{name: "setup panic releases queued child", mode: "setup-panic", want: []string{"panic in continual setup"}, omit: []string{"disrupt-ran"}, wantOrder: []string{"queued-final-marker", "NAMESPACE_DELETE_MARKER"}},
+		{name: "assessment panic joins in-flight sample", mode: "flow-panic", want: []string{"panic in feature step"}, wantOrder: []string{"periodic-finished-marker", "queued-final-marker", "NAMESPACE_DELETE_MARKER"}},
+		{name: "failed disruption still runs both post features", mode: "post-after-failure", want: []string{"disrupt failed", "post-one-ran", "post-two-ran"}},
+		{name: "periodic failure does not suppress flow", mode: "periodic-error", want: []string{"periodic failed", "disrupt-ran", "post-one-ran", "post-two-ran"}},
+		{name: "Go fail-fast rejected before namespace creation", mode: "parallel", args: []string{"-test.failfast=true"}, want: []string{"does not support -test.failfast"}, omit: []string{"NAMESPACE_CREATE_MARKER"}},
+		{name: "parallel budget checked before namespace creation", mode: "parallel", args: []string{"-test.parallel=1"}, want: []string{"needs at least 2 Go parallel slots"}, omit: []string{"NAMESPACE_CREATE_MARKER"}},
+		{name: "short test deadline fails gracefully", mode: "deadline", args: []string{"-test.timeout=45s"}, want: []string{"periodic request canceled", "final request exhausted its budget", "cleanup-budget-exhausted-marker"}, wantOrder: []string{"final-budget-exhausted-marker", "cleanup-budget-exhausted-marker", "NAMESPACE_DELETE_MARKER"}, omit: []string{"panic: test timed out"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"-test.run=^TestSuiteScenarioHelper$", "-test.timeout=90s", "-test.v"}, tc.args...)
+			cmd := exec.Command(os.Args[0], args...)
+			cmd.Env = append(os.Environ(), "DISRUPTIVE_SUITE_HELPER="+tc.mode)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("helper unexpectedly passed: %s", out)
+			}
+			for _, value := range tc.want {
+				if !strings.Contains(string(out), value) {
+					t.Errorf("helper output missing %q: %s", value, out)
+				}
+			}
+			for _, value := range tc.omit {
+				if strings.Contains(string(out), value) {
+					t.Errorf("helper output unexpectedly contains %q: %s", value, out)
+				}
+			}
+			previous := -1
+			for _, value := range tc.wantOrder {
+				position := strings.Index(string(out), value)
+				if position < 0 || position <= previous {
+					t.Errorf("helper output does not show %q in expected order: %s", value, out)
+				}
+				previous = position
+			}
+		})
+	}
+}
+
+//nolint:gocyclo // Subprocess scenarios share setup to exercise real Go test behavior.
+func TestSuiteScenarioHelper(t *testing.T) {
+	mode := os.Getenv("DISRUPTIVE_SUITE_HELPER")
+	if mode == "" {
+		return
+	}
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	crClient := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*corev1.Namespace); ok {
+				if _, err := fmt.Fprintln(os.Stdout, "NAMESPACE_CREATE_MARKER"); err != nil {
+					t.Fatal(err)
+				}
+				obj.SetUID("suite-helper")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if mode == "deadline" {
+				<-ctx.Done()
+				if _, err := fmt.Fprintln(os.Stdout, "cleanup-budget-exhausted-marker"); err != nil {
+					t.Errorf("write cleanup budget marker: %v", err)
+				}
+			}
+			if _, err := fmt.Fprintln(os.Stdout, "NAMESPACE_DELETE_MARKER"); err != nil {
+				t.Errorf("write cleanup marker: %v", err)
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return c.Delete(ctx, obj, opts...)
 		},
 	}).Build()
 	cfg := envconf.New().WithClient(klient.NewFromCRClient(crClient))
-	r := cfg.Client().Resources()
-	const namespace = "disruptive-suite-test"
-	var uid string
-	checkNamespace := func(ctx context.Context) error {
-		var ns corev1.Namespace
-		if err := r.Get(ctx, namespace, "", &ns); err != nil {
-			return err
-		}
-		if ns.DeletionTimestamp != nil || (uid != "" && string(ns.UID) != uid) {
-			return fmt.Errorf("namespace changed or was deleted during the sampling window")
-		}
-		return nil
+	testenv, err := env.NewWithContext(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		var ns corev1.Namespace
-		err := r.Get(context.Background(), namespace, "", &ns)
-		if !apierrors.IsNotFound(err) {
-			t.Errorf("suite did not delete its namespace: namespace=%+v, error=%v", ns, err)
-		}
-		if deletedAfterSamples < 3 {
-			t.Errorf("namespace deleted after %d samples, want initial, periodic, and final", deletedAfterSamples)
-		}
-		if namespaceCreates.Load() != 1 {
-			t.Errorf("namespace was created %d times, want exactly once", namespaceCreates.Load())
-		}
-	})
-	periodicStarted := make(chan struct{})
-	op := func(ctx context.Context, _ *testing.T, got *envconf.Config, ns string) error {
-		if got != cfg || ns != namespace {
-			return fmt.Errorf("operation received wrong config or namespace")
-		}
-		return checkNamespace(ctx)
-	}
-	Suite{
-		Namespace: namespace,
-		Base: func(ctx context.Context, t *testing.T, cfg *envconf.Config, ns string) error {
-			var obj corev1.Namespace
-			if err := r.Get(ctx, ns, "", &obj); err != nil {
-				return err
-			}
-			uid = string(obj.UID)
-			return op(ctx, t, cfg, ns)
-		},
-		Pre: []Operation{op},
-		Checks: []ContinualCheck{{
-			Name:  "namespace survives",
-			Setup: op,
-			Check: func(ctx context.Context, reporter T, _ *envconf.Config, _ string) error {
-				reporter.Helper()
-				n := samples.Add(1)
-				if n == 2 {
-					close(periodicStarted)
-					reporter.Logf("periodic sampling started")
+	feature := func(name string, fn func(context.Context, *testing.T)) Operation {
+		return func(string) features.Feature {
+			return features.New(name).Assess("run", func(ctx context.Context, step *testing.T, _ *envconf.Config) context.Context {
+				if fn != nil {
+					fn(ctx, step)
 				}
-				return checkNamespace(ctx)
+				return ctx
+			}).Feature()
+		}
+	}
+	mark := func(value string) {
+		if _, err := fmt.Fprintln(os.Stdout, value); err != nil {
+			t.Errorf("write marker %q: %v", value, err)
+		}
+	}
+	check := func(name string, setup func(context.Context, *testing.T) context.Context, fn func(context.Context, T, int32)) ContinualCheck {
+		var calls atomic.Int32
+		return ContinualCheck{Name: name, Setup: func(ctx context.Context, child *testing.T, _ *envconf.Config) context.Context {
+			if setup != nil {
+				return setup(ctx, child)
+			}
+			return ctx
+		}, Check: func(ctx context.Context, reporter T, _ *envconf.Config) {
+			fn(ctx, reporter, calls.Add(1))
+		}, Interval: time.Millisecond}
+	}
+
+	switch mode {
+	case "fault", "skip", "step-skip":
+		baseStep := func(_ context.Context, step *testing.T) { step.Error("base-feature failed") }
+		if mode == "skip" || mode == "step-skip" {
+			baseStep = func(_ context.Context, step *testing.T) { step.Skip("required feature skipped") }
+		}
+		Suite{
+			Installations: Installations{
+				Base:    []Operation{feature("base-feature", baseStep)},
+				Disrupt: []Operation{feature("disrupt", func(_ context.Context, step *testing.T) { step.Log("disrupt-ran") })},
 			},
-			Interval: time.Millisecond,
-		}},
-		Disrupt: func(ctx context.Context, _ *testing.T, _ *envconf.Config, _ string) error {
+			Tests: Tests{PreDisrupt: []Operation{feature("pre", func(_ context.Context, step *testing.T) { step.Log("pre-ran") })}},
+		}.Run(t, testenv)
+	case "setup-skip":
+		Suite{
+			Installations: Installations{Disrupt: []Operation{feature("disrupt", func(_ context.Context, step *testing.T) { step.Log("disrupt-ran") })}},
+			Tests: Tests{Continual: []ContinualCheck{{
+				Name: "setup",
+				Setup: func(_ context.Context, step *testing.T, _ *envconf.Config) context.Context {
+					step.Skip("continual setup skipped")
+					return context.Background()
+				},
+				Check: func(context.Context, T, *envconf.Config) {}, Interval: time.Second,
+			}}},
+		}.Run(t, testenv)
+	case "setup-error", "initial-error", "setup-cancel", "setup-panic":
+		first := check("queued", nil, func(_ context.Context, _ T, calls int32) {
+			if calls > 1 {
+				mark("queued-final-marker")
+			}
+		})
+		var cancel context.CancelFunc
+		second := check("later", func(ctx context.Context, child *testing.T) context.Context {
+			switch mode {
+			case "setup-error":
+				child.Error("setup failed")
+			case "setup-cancel":
+				cancel()
+			case "setup-panic":
+				panic("setup panic")
+			}
+			return ctx
+		}, func(_ context.Context, reporter T, calls int32) {
+			if mode == "setup-error" {
+				mark("setup-check-ran")
+			}
+			if mode == "initial-error" && calls == 1 {
+				reporter.Errorf("initial sample failed")
+			}
+		})
+		pre := []Operation(nil)
+		if mode == "setup-cancel" {
+			pre = []Operation{func(string) features.Feature {
+				return features.New("cancel context").Assess("run", func(ctx context.Context, _ *testing.T, _ *envconf.Config) context.Context {
+					var child context.Context
+					child, cancel = context.WithCancel(ctx)
+					return child
+				}).Feature()
+			}}
+		}
+		Suite{
+			Installations: Installations{Disrupt: []Operation{feature("disrupt", func(_ context.Context, step *testing.T) { step.Log("disrupt-ran") })}},
+			Tests:         Tests{PreDisrupt: pre, Continual: []ContinualCheck{first, second}},
+		}.Run(t, testenv)
+	case "flow-panic":
+		periodicStarted, release := make(chan struct{}), make(chan struct{})
+		continual := check("in-flight", nil, func(ctx context.Context, _ T, calls int32) {
+			if calls == 2 {
+				close(periodicStarted)
+				<-release
+				mark("periodic-finished-marker")
+			} else if calls > 2 {
+				mark("queued-final-marker")
+			}
+		})
+		Suite{
+			Installations: Installations{Disrupt: []Operation{feature("panic", func(_ context.Context, _ *testing.T) {
+				<-periodicStarted
+				close(release)
+				panic("assessment panic")
+			})}},
+			Tests: Tests{Continual: []ContinualCheck{continual}},
+		}.Run(t, testenv)
+	case "post-after-failure", "periodic-error":
+		var periodicStarted chan struct{}
+		var continual []ContinualCheck
+		if mode == "periodic-error" {
+			periodicStarted = make(chan struct{})
+			continual = []ContinualCheck{check("periodic", nil, func(_ context.Context, reporter T, calls int32) {
+				if calls == 2 {
+					close(periodicStarted)
+					reporter.Errorf("periodic failed")
+				}
+			})}
+		}
+		disrupt := feature("disrupt", func(_ context.Context, step *testing.T) {
+			if mode == "post-after-failure" {
+				step.Error("disrupt failed")
+				return
+			}
 			select {
 			case <-periodicStarted:
-				return checkNamespace(ctx)
 			case <-time.After(5 * time.Second):
-				return fmt.Errorf("periodic sampler did not start")
+				step.Error("periodic sample did not run")
 			}
-		},
-		Post: []Operation{op},
-	}.Run(t, cfg)
-	if samples.Load() < 3 {
-		t.Errorf("got %d samples, want initial, periodic, and final", samples.Load())
-	}
-}
-
-func TestSuitePhaseMarksFailingSubtest(t *testing.T) {
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSuitePhaseFailureHelper$")
-	cmd.Env = append(os.Environ(), "DISRUPTIVE_PHASE_FAILURE_HELPER=1")
-	output, err := cmd.CombinedOutput()
-	text := string(output)
-	if err == nil || !strings.Contains(text, "TestSuitePhaseFailureHelper/Base") || !strings.Contains(text, "ContinualSetup/check") {
-		t.Fatalf("expected failed Base and continual setup subtests, got err=%v output=%s", err, output)
-	}
-}
-
-func TestSuitePhaseFailureHelper(t *testing.T) {
-	if os.Getenv("DISRUPTIVE_PHASE_FAILURE_HELPER") != "1" {
-		return
-	}
-	err := (Suite{}).phase(t, "Base", func(context.Context, *testing.T, *envconf.Config, string) error {
-		return errors.New("phase failed")
-	}, nil)(context.Background())
-	if err != nil {
-		t.Errorf("phase failed: %v", err)
-	}
-	check := ContinualCheck{Name: "check", Setup: func(context.Context, *testing.T, *envconf.Config, string) error {
-		return errors.New("setup failed")
-	}}
-	if err := (Suite{}).setup(t, context.Background(), check, nil); err != nil {
-		t.Errorf("setup failed: %v", err)
+			step.Log("disrupt-ran")
+		})
+		Suite{
+			Installations: Installations{Disrupt: []Operation{disrupt}},
+			Tests: Tests{
+				PostDisrupt: []Operation{feature("post one", func(_ context.Context, step *testing.T) { step.Log("post-one-ran") }), feature("post two", func(_ context.Context, step *testing.T) { step.Log("post-two-ran") })},
+				Continual:   continual,
+			},
+		}.Run(t, testenv)
+	case "deadline":
+		continual := check("deadline", nil, func(ctx context.Context, reporter T, calls int32) {
+			if calls == 2 {
+				<-ctx.Done()
+				reporter.Errorf("periodic request canceled: %v", ctx.Err())
+			} else if calls > 2 {
+				<-ctx.Done()
+				reporter.Errorf("final request exhausted its budget: %v", ctx.Err())
+				mark("final-budget-exhausted-marker")
+			}
+		})
+		Suite{
+			Installations: Installations{Disrupt: []Operation{feature("wait for work deadline", func(ctx context.Context, step *testing.T) {
+				<-ctx.Done()
+				step.Errorf("operation canceled at work deadline: %v", ctx.Err())
+			})}},
+			Tests: Tests{Continual: []ContinualCheck{continual}},
+		}.Run(t, testenv)
+	case "cancel":
+		var cancel context.CancelFunc
+		started := make(chan struct{})
+		var checks atomic.Int32
+		Suite{
+			Installations: Installations{Disrupt: []Operation{feature("cancel sample", func(_ context.Context, step *testing.T) {
+				select {
+				case <-started:
+					cancel()
+				case <-time.After(5 * time.Second):
+					step.Error("periodic sample did not start")
+				}
+			})}},
+			Tests: Tests{Continual: []ContinualCheck{{
+				Name: "cancellation",
+				Setup: func(ctx context.Context, _ *testing.T, _ *envconf.Config) context.Context {
+					setupCtx, stop := context.WithCancel(ctx)
+					cancel = stop
+					return setupCtx
+				},
+				Check: func(ctx context.Context, reporter T, _ *envconf.Config) {
+					switch checks.Add(1) {
+					case 2:
+						close(started)
+						<-ctx.Done()
+						reporter.Errorf("periodic request canceled: %v", ctx.Err())
+					case 3:
+						reporter.Logf("fresh final sample")
+					}
+				},
+				Interval: time.Millisecond,
+			}}},
+		}.Run(t, testenv)
+	case "parallel":
+		Suite{Tests: Tests{Continual: []ContinualCheck{{
+			Name:  "budget",
+			Setup: func(ctx context.Context, _ *testing.T, _ *envconf.Config) context.Context { return ctx },
+			Check: func(context.Context, T, *envconf.Config) {}, Interval: time.Second,
+		}}}}.Run(t, testenv)
+	default:
+		t.Fatalf("unknown helper mode %q", mode)
 	}
 }
