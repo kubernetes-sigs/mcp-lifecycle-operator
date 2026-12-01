@@ -27,33 +27,42 @@ import (
 	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
+	"sigs.k8s.io/e2e-framework/pkg/envconf"
 )
 
 func TestCreateMCPServerRecoversPersistedCreate(t *testing.T) {
+	calls := 0
+	cfg := createTestConfig(t, interceptor.Funcs{Create: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.CreateOption) error {
+		calls++
+		if calls > 1 {
+			return c.Create(ctx, obj, opts...)
+		}
+		persisted := obj.(*mcpv1beta1.MCPServer).DeepCopy()
+		persisted.Spec.Config.Path = "/mcp" // Simulate CRD defaulting before persistence.
+		if err := c.Create(ctx, persisted, opts...); err != nil {
+			return err
+		}
+		return apierrors.NewTimeoutError("response lost after persistence", 1)
+	}})
 	server := &mcpv1beta1.MCPServer{}
 	server.Name, server.Namespace = "server", "ns"
-	persisted := (*mcpv1beta1.MCPServer)(nil)
-	calls := 0
-	err := createMCPServerWith(t.Context(), server, func(_ context.Context, requested *mcpv1beta1.MCPServer) error {
-		calls++
-		if calls == 1 {
-			persisted = requested.DeepCopy()
-			persisted.Spec.Config.Path = "/mcp" // API-server CRD default.
-			return apierrors.NewTimeoutError("response lost after persistence", 1)
-		}
-		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}, requested.Name)
-	}, func(_ context.Context, _, _ string, out *mcpv1beta1.MCPServer) error {
-		*out = *persisted.DeepCopy()
-		return nil
-	})
-	if err != nil {
+	if err := createMCPServer(t.Context(), cfg, server); err != nil {
 		t.Fatal(err)
 	}
-	if calls != 2 {
-		t.Fatalf("create calls=%d, want 2", calls)
+	var persisted mcpv1beta1.MCPServer
+	if err := cfg.Client().Resources().Get(t.Context(), server.Name, server.Namespace, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || persisted.Annotations[createOwnershipAnnotation] == "" || persisted.Spec.Config.Path != "/mcp" {
+		t.Fatalf("creates=%d persisted=%+v", calls, persisted)
 	}
 }
 
@@ -61,13 +70,8 @@ func TestCreateMCPServerRejectsUnrelatedCollision(t *testing.T) {
 	server := &mcpv1beta1.MCPServer{}
 	server.Name, server.Namespace = "server", "ns"
 	unrelated := server.DeepCopy() // Even an identical spec is not proof of ownership.
-	err := createMCPServerWith(t.Context(), server, func(context.Context, *mcpv1beta1.MCPServer) error {
-		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}, server.Name)
-	}, func(_ context.Context, _, _ string, out *mcpv1beta1.MCPServer) error {
-		*out = *unrelated.DeepCopy()
-		return nil
-	})
-	if err == nil {
+	cfg := createTestConfig(t, interceptor.Funcs{}, unrelated)
+	if err := createMCPServer(t.Context(), cfg, server); err == nil {
 		t.Fatal("unrelated same-name/same-spec object was accepted")
 	}
 }
@@ -76,12 +80,24 @@ func TestCreateMCPServerReturnsReadbackError(t *testing.T) {
 	readErr := errors.New("API read failed")
 	server := &mcpv1beta1.MCPServer{}
 	server.Name, server.Namespace = "server", "ns"
-	err := createMCPServerWith(t.Context(), server, func(context.Context, *mcpv1beta1.MCPServer) error {
-		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}, server.Name)
-	}, func(context.Context, string, string, *mcpv1beta1.MCPServer) error { return readErr })
-	if !errors.Is(err, readErr) {
+	cfg := createTestConfig(t, interceptor.Funcs{
+		Get: func(context.Context, crclient.WithWatch, crclient.ObjectKey, crclient.Object, ...crclient.GetOption) error {
+			return readErr
+		},
+	}, server.DeepCopy())
+	if err := createMCPServer(t.Context(), cfg, server); !errors.Is(err, readErr) {
 		t.Fatalf("readback error was lost: %v", err)
 	}
+}
+
+func createTestConfig(t *testing.T, funcs interceptor.Funcs, objects ...crclient.Object) *envconf.Config {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := mcpv1beta1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	crClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
+	return envconf.New().WithClient(klient.NewFromCRClient(crClient))
 }
 
 type replicaTestClient struct {

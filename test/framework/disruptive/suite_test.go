@@ -29,28 +29,35 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 )
 
 func TestSuiteKeepsNamespaceUntilAllSamplesComplete(t *testing.T) {
-	controlPlane := &envtest.Environment{}
-	restConfig, err := controlPlane.Start()
-	if err != nil {
-		t.Fatalf("start envtest: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := controlPlane.Stop(); err != nil {
-			t.Errorf("stop envtest: %v", err)
-		}
-	})
-	client, err := klient.New(restConfig)
-	if err != nil {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	cfg := envconf.New().WithClient(client)
-	r := client.Resources()
+	var samples atomic.Int32
+	var namespaceCreates atomic.Int32
+	var deletedAfterSamples int32
+	crClient := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			obj.SetUID(types.UID(fmt.Sprintf("suite-test-%d", namespaceCreates.Add(1))))
+			return c.Create(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			deletedAfterSamples = samples.Load()
+			return c.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	cfg := envconf.New().WithClient(klient.NewFromCRClient(crClient))
+	r := cfg.Client().Resources()
 	const namespace = "disruptive-suite-test"
 	var uid string
 	checkNamespace := func(ctx context.Context) error {
@@ -66,11 +73,16 @@ func TestSuiteKeepsNamespaceUntilAllSamplesComplete(t *testing.T) {
 	t.Cleanup(func() {
 		var ns corev1.Namespace
 		err := r.Get(context.Background(), namespace, "", &ns)
-		if !apierrors.IsNotFound(err) && (err != nil || ns.DeletionTimestamp == nil) {
-			t.Errorf("suite did not clean its namespace: namespace=%+v, error=%v", ns, err)
+		if !apierrors.IsNotFound(err) {
+			t.Errorf("suite did not delete its namespace: namespace=%+v, error=%v", ns, err)
+		}
+		if deletedAfterSamples < 3 {
+			t.Errorf("namespace deleted after %d samples, want initial, periodic, and final", deletedAfterSamples)
+		}
+		if namespaceCreates.Load() != 1 {
+			t.Errorf("namespace was created %d times, want exactly once", namespaceCreates.Load())
 		}
 	})
-	var samples atomic.Int32
 	periodicStarted := make(chan struct{})
 	op := func(ctx context.Context, _ *testing.T, got *envconf.Config, ns string) error {
 		if got != cfg || ns != namespace {

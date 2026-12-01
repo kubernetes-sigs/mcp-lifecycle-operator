@@ -42,21 +42,6 @@ const createOwnershipAnnotation = "upgrade-test.mcp.x-k8s.io/create-token"
 
 func createMCPServer(ctx context.Context, cfg *envconf.Config, server *mcpv1beta1.MCPServer) error {
 	r := cfg.Client().Resources()
-	if err := createMCPServerWith(ctx, server,
-		func(ctx context.Context, obj *mcpv1beta1.MCPServer) error { return r.Create(ctx, obj) },
-		func(ctx context.Context, name, namespace string, obj *mcpv1beta1.MCPServer) error {
-			return r.Get(ctx, name, namespace, obj)
-		},
-	); err != nil {
-		return fmt.Errorf("create MCPServer: %w", err)
-	}
-	return nil
-}
-
-func createMCPServerWith(ctx context.Context, server *mcpv1beta1.MCPServer,
-	create func(context.Context, *mcpv1beta1.MCPServer) error,
-	get func(context.Context, string, string, *mcpv1beta1.MCPServer) error,
-) error {
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return fmt.Errorf("create MCPServer ownership token: %w", err)
@@ -68,13 +53,13 @@ func createMCPServerWith(ctx context.Context, server *mcpv1beta1.MCPServer,
 	ownershipToken := server.Annotations[createOwnershipAnnotation]
 	var lastErr error
 	err := wait.For(func(ctx context.Context) (bool, error) {
-		lastErr = create(ctx, server)
+		lastErr = r.Create(ctx, server)
 		if lastErr == nil {
 			return true, nil
 		}
 		if apierrors.IsAlreadyExists(lastErr) {
 			persisted := &mcpv1beta1.MCPServer{}
-			if err := get(ctx, server.Name, server.Namespace, persisted); err != nil {
+			if err := r.Get(ctx, server.Name, server.Namespace, persisted); err != nil {
 				return false, fmt.Errorf("read MCPServer after AlreadyExists: %w", err)
 			}
 			if persisted.Annotations[createOwnershipAnnotation] != ownershipToken || !sameCreateIntent(server, persisted) {
