@@ -39,6 +39,9 @@ type Endpoint struct {
 	Server string `json:"server"`
 	// URL is the in-cluster MCP endpoint URL for the server.
 	URL string `json:"url"`
+	// CABundle contains only PEM certificates. When present it replaces the
+	// system roots for this HTTPS endpoint.
+	CABundle string `json:"caBundle,omitempty"`
 }
 
 // RunnerSpec is the call-time input for running one script in a fresh sandbox.

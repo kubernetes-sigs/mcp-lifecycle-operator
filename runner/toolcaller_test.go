@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -113,6 +114,25 @@ func TestMCPToolCallerCallSuccess(t *testing.T) {
 	}
 	if got := lastAuth(); got != "" {
 		t.Errorf("Authorization = %q; want no header from the runner", got)
+	}
+}
+
+func TestMCPToolCallerTrustsEndpointCA(t *testing.T) {
+	server := httptest.NewTLSServer(newTestMCPHandler(nil))
+	t.Cleanup(server.Close)
+	bundle := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	caller := newMCPToolCaller([]codemode.Endpoint{{
+		Server: "backend", URL: server.URL, CABundle: string(bundle),
+	}})
+	t.Cleanup(caller.closeAll)
+
+	result, err := caller.Call(t.Context(), "backend", "ping", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, ok := result.(map[string]any)
+	if !ok || out["pong"] != true {
+		t.Fatalf("got %v, want pong=true", result)
 	}
 }
 
@@ -300,6 +320,38 @@ func TestMCPToolCallerRetryAfterSessionLossReconnects(t *testing.T) {
 	}
 	if out, ok := res.(map[string]any); !ok || out["pong"] != true {
 		t.Errorf("retry result = %v; want pong=true", res)
+	}
+}
+
+func TestEngineCanCatchBackendServiceUnavailable(t *testing.T) {
+	handler := newTestMCPHandler(nil)
+	var unavailable atomic.Bool
+	var rejectedCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if unavailable.Load() && r.Method == http.MethodPost {
+			rejectedCalls.Add(1)
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	caller := newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: srv.URL}})
+	t.Cleanup(caller.closeAll)
+	warmCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := caller.Call(warmCtx, "backend", "ping", nil); err != nil {
+		t.Fatalf("initial call: %v", err)
+	}
+	unavailable.Store(true)
+
+	result, err := runEngine(t, caller, []string{"backend"},
+		`try { tools.backend.ping(); } catch (e) { return e.name; }`, time.Second)
+	if err != nil || result != "ToolUnavailable" {
+		t.Fatalf("Run = (%v, %v); want a catchable ToolUnavailable", result, err)
+	}
+	if got := rejectedCalls.Load(); got != 1 {
+		t.Errorf("backend received %d calls while unavailable; want one attempt", got)
 	}
 }
 

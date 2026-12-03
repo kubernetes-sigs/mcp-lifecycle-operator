@@ -38,8 +38,12 @@ import (
 )
 
 func generateSelfSignedCAPEM() ([]byte, *x509.Certificate) {
+	return generateSelfSignedCAPEMWith(NewGomega(Fail))
+}
+
+func generateSelfSignedCAPEMWith(g Gomega) ([]byte, *x509.Certificate) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	Expect(err).NotTo(HaveOccurred())
+	g.Expect(err).NotTo(HaveOccurred())
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "test-ca"},
@@ -49,9 +53,9 @@ func generateSelfSignedCAPEM() ([]byte, *x509.Certificate) {
 		BasicConstraintsValid: true,
 	}
 	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	Expect(err).NotTo(HaveOccurred())
+	g.Expect(err).NotTo(HaveOccurred())
 	cert, err := x509.ParseCertificate(certDER)
-	Expect(err).NotTo(HaveOccurred())
+	g.Expect(err).NotTo(HaveOccurred())
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	return pemBytes, cert
 }

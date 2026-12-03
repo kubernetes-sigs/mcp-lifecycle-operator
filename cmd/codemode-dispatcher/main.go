@@ -48,6 +48,7 @@ const (
 	envEndpoints      = "MCPTOOLSET_ENDPOINTS"
 	envDefaultTimeout = "MCPTOOLSET_DEFAULT_TIMEOUT_SECONDS"
 	envListenAddr     = "MCPTOOLSET_LISTEN_ADDR"
+	envCleanupOnly    = "MCPTOOLSET_CLEANUP_ONLY"
 )
 
 const (
@@ -79,6 +80,9 @@ func main() {
 }
 
 func run(ctx context.Context, logger logr.Logger) error {
+	if os.Getenv(envCleanupOnly) == "true" {
+		return runToolsetCleanup(ctx, logger)
+	}
 	d, addr, err := buildDispatcher()
 	if err != nil {
 		return fmt.Errorf("building dispatcher: %w", err)
@@ -89,6 +93,26 @@ func run(ctx context.Context, logger logr.Logger) error {
 		return fmt.Errorf("listening on %s: %w", addr, err)
 	}
 	return runDispatcher(ctx, d, listener, logger)
+}
+
+// runToolsetCleanup is the one-shot entry point for the controller's cleanup
+// Job. No dispatcher listens for requests while the Job owns cleanup.
+func runToolsetCleanup(ctx context.Context, logger logr.Logger) error {
+	namespace, toolset := os.Getenv(envNamespace), os.Getenv(envToolset)
+	if namespace == "" || toolset == "" {
+		return errors.New("cleanup requires a toolset name and namespace")
+	}
+	gateway, err := openshell.New(os.Getenv(codemode.EnvOpenShellConfigDir))
+	if err != nil {
+		return fmt.Errorf("configuring OpenShell cleanup: %w", err)
+	}
+	sweepCtx, cancel := context.WithTimeout(ctx, orphanSweepTimeout)
+	deleted, cleanupErr := gateway.CleanupToolset(sweepCtx, namespace, toolset)
+	cancel()
+	if deleted > 0 {
+		logger.Info("Deleted OpenShell sandboxes", "namespace", namespace, "toolset", toolset, "count", deleted)
+	}
+	return errors.Join(cleanupErr, gateway.Close())
 }
 
 func runDispatcher(ctx context.Context, d *dispatcher, listener net.Listener, logger logr.Logger) error {
