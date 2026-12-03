@@ -35,3 +35,15 @@ jobs:
 
       - name: Verify the Dockerfile is not older than go.mod
         run: make verify-go-version
+
+  verify-runner-image:
+    name: Verify Code Mode runner image builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the runner image
+        run: make docker-build-runner RUNNER_IMG=example.com/mcplo-runner:verify
