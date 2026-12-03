@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -48,21 +49,31 @@ const (
 // MCP protocol using the go-sdk client. Sessions are established lazily and
 // reused across calls within a single execution.
 type mcpToolCaller struct {
-	endpoints map[string]string // server name -> URL
+	endpoints map[string]codemode.Endpoint
 
 	mu       sync.Mutex
-	sessions map[string]*mcp.ClientSession
+	sessions map[string]*backendSession
 	closing  sync.WaitGroup
+}
+
+type backendSession struct {
+	*mcp.ClientSession
+	httpClient *http.Client
+}
+
+func (s *backendSession) close() {
+	_ = s.Close()
+	s.httpClient.CloseIdleConnections()
 }
 
 // newMCPToolCaller builds a caller for the given allow-listed endpoints.
 func newMCPToolCaller(endpoints []codemode.Endpoint) *mcpToolCaller {
 	m := &mcpToolCaller{
-		endpoints: make(map[string]string, len(endpoints)),
-		sessions:  make(map[string]*mcp.ClientSession),
+		endpoints: make(map[string]codemode.Endpoint, len(endpoints)),
+		sessions:  make(map[string]*backendSession),
 	}
 	for _, e := range endpoints {
-		m.endpoints[e.Server] = e.URL
+		m.endpoints[e.Server] = e
 	}
 	return m
 }
@@ -121,7 +132,7 @@ func toolCallError(ctx context.Context, server, operation string, err error) *Ru
 }
 
 // session returns a connected session for the server, dialing on first use.
-func (m *mcpToolCaller) session(ctx context.Context, server string) (*mcp.ClientSession, error) {
+func (m *mcpToolCaller) session(ctx context.Context, server string) (*backendSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -143,7 +154,7 @@ func (m *mcpToolCaller) session(ctx context.Context, server string) (*mcp.Client
 		return nil, err
 	}
 	transport := &mcp.StreamableClientTransport{
-		Endpoint:             endpoint,
+		Endpoint:             endpoint.URL,
 		HTTPClient:           httpClient,
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
@@ -151,22 +162,24 @@ func (m *mcpToolCaller) session(ctx context.Context, server string) (*mcp.Client
 
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		return nil, err
 	}
-	m.sessions[server] = session
-	return session, nil
+	backend := &backendSession{ClientSession: session, httpClient: httpClient}
+	m.sessions[server] = backend
+	return backend, nil
 }
 
 // dropSession removes the cached session for server, if it is still the given
 // one, and closes it. The next call to the server dials a new session.
-func (m *mcpToolCaller) dropSession(server string, session *mcp.ClientSession) {
+func (m *mcpToolCaller) dropSession(server string, session *backendSession) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sessions[server] == session {
 		delete(m.sessions, server)
 		// The SDK bounds the DELETE. Keep that wait out of the script's
 		// retry path, but include it in final cleanup.
-		m.closing.Go(func() { _ = session.Close() })
+		m.closing.Go(session.close)
 	}
 }
 
@@ -175,7 +188,7 @@ func (m *mcpToolCaller) dropSession(server string, session *mcp.ClientSession) {
 func (m *mcpToolCaller) closeAll() {
 	m.mu.Lock()
 	for _, session := range m.sessions {
-		m.closing.Go(func() { _ = session.Close() })
+		m.closing.Go(session.close)
 	}
 	clear(m.sessions)
 	m.mu.Unlock()

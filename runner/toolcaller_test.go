@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -113,6 +114,25 @@ func TestMCPToolCallerCallSuccess(t *testing.T) {
 	}
 	if got := lastAuth(); got != "" {
 		t.Errorf("Authorization = %q; want no header from the runner", got)
+	}
+}
+
+func TestMCPToolCallerTrustsEndpointCA(t *testing.T) {
+	server := httptest.NewTLSServer(newTestMCPHandler(nil))
+	t.Cleanup(server.Close)
+	bundle := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	caller := newMCPToolCaller([]codemode.Endpoint{{
+		Server: "backend", URL: server.URL, CABundle: string(bundle),
+	}})
+	t.Cleanup(caller.closeAll)
+
+	result, err := caller.Call(t.Context(), "backend", "ping", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, ok := result.(map[string]any)
+	if !ok || out["pong"] != true {
+		t.Fatalf("got %v, want pong=true", result)
 	}
 }
 

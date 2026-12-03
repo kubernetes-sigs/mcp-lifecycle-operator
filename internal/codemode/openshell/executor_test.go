@@ -45,7 +45,9 @@ func TestSandboxPolicy(t *testing.T) {
 	policy, err := sandboxPolicy([]codemode.Endpoint{
 		{Server: "first", URL: "http://allowed.codemode-os.svc.cluster.local:8080/mcp"},
 		{Server: "duplicate", URL: "http://allowed.codemode-os.svc.cluster.local:8080/another"},
+		{Server: "shared-http", URL: "http://second.codemode-os.svc.cluster.local:443/mcp"},
 		{Server: "second", URL: "https://second.codemode-os.svc.cluster.local/mcp"},
+		{Server: "shared-http-later", URL: "http://second.codemode-os.svc.cluster.local:443/another"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +60,8 @@ func TestSandboxPolicy(t *testing.T) {
 		t.Fatalf("unexpected permitted binaries: %+v", rule.Binaries)
 	}
 	if len(rule.Endpoints) != 2 || rule.Endpoints[0].Host != "allowed.codemode-os.svc.cluster.local" ||
-		rule.Endpoints[0].Port != 8080 || rule.Endpoints[1].Port != 443 {
+		rule.Endpoints[0].Port != 8080 || rule.Endpoints[0].TLS != openv1.NetworkTLSModeUnspecified ||
+		rule.Endpoints[1].Port != 443 || rule.Endpoints[1].TLS != openv1.NetworkTLSModeSkip {
 		t.Fatalf("unexpected permitted endpoints: %+v", rule.Endpoints)
 	}
 }

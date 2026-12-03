@@ -187,12 +187,14 @@ func (e *Executor) Close() error {
 	return e.gateway.Close()
 }
 
-// ValidateEndpoints reports whether OpenShell can build a sandbox network
-// policy for endpoints. The MCPToolset controller calls it at reconcile time
-// so that an unusable endpoint surfaces on the toolset status instead of
-// failing every execution.
+// ValidateEndpoints checks whether OpenShell can build a sandbox network
+// policy for endpoints and deliver them to the runner. The MCPToolset
+// controller uses these checks to surface failures in toolset status.
 func ValidateEndpoints(endpoints []codemode.Endpoint) error {
-	_, err := sandboxPolicy(endpoints)
+	if _, err := sandboxPolicy(endpoints); err != nil {
+		return err
+	}
+	_, err := marshalRunnerEndpoints(endpoints)
 	return err
 }
 
@@ -215,12 +217,6 @@ func (e *Executor) Execute(ctx context.Context, spec codemode.RunnerSpec) ([]byt
 	env, err := runnerEnv(spec)
 	if err != nil {
 		return nil, err
-	}
-	for name, value := range env {
-		if len(value) > maxExecValueBytes {
-			return nil, fmt.Errorf("sandbox environment value %s is %d bytes, above the limit of %d bytes: %w",
-				name, len(value), maxExecValueBytes, codemode.ErrInputTooLarge)
-		}
 	}
 	command := scriptCommand(spec.Code)
 	if n := shellCommandLen(command, env); n > maxShellCommandBytes {
@@ -291,7 +287,7 @@ func exitError(what string, result *openv1.ExecResult) error {
 // runnerEnv builds the exec environment of the run call. The runner inputs
 // travel with the exec call and stay out of the persistent sandbox spec.
 func runnerEnv(spec codemode.RunnerSpec) (map[string]string, error) {
-	endpoints, err := codemode.MarshalEndpoints(spec.AllowedEndpoints)
+	endpoints, err := marshalRunnerEndpoints(spec.AllowedEndpoints)
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +295,18 @@ func runnerEnv(spec codemode.RunnerSpec) (map[string]string, error) {
 		codemode.EnvEndpoints:      endpoints,
 		codemode.EnvTimeoutSeconds: strconv.FormatInt(int64(spec.Timeout.Seconds()), 10),
 	}, nil
+}
+
+func marshalRunnerEndpoints(endpoints []codemode.Endpoint) (string, error) {
+	value, err := codemode.MarshalEndpoints(endpoints)
+	if err != nil {
+		return "", err
+	}
+	if len(value) > maxExecValueBytes {
+		return "", fmt.Errorf("sandbox environment value %s is %d bytes, above the limit of %d bytes: %w",
+			codemode.EnvEndpoints, len(value), maxExecValueBytes, codemode.ErrInputTooLarge)
+	}
+	return value, nil
 }
 
 // createSandbox creates the execution sandbox and returns its name. It deletes
