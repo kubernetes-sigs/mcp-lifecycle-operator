@@ -87,9 +87,30 @@ USER 65532:65532
 
 ENTRYPOINT ["/manager"]
 
-# Code-mode data-plane image. It is built from the same module as the manager
-# but ships as a separate image, so executions never run through the operator
-# and keep working while the operator is down.
+# Code-mode data-plane images. They are built from the same module as the
+# manager but ship as separate images, so executions never run through the
+# operator and keep working while the operator is down.
+
+# Build the code-mode dispatcher (execute_code MCP server).
+FROM --platform=${BUILDPLATFORM} golang:1.27.4 AS dispatcher-builder
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /workspace
+COPY go.mod go.mod
+COPY go.sum go.sum
+RUN go mod download
+
+COPY . .
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o execute-code ./cmd/execute-code
+
+FROM gcr.io/distroless/static:nonroot AS dispatcher
+WORKDIR /
+COPY --from=dispatcher-builder /workspace/execute-code .
+USER 65532:65532
+
+ENTRYPOINT ["/execute-code"]
 
 # Build the portable code-mode runner. The runner binary has no OpenShell
 # dependency.

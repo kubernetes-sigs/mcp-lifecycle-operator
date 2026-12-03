@@ -13,9 +13,10 @@ GIT_IMAGE_TAG = v$(shell date +%Y%m%d)-$(shell git describe --always --dirty)
 # Image URL to use all building/pushing image targets
 IMG ?= $(IMAGE_TAG_BASE):$(IMAGE_TAG)
 
-# Code-mode data-plane image (runner). It is built from the same module as the
-# manager but shipped as a separate image, so executions never run through the
-# operator.
+# Code-mode data-plane images (dispatcher and runner). They are built from the
+# same module as the manager but shipped as separate images, so executions
+# never run through the operator.
+DISPATCHER_IMG ?= $(IMAGE_TAG_BASE)-execute-code:$(IMAGE_TAG)
 RUNNER_IMG ?= $(IMAGE_TAG_BASE)-runner:$(IMAGE_TAG)
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
@@ -354,6 +355,10 @@ docker-build-debug: ## Build docker image with Delve for remote debugging.
 .PHONY: docker-build-cover
 docker-build-cover: ## Build a coverage-instrumented manager image for E2E code coverage (see #177).
 	$(CONTAINER_TOOL) build --target coverage -t $(COVERAGE_IMG) .
+
+.PHONY: docker-build-dispatcher
+docker-build-dispatcher: ## Build the code-mode dispatcher (execute_code) image.
+	$(CONTAINER_TOOL) build --target dispatcher -t $(DISPATCHER_IMG) .
 
 .PHONY: docker-build-runner
 docker-build-runner: ## Build the code-mode runner image that OpenShell starts for each execution.

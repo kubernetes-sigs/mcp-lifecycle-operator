@@ -59,6 +59,11 @@ type RunnerSpec struct {
 	Timeout time.Duration
 }
 
+// EnvOpenShellConfigDir tells the dispatcher where the controller mounted the
+// operator-level OpenShell gateway Secret. The OpenShell executor reads its
+// gateway connection settings from that directory.
+const EnvOpenShellConfigDir = "MCPTOOLSET_OPENSHELL_CONFIG_DIR"
+
 // ErrExecutionTimeout reports that the submitted code did not finish within
 // its execution timeout. An executor wraps it so that the dispatcher reports a
 // TimeoutError rather than a BackendError.
