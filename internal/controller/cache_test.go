@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -58,21 +59,38 @@ func TestCacheOptions(t *testing.T) {
 		t.Fatal("Pod ByObject.Transform is nil")
 	}
 
+	wantContainerStatuses := []corev1.ContainerStatus{{
+		Name:  "mcp",
+		Ready: true,
+	}}
+	// Init-container CrashLoopBackOff with prior exit code and restart count
+	// mirrors the fields pod diagnostics read for Ready-condition reporting.
+	wantInitContainerStatuses := []corev1.ContainerStatus{{
+		Name:         "init",
+		Ready:        false,
+		RestartCount: 3,
+		State: corev1.ContainerState{
+			Waiting: &corev1.ContainerStateWaiting{Reason: WaitingReasonCrashLoopBackOff},
+		},
+		LastTerminationState: corev1.ContainerState{
+			Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
+		},
+	}}
+
 	pod := &corev1.Pod{
-		Name:        "p",
+		Name: "p",
+		Labels: map[string]string{
+			LabelKeyMCPServer: "demo",
+		},
 		Annotations: map[string]string{"k": "v"},
 		ManagedFields: []metav1.ManagedFieldsEntry{
 			{Manager: "kubectl"},
 		},
 		Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways},
 		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			ContainerStatuses: []corev1.ContainerStatus{
-				{Name: "mcp", Ready: true},
-			},
-			InitContainerStatuses: []corev1.ContainerStatus{
-				{Name: "init", Ready: true},
-			},
+			Phase:                 corev1.PodRunning,
+			ContainerStatuses:     wantContainerStatuses,
+			InitContainerStatuses: wantInitContainerStatuses,
 		},
 	}
 	out, err := byObject.Transform(pod)
@@ -92,14 +110,17 @@ func TestCacheOptions(t *testing.T) {
 	if transformed.ManagedFields != nil {
 		t.Fatalf("ManagedFields = %v, want nil", transformed.ManagedFields)
 	}
+	if got := transformed.Labels[LabelKeyMCPServer]; got != "demo" {
+		t.Fatalf("Labels[%q] = %q, want demo (findMCPServersForPod maps pods via this label)", LabelKeyMCPServer, got)
+	}
 	if transformed.Status.Phase != "" {
 		t.Fatalf("Status.Phase = %q, want empty", transformed.Status.Phase)
 	}
-	if len(transformed.Status.ContainerStatuses) != 1 || transformed.Status.ContainerStatuses[0].Name != "mcp" {
-		t.Fatalf("ContainerStatuses = %+v", transformed.Status.ContainerStatuses)
+	if !reflect.DeepEqual(transformed.Status.ContainerStatuses, wantContainerStatuses) {
+		t.Fatalf("ContainerStatuses = %#v, want %#v", transformed.Status.ContainerStatuses, wantContainerStatuses)
 	}
-	if len(transformed.Status.InitContainerStatuses) != 1 || transformed.Status.InitContainerStatuses[0].Name != "init" {
-		t.Fatalf("InitContainerStatuses = %+v", transformed.Status.InitContainerStatuses)
+	if !reflect.DeepEqual(transformed.Status.InitContainerStatuses, wantInitContainerStatuses) {
+		t.Fatalf("InitContainerStatuses = %#v, want %#v", transformed.Status.InitContainerStatuses, wantInitContainerStatuses)
 	}
 }
 
