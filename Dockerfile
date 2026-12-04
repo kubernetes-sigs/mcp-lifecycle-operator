@@ -86,3 +86,33 @@ COPY --from=coverage-builder /workspace/manager .
 USER 65532:65532
 
 ENTRYPOINT ["/manager"]
+
+# Code-mode data-plane image. It is built from the same module as the manager
+# but ships as a separate image, so executions never run through the operator
+# and keep working while the operator is down.
+
+# Build the portable code-mode runner. The runner binary has no OpenShell
+# dependency.
+FROM --platform=${BUILDPLATFORM} golang:1.27.4 AS runner-builder
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /workspace
+COPY go.mod go.mod
+COPY go.sum go.sum
+RUN go mod download
+
+COPY . .
+
+# Output to /out/runner, not /workspace/runner: the latter is the source package
+# directory, and `go build -o` into an existing directory fails (or nests the
+# binary). /out keeps the binary path unambiguous for the COPY stage below.
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o /out/runner ./runner
+
+# The OpenShell sandbox runs the runner through /bin/sh and needs base64 to
+# decode the script and sleep to keep the sandbox alive, so the runner image
+# uses a UBI base instead of distroless.
+FROM registry.access.redhat.com/ubi9/ubi-minimal:latest AS runner
+COPY --from=runner-builder /out/runner /usr/local/bin/runner
+USER 65532:65532
+ENTRYPOINT ["/usr/local/bin/runner"]
