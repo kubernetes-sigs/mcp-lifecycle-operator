@@ -27,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -325,4 +326,65 @@ func TestValidateCreate_NoContainerImage(t *testing.T) {
 	}
 	_, err := v.ValidateCreate(testContext(), mcpServer)
 	assert.NoError(t, err)
+}
+
+func TestValidateCreate_PrivilegedSecurityContextDenied(t *testing.T) {
+	v := &MCPServerCustomValidator{
+		Policy: &webhookpolicy.AdmissionPolicy{
+			DisallowPrivilegedSecurityContext: true,
+		},
+	}
+	mcpServer := newMCPServer("ghcr.io/mcp/server:v1")
+	mcpServer.Spec.Runtime.Security.SecurityContext = &corev1.SecurityContext{
+		Privileged: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+	}
+	_, err := v.ValidateCreate(testContext(), mcpServer)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "privileged")
+}
+
+func TestValidateCreate_PrivilegedPodSecurityContextDenied(t *testing.T) {
+	v := &MCPServerCustomValidator{
+		Policy: &webhookpolicy.AdmissionPolicy{
+			DisallowPrivilegedSecurityContext: true,
+		},
+	}
+	mcpServer := newMCPServer("ghcr.io/mcp/server:v1")
+	mcpServer.Spec.Runtime.Security.PodSecurityContext = &corev1.PodSecurityContext{
+		RunAsUser: ptr.To[int64](0),
+	}
+	_, err := v.ValidateCreate(testContext(), mcpServer)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "running as UID 0")
+}
+
+func TestValidateCreate_PrivilegedSecurityContextAllowedWhenPolicyOptsOut(t *testing.T) {
+	v := &MCPServerCustomValidator{
+		Policy: &webhookpolicy.AdmissionPolicy{
+			DisallowPrivilegedSecurityContext: false,
+		},
+	}
+	mcpServer := newMCPServer("ghcr.io/mcp/server:v1")
+	mcpServer.Spec.Runtime.Security.SecurityContext = &corev1.SecurityContext{
+		Privileged: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+	}
+	_, err := v.ValidateCreate(testContext(), mcpServer)
+	assert.NoError(t, err)
+}
+
+func TestValidateCreate_PrivilegedSecurityContextCombinedWithAllowlist(t *testing.T) {
+	v := &MCPServerCustomValidator{
+		Policy: &webhookpolicy.AdmissionPolicy{
+			ImageAllowlist:                    []string{"ghcr.io/allowed/"},
+			DisallowPrivilegedSecurityContext: true,
+		},
+	}
+	mcpServer := newMCPServer("docker.io/bad/server:latest")
+	mcpServer.Spec.Runtime.Security.SecurityContext = &corev1.SecurityContext{
+		Privileged: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+	}
+	_, err := v.ValidateCreate(testContext(), mcpServer)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not match any allowed registry prefix")
+	assert.Contains(t, err.Error(), "privileged")
 }
