@@ -1,0 +1,462 @@
+/*
+Copyright 2026 The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/codemode"
+)
+
+// Typed error strings mirror the runner's taxonomy. The dispatcher
+// produces TimeoutError/BackendError on the execution path and InvalidRequest
+// for a caller argument that can never succeed on retry; ScriptError only ever
+// originates inside the sandbox and reaches the caller unchanged.
+const (
+	errTypeTimeout = "TimeoutError"
+	errTypeBackend = "BackendError"
+	errTypeInvalid = "InvalidRequest"
+)
+
+// maxTimeout caps any execution's time budget - caller-supplied or the toolset
+// default - so one execution cannot hold a sandbox indefinitely. It matches the
+// MCPToolset spec.timeoutSeconds maximum (3600s), so a validly configured default
+// is never silently truncated.
+const maxTimeout = 60 * time.Minute
+
+// maxCodeBytes caps the size of a submitted script. The dispatcher rejects a
+// larger script before it starts a sandbox, so oversize input never consumes
+// sandbox capacity. The OpenShell executor sends the script base64-encoded as
+// exec arguments. The gateway joins the exec call into one command string, and
+// the sandbox passes that string to "sh -c" as a single argument, which Linux
+// limits to 128 KiB. Base64 grows the script by a third, so a 64 KiB script
+// leaves room for the decoding program and the endpoint list. The executor
+// checks the exact length and rejects a longer command with
+// codemode.ErrInputTooLarge. Delivery switches to stdin once the OpenShell Go
+// SDK exposes ExecOptions.Stdin (sdk-go PR 105).
+const maxCodeBytes = 64 * 1024
+
+// maxConcurrentExecutions bounds how many sandboxes one dispatcher runs at
+// once. Each execution provisions a sandbox, so an unbounded burst of
+// execute_code calls could exhaust node capacity.
+const (
+	maxConcurrentExecutions = 10
+	maxExecutionSlotWait    = 5 * time.Second
+)
+
+// Discovery (list_toolsets / describe_tool) dials each backend MCP server to read
+// its own tools/list. backendListTimeout bounds a single backend lookup so one
+// slow or unreachable server cannot stall discovery.
+const (
+	dispatcherClientName    = "mcp-code-mode-dispatcher"
+	dispatcherClientVersion = "v0.1.0"
+	backendListTimeout      = 15 * time.Second
+)
+
+// executor runs one script in a fresh, isolated sandbox and returns the
+// runner's stdout envelope (JSON: {"result":...} or {"error":{...}}). The
+// implementation owns the sandbox for the whole call and removes it before
+// returning. When ctx expires, Execute returns promptly so the dispatcher can
+// surface a timeout rather than hang.
+type executor interface {
+	Execute(ctx context.Context, spec codemode.RunnerSpec) ([]byte, error)
+}
+
+// dispatcher serves the execute_code data plane for exactly one MCPToolset. It
+// calls the OpenShell gateway directly, so executions never go through the
+// operator.
+type dispatcher struct {
+	toolset        string
+	executor       executor
+	namespace      string
+	runnerImage    string
+	endpoints      []codemode.Endpoint
+	defaultTimeout time.Duration
+	// startBudget is the time the executor may spend on starting a sandbox
+	// before the execution timeout begins. It extends the dispatcher's
+	// overall deadline so that a cold start does not consume the timeout.
+	startBudget time.Duration
+
+	// listBackend fetches a backend server's tool catalog for discovery. It
+	// defaults to liveBackendTools (a real MCP tools/list) and is overridable in
+	// tests so discovery can be exercised without a live backend.
+	listBackend backendLister
+
+	// sem bounds concurrent executions (one in-flight sandbox per slot). A nil
+	// channel disables the bound (used by unit tests that drive run directly);
+	// buildDispatcher installs a buffered channel of maxConcurrentExecutions.
+	sem chan struct{}
+}
+
+// backendLister fetches one backend server's tool catalog over MCP.
+type backendLister func(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error)
+
+// backendTool is a backend tool definition as returned by tools/list, including
+// its full input schema (used by describe_tool).
+type backendTool struct {
+	Name        string
+	Description string
+	InputSchema any
+}
+
+// executeCodeInput is the execute_code tool argument shape.
+type executeCodeInput struct {
+	Code    string `json:"code" jsonschema:"the script to run against the toolset"`
+	Toolset string `json:"toolset" jsonschema:"the toolset to run against"`
+	Timeout int    `json:"timeout,omitempty" jsonschema:"per-execution time budget in seconds"`
+}
+
+// toolError is the typed error body that lets the caller tell failure kinds
+// apart.
+type toolError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+// executeCodeOutput is the single result-or-error envelope returned to the
+// caller. It is wire-compatible with the runner's stdout envelope, so a
+// sandbox result unmarshals into it directly.
+type executeCodeOutput struct {
+	Result any        `json:"result,omitempty"`
+	Error  *toolError `json:"error,omitempty"`
+}
+
+// listToolsetsOutput is the list_toolsets result.
+type listToolsetsOutput struct {
+	Toolsets []toolsetInfo `json:"toolsets"`
+}
+
+type toolsetInfo struct {
+	Name    string       `json:"name"`
+	Servers []serverInfo `json:"servers"`
+}
+
+// serverInfo describes one backend MCP server and the tools it exposes. Tools is
+// populated live from the backend's own tools/list so an agent can discover what
+// to call without the tool list being hand-fed into its prompt (progressive
+// disclosure). Error is set, and Tools left empty, when the catalog could not be
+// fetched; the server is still listed so the agent knows it exists.
+type serverInfo struct {
+	Name  string     `json:"name"`
+	Tools []toolInfo `json:"tools,omitempty"`
+	Error string     `json:"error,omitempty"`
+}
+
+// toolInfo is the discovery-level view of a backend tool: enough to choose it,
+// not its full schema. Call describe_tool for the input schema.
+type toolInfo struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// describeToolInput is the describe_tool tool argument shape.
+type describeToolInput struct {
+	Server string `json:"server" jsonschema:"the backend server that owns the tool"`
+	Tool   string `json:"tool" jsonschema:"the tool to describe"`
+}
+
+// describeToolOutput returns a single backend tool's full definition, including
+// its input schema, so the agent can construct a correct tools.call(...).
+type describeToolOutput struct {
+	Server      string     `json:"server"`
+	Tool        string     `json:"tool"`
+	Description string     `json:"description,omitempty"`
+	InputSchema any        `json:"inputSchema,omitempty"`
+	Error       *toolError `json:"error,omitempty"`
+}
+
+// run executes a script against the dispatcher's toolset and returns the single
+// result-or-error envelope.
+func (d *dispatcher) run(ctx context.Context, in executeCodeInput) executeCodeOutput {
+	if in.Toolset != d.toolset {
+		// A wrong toolset name is a caller error, not a backend failure: retrying
+		// the same request can never succeed.
+		return invalidOutput("unknown toolset %q (this endpoint serves %q)", in.Toolset, d.toolset)
+	}
+
+	if len(in.Code) > maxCodeBytes {
+		return invalidOutput("code is %d bytes, which exceeds the limit of %d bytes", len(in.Code), maxCodeBytes)
+	}
+
+	timeout := d.timeoutFor(in.Timeout)
+
+	// Wait briefly for capacity before starting the sandbox execution clock.
+	if d.sem != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, min(timeout, maxExecutionSlotWait))
+		select {
+		case d.sem <- struct{}{}:
+		case <-waitCtx.Done():
+			cancel()
+			return timeoutOutput("timed out waiting for an execution slot")
+		}
+		cancel()
+		defer func() { <-d.sem }()
+	}
+
+	// The overall budget is the sandbox start budget plus the timeout plus
+	// slack for result retrieval, so a stuck executor surfaces as a typed
+	// error, not a hang. The executor enforces the timeout on the execution
+	// itself.
+	ctx, cancel := context.WithTimeout(ctx, d.startBudget+timeout+30*time.Second)
+	defer cancel()
+
+	spec := codemode.RunnerSpec{
+		Namespace:        d.namespace,
+		Toolset:          d.toolset,
+		RunnerImage:      d.runnerImage,
+		AllowedEndpoints: d.endpoints,
+		Code:             in.Code,
+		Timeout:          timeout,
+	}
+
+	raw, err := d.executor.Execute(ctx, spec)
+	if err != nil {
+		if errors.Is(err, codemode.ErrExecutionTimeout) || ctx.Err() == context.DeadlineExceeded {
+			return timeoutOutput("execution exceeded the time budget")
+		}
+		if errors.Is(err, codemode.ErrInputTooLarge) {
+			return invalidOutput("%v", err)
+		}
+		return backendOutput("executing code: %v", err)
+	}
+
+	var out executeCodeOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return backendOutput("decoding sandbox result: %v", err)
+	}
+	return out
+}
+
+// timeoutFor resolves the effective timeout: a positive caller value else the
+// dispatcher default, in both cases clamped to maxTimeout so no execution can
+// hold a sandbox beyond the hard ceiling.
+func (d *dispatcher) timeoutFor(seconds int) time.Duration {
+	t := d.defaultTimeout
+	if seconds > 0 {
+		if seconds > int(maxTimeout/time.Second) {
+			return maxTimeout
+		}
+		t = time.Duration(seconds) * time.Second
+	}
+	if t > maxTimeout {
+		return maxTimeout
+	}
+	return t
+}
+
+// listToolsets reports the single toolset this dispatcher serves together
+// with each backend server's tool names and descriptions, discovered live from
+// the backends' own tools/list. This gives the agent progressive disclosure: it
+// can see what it can call without the tool list being hand-fed into its prompt.
+// Authorization is coarse. Any caller that can reach this dispatcher may use
+// its toolset.
+func (d *dispatcher) listToolsets(ctx context.Context) listToolsetsOutput {
+	// Dial the backends concurrently: the lookups are independent and each is
+	// already bounded by backendListTimeout, so total latency stays ~one lookup
+	// instead of scaling with the number of servers. Each goroutine writes its own
+	// slice index, preserving endpoint order without a shared-write race.
+	servers := make([]serverInfo, len(d.endpoints))
+	var wg sync.WaitGroup
+	for i, ep := range d.endpoints {
+		wg.Add(1)
+		go func(i int, ep codemode.Endpoint) {
+			defer wg.Done()
+			si := serverInfo{Name: ep.Server}
+			tools, err := d.backendTools(ctx, ep)
+			if err != nil {
+				// Degrade gracefully: list the server so the agent knows it exists,
+				// but surface why its catalog is unavailable.
+				si.Error = err.Error()
+			} else {
+				si.Tools = make([]toolInfo, 0, len(tools))
+				for _, t := range tools {
+					si.Tools = append(si.Tools, toolInfo{Name: t.Name, Description: t.Description})
+				}
+			}
+			servers[i] = si
+		}(i, ep)
+	}
+	wg.Wait()
+	return listToolsetsOutput{Toolsets: []toolsetInfo{{Name: d.toolset, Servers: servers}}}
+}
+
+// describeTool returns a single backend tool's full definition (description plus
+// input schema) so the agent can build a correct tools.call(...). The server
+// must belong to this dispatcher's toolset.
+func (d *dispatcher) describeTool(ctx context.Context, in describeToolInput) describeToolOutput {
+	out := describeToolOutput{Server: in.Server, Tool: in.Tool}
+
+	ep, found := d.endpointFor(in.Server)
+	if !found {
+		// Caller named a server outside this toolset: a request error, not a
+		// backend failure.
+		out.Error = &toolError{Type: errTypeInvalid, Message: fmt.Sprintf("unknown server %q in toolset %q", in.Server, d.toolset)}
+		return out
+	}
+
+	tools, err := d.backendTools(ctx, ep)
+	if err != nil {
+		out.Error = &toolError{Type: errTypeBackend, Message: fmt.Sprintf("listing tools on %q: %v", in.Server, err)}
+		return out
+	}
+	for _, t := range tools {
+		if t.Name == in.Tool {
+			out.Description = t.Description
+			out.InputSchema = t.InputSchema
+			return out
+		}
+	}
+	// The server was reachable but has no such tool: a caller request error.
+	out.Error = &toolError{Type: errTypeInvalid, Message: fmt.Sprintf("tool %q not found on server %q", in.Tool, in.Server)}
+	return out
+}
+
+// endpointFor returns the allow-listed endpoint for a server name.
+func (d *dispatcher) endpointFor(server string) (codemode.Endpoint, bool) {
+	for _, ep := range d.endpoints {
+		if ep.Server == server {
+			return ep, true
+		}
+	}
+	return codemode.Endpoint{}, false
+}
+
+// backendTools fetches one backend server's tool catalog, applying the per-lookup
+// timeout and falling back to the live MCP lister when none is injected.
+func (d *dispatcher) backendTools(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error) {
+	lister := d.listBackend
+	if lister == nil {
+		lister = liveBackendTools
+	}
+	ctx, cancel := context.WithTimeout(ctx, backendListTimeout)
+	defer cancel()
+	return lister(ctx, ep)
+}
+
+// liveBackendTools connects to a backend MCP server and returns its tools/list.
+//
+// Discovery is unauthenticated: a backend that requires auth to enumerate tools
+// surfaces as an error and is still listed. In-cluster MCP servers that
+// authorize via their own ServiceAccount (the kubernetes-mcp pattern)
+// enumerate fine.
+func liveBackendTools(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error) {
+	httpClient, err := codemode.EndpointHTTPClient(ep.URL, backendListTimeout)
+	if err != nil {
+		return nil, err
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: dispatcherClientName, Version: dispatcherClientVersion}, nil)
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             ep.URL,
+		HTTPClient:           httpClient,
+		DisableStandaloneSSE: true,
+		MaxRetries:           -1,
+	}
+	session, err := client.Connect(ctx, transport, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = session.Close() }()
+
+	// Use the SDK's Tools iterator, which follows the tools/list cursor across
+	// pages. A plain ListTools returns only the first page, so a backend that
+	// paginates its catalog would hide its later tools from discovery.
+	var tools []backendTool
+	for t, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, backendTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
+	}
+	return tools, nil
+}
+
+// register wires the dispatcher's tools onto an MCP server.
+func (d *dispatcher) register(s *mcp.Server) {
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "execute_code",
+		Description: "Run a script inside an isolated sandbox against a toolset and return only " +
+			"its final value. Composing several tool calls in one script keeps the " +
+			"intermediate data in the sandbox, so only the result you return comes back. " +
+			"The runtime is ES5.1 (goja): write synchronous code with var and a top-level " +
+			"return. There is no async/await, no require, and no npm. Call another MCP tool " +
+			"with tools.call(server, tool, args); it returns the result synchronously, so " +
+			"assign it to a variable and use it directly. Discover the servers and tools you " +
+			"can call with list_toolsets, and a tool's input schema with describe_tool.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in executeCodeInput) (*mcp.CallToolResult, executeCodeOutput, error) {
+		out := d.run(ctx, in)
+		if out.Error != nil {
+			return errorToolResult(out), out, nil
+		}
+		return nil, out, nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "list_toolsets",
+		Description: "List the toolsets this endpoint can run code against, including each " +
+			"server's available tools (name and description) for use in execute_code. " +
+			"Call describe_tool for a specific tool's input schema.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listToolsetsOutput, error) {
+		return nil, d.listToolsets(ctx), nil
+	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name: "describe_tool",
+		Description: "Return a backend tool's full definition - description and JSON input " +
+			"schema - so you can build a correct tools.call(server, tool, args) in " +
+			"execute_code. Use list_toolsets first to find server and tool names.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in describeToolInput) (*mcp.CallToolResult, describeToolOutput, error) {
+		out := d.describeTool(ctx, in)
+		if out.Error != nil {
+			return errorToolResult(out), out, nil
+		}
+		return nil, out, nil
+	})
+}
+
+// errorToolResult marks a tool result as an error and still returns the typed
+// error body to the caller. The MCP SDK drops the typed output of an error
+// result, so the dispatcher sets the structured and text content itself.
+func errorToolResult(out any) *mcp.CallToolResult {
+	body, err := json.Marshal(out)
+	if err != nil {
+		return &mcp.CallToolResult{IsError: true}
+	}
+	return &mcp.CallToolResult{
+		IsError:           true,
+		StructuredContent: json.RawMessage(body),
+		Content:           []mcp.Content{&mcp.TextContent{Text: string(body)}},
+	}
+}
+
+func backendOutput(format string, a ...any) executeCodeOutput {
+	return executeCodeOutput{Error: &toolError{Type: errTypeBackend, Message: fmt.Sprintf(format, a...)}}
+}
+
+func invalidOutput(format string, a ...any) executeCodeOutput {
+	return executeCodeOutput{Error: &toolError{Type: errTypeInvalid, Message: fmt.Sprintf(format, a...)}}
+}
+
+func timeoutOutput(msg string) executeCodeOutput {
+	return executeCodeOutput{Error: &toolError{Type: errTypeTimeout, Message: msg}}
+}

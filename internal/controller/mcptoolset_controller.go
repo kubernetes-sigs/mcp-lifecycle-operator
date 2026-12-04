@@ -1,0 +1,454 @@
+/*
+Copyright 2026 The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
+	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/codemode/openshell"
+)
+
+// MCPToolset condition types.
+const (
+	// ConditionTypeServersResolved is True when every entry in spec.servers maps
+	// to an existing, ready MCPServer endpoint.
+	ConditionTypeServersResolved = "ServersResolved"
+	// ConditionTypeReady is True when servers resolved and the dispatcher is
+	// deployed with an ExecuteEndpoint.
+	ConditionTypeReady = "Ready"
+)
+
+// Reasons for the MCPToolset ServersResolved condition.
+const (
+	ReasonAllServersReady = "AllServersReady"
+	ReasonServersMissing  = "ServersMissing"
+)
+
+// Reasons for the MCPToolset Ready condition.
+const (
+	ReasonOpenShellConfigMissing = "OpenShellConfigMissing"
+	ReasonServersNotResolved     = "ServersNotResolved"
+	ReasonDispatcherAvailable    = "DispatcherAvailable"
+	ReasonDispatcherProgressing  = "DispatcherProgressing"
+	ReasonInvalidEndpoints       = "InvalidEndpoints"
+	ReasonDispatcherError        = "DispatcherError"
+)
+
+// mcpToolsetFinalizer lets the controller delete the dispatcher resources of a
+// deleted MCPToolset. They live in the dispatcher namespace, so an owner
+// reference cannot garbage-collect them.
+const mcpToolsetFinalizer = "mcp.x-k8s.io/code-mode-dispatcher"
+
+// dispatcherRequeueAfter re-checks a dispatcher that is deployed but not yet
+// Available, as a backstop to the owned-Deployment watch.
+const dispatcherRequeueAfter = 15 * time.Second
+
+// MCPToolsetReconciler reconciles an MCPToolset: it resolves the referenced
+// servers, checks that OpenShell can build a sandbox policy for them, and
+// deploys the long-lived execute_code dispatcher (ServiceAccount, Deployment,
+// and Service). It publishes status.executeEndpoint and conditions.
+//
+// The dispatcher holds the OpenShell gateway identity, which can create
+// sandboxes with any policy and run commands in any sandbox of the workspace.
+// The identity must therefore never be readable from a tenant namespace. The
+// reconciler runs every dispatcher in DispatcherNamespace, which the operator
+// controls, and mounts the operator-level gateway Secret from there.
+//
+// The reconciler owns only long-lived infrastructure. Executions reach the
+// dispatcher directly at ExecuteEndpoint and never go through the operator.
+type MCPToolsetReconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+
+	// DispatcherImage is the execute_code dispatcher image the controller deploys
+	// (one Deployment per toolset).
+	DispatcherImage string
+	// RunnerImage is the portable runner image the dispatcher launches per
+	// execution. It is injected into the dispatcher's environment.
+	RunnerImage string
+	// DispatcherNamespace is the namespace the dispatchers of all toolsets run
+	// in. The operator controls it, and tenants have no access to it.
+	DispatcherNamespace string
+	// OpenShellConfigSecret names the Secret in DispatcherNamespace with the
+	// OpenShell gateway address, CA, mTLS client identity, and optional
+	// workspace. Toolsets stay not ready while it is unset or missing.
+	OpenShellConfigSecret string
+}
+
+// +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcptoolsets,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcptoolsets/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcptoolsets/finalizers,verbs=update
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+
+// Reconcile drives an MCPToolset toward its desired state.
+func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+
+	var toolset mcpv1alpha1.MCPToolset
+	if err := r.Get(ctx, req.NamespacedName, &toolset); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	if !toolset.DeletionTimestamp.IsZero() {
+		return r.finalize(ctx, &toolset)
+	}
+	if controllerutil.AddFinalizer(&toolset, mcpToolsetFinalizer) {
+		if err := r.Update(ctx, &toolset); err != nil {
+			return ctrl.Result{}, fmt.Errorf("adding finalizer: %w", err)
+		}
+	}
+
+	// Resolve each referenced server to a reachable endpoint.
+	endpoints, unresolved, err := ResolveServers(ctx, r.Client, toolset.Namespace, toolset.Spec.Servers)
+	if err != nil {
+		// Unexpected API error: retry.
+		return ctrl.Result{}, err
+	}
+
+	resolvedNames := make([]string, 0, len(endpoints))
+	for _, ep := range endpoints {
+		resolvedNames = append(resolvedNames, ep.Server)
+	}
+	toolset.Status.ResolvedServers = resolvedNames
+	if len(unresolved) > 0 {
+		meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+			Type:               ConditionTypeServersResolved,
+			Status:             metav1.ConditionFalse,
+			Reason:             ReasonServersMissing,
+			Message:            unresolvedMessage(unresolved),
+			ObservedGeneration: toolset.Generation,
+		})
+	} else {
+		meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+			Type:               ConditionTypeServersResolved,
+			Status:             metav1.ConditionTrue,
+			Reason:             ReasonAllServersReady,
+			Message:            "all referenced servers resolved to a ready endpoint",
+			ObservedGeneration: toolset.Generation,
+		})
+	}
+
+	// Without the gateway configuration no dispatcher can run. markNotReady
+	// also stops a dispatcher that still serves with a mounted copy of a
+	// deleted Secret.
+	openShellConfigVersion, missing, err := r.openShellConfigVersion(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if missing != "" {
+		return r.markNotReady(ctx, &toolset, ReasonOpenShellConfigMissing, missing)
+	}
+
+	current, err := r.dispatcherHasCurrentEndpoints(ctx, &toolset, endpoints, unresolved)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !current {
+		// Remove the old Service and wait for foreground Deployment deletion
+		// before creating a replacement with the new allow-list.
+		if err := r.disableExecution(ctx, &toolset); err != nil {
+			return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
+				fmt.Sprintf("stopping dispatcher with obsolete endpoints: %v", err), err)
+		}
+	}
+
+	if len(unresolved) > 0 {
+		meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+			Type:               ConditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             ReasonServersNotResolved,
+			Message:            "one or more referenced servers are missing or not ready",
+			ObservedGeneration: toolset.Generation,
+		})
+		// A dispatcher with a current allow-list can keep serving during a
+		// temporary backend outage. The MCPServer watch handles recovery.
+		toolset.Status.ExecuteEndpoint = ""
+		return r.updateStatus(ctx, &toolset)
+	}
+
+	if !current {
+		return r.dispatcherProgressing(ctx, &toolset, "waiting for the previous dispatcher to stop")
+	}
+
+	// OpenShell must be able to build a sandbox network policy for every
+	// endpoint, otherwise every execution would fail.
+	if err := openshell.ValidateEndpoints(endpoints); err != nil {
+		logger.Error(err, "invalid sandbox endpoints")
+		return r.markTransientFailure(ctx, &toolset, ReasonInvalidEndpoints,
+			fmt.Sprintf("building the OpenShell sandbox policy: %v", err), err)
+	}
+
+	// Reconcile the dispatcher infrastructure.
+	timeout := effectiveTimeout(&toolset)
+	deploy, err := r.reconcileDispatcher(ctx, &toolset, endpoints, timeout, openShellConfigVersion)
+	if err != nil {
+		logger.Error(err, "dispatcher reconcile failed")
+		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
+			fmt.Sprintf("deploying dispatcher: %v", err), err)
+	}
+
+	// Gate readiness on the dispatcher actually being available for the current
+	// generation. Creating the resources is not enough: an image-pull failure, a
+	// pending pod, or a stalled rollout must keep the toolset out of Ready.
+	if !dispatcherAvailable(deploy) {
+		return r.dispatcherProgressing(ctx, &toolset, "dispatcher deployed; waiting for it to become available")
+	}
+
+	// Publish the endpoint and Ready=True.
+	toolset.Status.ExecuteEndpoint = dispatcherEndpointURL(r.DispatcherNamespace, &toolset)
+	meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             ReasonDispatcherAvailable,
+		Message:            "dispatcher available and execute endpoint published",
+		ObservedGeneration: toolset.Generation,
+	})
+	return r.updateStatus(ctx, &toolset)
+}
+
+func (r *MCPToolsetReconciler) dispatcherProgressing(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, message string) (ctrl.Result, error) {
+	toolset.Status.ExecuteEndpoint = ""
+	meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonDispatcherProgressing,
+		Message:            message,
+		ObservedGeneration: toolset.Generation,
+	})
+	if _, err := r.updateStatus(ctx, toolset); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: dispatcherRequeueAfter}, nil
+}
+
+// openShellConfigVersion returns the resourceVersion of the OpenShell gateway
+// Secret. When the operator cannot run dispatchers, it returns a message that
+// explains why instead.
+func (r *MCPToolsetReconciler) openShellConfigVersion(ctx context.Context) (version, missing string, err error) {
+	if r.DispatcherNamespace == "" {
+		return "", "the operator has no Code Mode namespace for dispatchers; set --code-mode-namespace", nil
+	}
+	if r.OpenShellConfigSecret == "" {
+		return "", "the operator has no OpenShell gateway configuration; set --openshell-config-secret", nil
+	}
+	secret := &metav1.PartialObjectMetadata{}
+	secret.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: r.OpenShellConfigSecret}
+	if err := r.Get(ctx, key, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", fmt.Sprintf("OpenShell gateway Secret %s/%s is missing", key.Namespace, key.Name), nil
+		}
+		return "", "", fmt.Errorf("reading OpenShell gateway Secret metadata: %w", err)
+	}
+	return secret.ResourceVersion, "", nil
+}
+
+// finalize deletes the dispatcher resources of a deleted toolset and then
+// releases the toolset.
+func (r *MCPToolsetReconciler) finalize(ctx context.Context, toolset *mcpv1alpha1.MCPToolset) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(toolset, mcpToolsetFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	if err := r.deleteDispatcherResources(ctx, toolset); err != nil {
+		return ctrl.Result{}, fmt.Errorf("deleting dispatcher resources: %w", err)
+	}
+	controllerutil.RemoveFinalizer(toolset, mcpToolsetFinalizer)
+	if err := r.Update(ctx, toolset); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	log.FromContext(ctx).Info("Deleted Code Mode dispatcher", "toolset", toolset.Name)
+	return ctrl.Result{}, nil
+}
+
+// markNotReady sets Ready=False when the configuration itself is invalid (for
+// example a missing OpenShell gateway Secret). It also
+// disables execution - tearing down any dispatcher left from a previously valid
+// configuration and clearing the published endpoint - so an invalid toolset never
+// keeps a stale dispatcher serving. Re-reconcile is driven by a spec change.
+func (r *MCPToolsetReconciler) markNotReady(
+	ctx context.Context, toolset *mcpv1alpha1.MCPToolset, reason, message string,
+) (ctrl.Result, error) {
+	if err := r.disableExecution(ctx, toolset); err != nil {
+		return r.markTransientFailure(ctx, toolset, reason, message, err)
+	}
+	meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: toolset.Generation,
+	})
+	return r.updateStatus(ctx, toolset)
+}
+
+// markTransientFailure sets Ready=False, persists the condition, and returns the
+// underlying error so reconciliation retries with backoff. It is used for errors
+// that may clear on their own (an endpoint change or a dispatcher apply that
+// hit a temporary API failure), so the toolset is not wedged until the next spec change.
+// Execution is deliberately not torn down here: the failure is transient and a
+// retry is expected to converge.
+func (r *MCPToolsetReconciler) markTransientFailure(
+	ctx context.Context, toolset *mcpv1alpha1.MCPToolset, reason, message string, cause error,
+) (ctrl.Result, error) {
+	meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: toolset.Generation,
+	})
+	toolset.Status.ExecuteEndpoint = ""
+	if _, err := r.updateStatus(ctx, toolset); err != nil {
+		// Surface the status-write error; the reconcile still retries.
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, cause
+}
+
+// disableExecution stops a toolset from serving executions: it deletes the
+// dispatcher workload (Deployment + Service) and clears the published endpoint on
+// the in-memory status (persisted by the caller's updateStatus).
+func (r *MCPToolsetReconciler) disableExecution(ctx context.Context, toolset *mcpv1alpha1.MCPToolset) error {
+	if err := r.deleteDispatcherWorkload(ctx, toolset); err != nil {
+		return err
+	}
+	toolset.Status.ExecuteEndpoint = ""
+	return nil
+}
+
+// updateStatus writes observedGeneration and persists the status subresource.
+func (r *MCPToolsetReconciler) updateStatus(ctx context.Context, toolset *mcpv1alpha1.MCPToolset) (ctrl.Result, error) {
+	toolset.Status.ObservedGeneration = toolset.Generation
+	if err := r.Status().Update(ctx, toolset); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
+// unresolvedMessage renders the unresolved servers into a single condition message.
+func unresolvedMessage(unresolved []UnresolvedServer) string {
+	parts := make([]string, 0, len(unresolved))
+	for _, u := range unresolved {
+		parts = append(parts, fmt.Sprintf("%s (%s)", u.Server, u.Reason))
+	}
+	return "servers not ready: " + strings.Join(parts, ", ")
+}
+
+// SetupWithManager wires the controller into the manager. It watches MCPToolset
+// resources, the dispatcher resources in the dispatcher namespace, the
+// OpenShell gateway Secret, and MCPServers so a toolset re-reconciles when a
+// referenced server becomes ready.
+func (r *MCPToolsetReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	toDispatcherOwner := handler.EnqueueRequestsFromMapFunc(r.toolsetForDispatcherObject)
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&mcpv1alpha1.MCPToolset{}, builder.WithPredicates(predicate.Or(
+			predicate.GenerationChangedPredicate{},
+			predicate.AnnotationChangedPredicate{},
+			predicate.LabelChangedPredicate{},
+			deletionStartedPredicate(),
+		))).
+		Watches(&appsv1.Deployment{}, toDispatcherOwner).
+		Watches(&corev1.Service{}, toDispatcherOwner).
+		Watches(&corev1.ServiceAccount{}, toDispatcherOwner).
+		Watches(
+			&mcpv1.MCPServer{},
+			handler.EnqueueRequestsFromMapFunc(r.toolsetsForServer),
+		).
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.toolsetsForOpenShellConfig)).
+		Named("mcptoolset").
+		Complete(r)
+}
+
+// deletionStartedPredicate admits the update that sets the deletion timestamp,
+// so the finalizer runs even when the API server does not bump the
+// generation.
+func deletionStartedPredicate() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return !e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	}
+}
+
+// toolsetsForOpenShellConfig reacts to the creation, rotation, and deletion of
+// the OpenShell gateway Secret. Every toolset uses it, so every toolset
+// re-reconciles.
+func (r *MCPToolsetReconciler) toolsetsForOpenShellConfig(ctx context.Context, obj client.Object) []reconcile.Request {
+	if r.OpenShellConfigSecret == "" || obj.GetNamespace() != r.DispatcherNamespace ||
+		obj.GetName() != r.OpenShellConfigSecret {
+		return nil
+	}
+	var toolsets mcpv1alpha1.MCPToolsetList
+	if err := r.List(ctx, &toolsets); err != nil {
+		log.FromContext(ctx).Error(err, "listing MCPToolsets for the OpenShell gateway Secret")
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(toolsets.Items))
+	for _, toolset := range toolsets.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&toolset)})
+	}
+	return requests
+}
+
+// toolsetsForServer maps an MCPServer to the toolsets in the same namespace that
+// reference it, so a server becoming ready re-triggers those toolsets.
+func (r *MCPToolsetReconciler) toolsetsForServer(ctx context.Context, obj client.Object) []reconcile.Request {
+	var toolsets mcpv1alpha1.MCPToolsetList
+	if err := r.List(ctx, &toolsets, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range toolsets.Items {
+		ts := &toolsets.Items[i]
+		for _, server := range ts.Spec.Servers {
+			if server == obj.GetName() {
+				requests = append(requests, reconcile.Request{
+					Namespace: ts.Namespace, Name: ts.Name,
+				})
+				break
+			}
+		}
+	}
+	return requests
+}

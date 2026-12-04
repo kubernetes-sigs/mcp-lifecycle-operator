@@ -1,0 +1,466 @@
+/*
+Copyright 2026 The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
+	"strconv"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/codemode"
+)
+
+const (
+	// dispatcherPort is the container/Service port the execute_code dispatcher
+	// listens on (matches the dispatcher's default listen address).
+	dispatcherPort = 8080
+	// dispatcherPortName names the port so the Service can target it by name.
+	dispatcherPortName = "mcp"
+	// dispatcherMCPPath is the HTTP path the dispatcher serves MCP on.
+	dispatcherMCPPath = "/mcp"
+	// dispatcherComponent labels the dispatcher resources.
+	dispatcherComponent = "code-mode-dispatcher"
+)
+
+// Dispatcher configuration wire contract. These env var names MUST match the
+// ones the dispatcher reads in cmd/execute-code/main.go.
+const (
+	envDispToolset        = "MCPTOOLSET_NAME"
+	envDispNamespace      = "MCPTOOLSET_NAMESPACE"
+	envDispRunnerImage    = "MCPTOOLSET_RUNNER_IMAGE"
+	envDispEndpoints      = "MCPTOOLSET_ENDPOINTS"
+	envDispDefaultTimeout = "MCPTOOLSET_DEFAULT_TIMEOUT_SECONDS"
+	envDispListenAddr     = "MCPTOOLSET_LISTEN_ADDR"
+)
+
+// The dispatcher mounts the operator-level OpenShell gateway Secret from the
+// dispatcher namespace. A new Secret revision rolls the dispatcher pod.
+const (
+	openShellConfigDir               = "/etc/codemode/openshell"
+	openShellConfigVolume            = "openshell-config"
+	openShellConfigVersionAnnotation = "mcp.x-k8s.io/openshell-config-version"
+)
+
+// Dispatcher resources live in the dispatcher namespace, so they cannot carry
+// an owner reference to their MCPToolset in another namespace. Labels make
+// them selectable, for example by a NetworkPolicy peer, and hold values that
+// are truncated and hashed when they exceed the label value limit. The
+// annotations with the same keys hold the full toolset name and namespace,
+// which identify the owning toolset exactly.
+const (
+	labelManagedBy        = "app.kubernetes.io/managed-by"
+	labelComponent        = "app.kubernetes.io/component"
+	labelToolset          = "mcp.x-k8s.io/toolset"
+	labelToolsetNamespace = "mcp.x-k8s.io/toolset-namespace"
+	managedByValue        = "mcp-lifecycle-operator"
+)
+
+// dispatcherName is the name shared by the dispatcher's Deployment, Service,
+// and ServiceAccount for a toolset. Toolsets from different namespaces share
+// the dispatcher namespace, so the name ends with a hash of the toolset
+// namespace and name. The readable part is truncated so that the name stays a
+// valid Service name of at most 63 characters, and the "cm-" prefix makes the
+// name start with a letter even when the namespace starts with a digit.
+func dispatcherName(namespace, toolset string) string {
+	const prefix, maxReadable, hashLen = "cm-", 49, 10
+	sum := sha256.Sum256([]byte(namespace + "/" + toolset))
+	readable := namespace + "-" + toolset
+	if len(readable) > maxReadable {
+		readable = strings.TrimRight(readable[:maxReadable], "-")
+	}
+	return prefix + readable + "-" + hex.EncodeToString(sum[:])[:hashLen]
+}
+
+// dispatcherEndpointURL is the in-cluster URL callers submit code to. The
+// Service lives in the dispatcher namespace, so the URL names that namespace.
+func dispatcherEndpointURL(dispatcherNamespace string, toolset *mcpv1alpha1.MCPToolset) string {
+	return fmt.Sprintf("http://%s.%s.svc:%d%s",
+		dispatcherName(toolset.Namespace, toolset.Name), dispatcherNamespace, dispatcherPort, dispatcherMCPPath)
+}
+
+// effectiveTimeout resolves the default per-execution timeout for a toolset.
+func effectiveTimeout(toolset *mcpv1alpha1.MCPToolset) time.Duration {
+	seconds := int32(120)
+	if toolset.Spec.TimeoutSeconds != nil {
+		seconds = *toolset.Spec.TimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// toolsetLabelValue returns value when it is a valid label value length. A
+// longer value is truncated and suffixed with a hash of the full value, so
+// distinct values keep distinct labels.
+func toolsetLabelValue(value string) string {
+	const maxLen, hashLen = 63, 10
+	if len(value) <= maxLen {
+		return value
+	}
+	sum := sha256.Sum256([]byte(value))
+	return value[:maxLen-hashLen-1] + "-" + hex.EncodeToString(sum[:])[:hashLen]
+}
+
+func dispatcherLabels(namespace, toolset string) map[string]string {
+	labels := dispatcherSelector(namespace, toolset)
+	labels[labelManagedBy] = managedByValue
+	return labels
+}
+
+// dispatcherSelector selects the dispatcher pods of one toolset. The MCPServer
+// NetworkPolicy uses the same labels to admit those pods.
+func dispatcherSelector(namespace, toolset string) map[string]string {
+	return map[string]string{
+		labelComponent:        dispatcherComponent,
+		labelToolset:          toolsetLabelValue(toolset),
+		labelToolsetNamespace: toolsetLabelValue(namespace),
+	}
+}
+
+func dispatcherAnnotations(toolset *mcpv1alpha1.MCPToolset) map[string]string {
+	return map[string]string{
+		labelToolset:          toolset.Name,
+		labelToolsetNamespace: toolset.Namespace,
+	}
+}
+
+// dispatcherOwnedBy reports whether obj is a dispatcher resource of toolset.
+func dispatcherOwnedBy(obj client.Object, toolset *mcpv1alpha1.MCPToolset) bool {
+	annotations := obj.GetAnnotations()
+	return obj.GetLabels()[labelComponent] == dispatcherComponent &&
+		annotations[labelToolset] == toolset.Name &&
+		annotations[labelToolsetNamespace] == toolset.Namespace
+}
+
+// toolsetForDispatcherObject maps a dispatcher resource back to its MCPToolset,
+// so that a change to or the deletion of the resource triggers a reconcile
+// that repairs it.
+func (r *MCPToolsetReconciler) toolsetForDispatcherObject(_ context.Context, obj client.Object) []reconcile.Request {
+	if r.DispatcherNamespace == "" || obj.GetNamespace() != r.DispatcherNamespace ||
+		obj.GetLabels()[labelComponent] != dispatcherComponent {
+		return nil
+	}
+	annotations := obj.GetAnnotations()
+	name, namespace := annotations[labelToolset], annotations[labelToolsetNamespace]
+	if name == "" || namespace == "" {
+		return nil
+	}
+	return []reconcile.Request{{Namespace: namespace, Name: name}}
+}
+
+// reconcileDispatcher creates or updates every resource the dispatcher needs
+// in the dispatcher namespace: a ServiceAccount, the Deployment, and the
+// Service. The MCPToolset finalizer deletes them.
+func (r *MCPToolsetReconciler) reconcileDispatcher(
+	ctx context.Context,
+	toolset *mcpv1alpha1.MCPToolset,
+	endpoints []codemode.Endpoint,
+	timeout time.Duration,
+	openShellConfigVersion string,
+) (*appsv1.Deployment, error) {
+	if r.DispatcherImage == "" {
+		return nil, fmt.Errorf("dispatcher image is not configured")
+	}
+
+	name := dispatcherName(toolset.Namespace, toolset.Name)
+
+	sa := &corev1.ServiceAccount{Name: name, Namespace: r.DispatcherNamespace}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
+		return setDispatcherMetadata(toolset, sa)
+	}); err != nil {
+		return nil, fmt.Errorf("service account: %w", err)
+	}
+
+	endpointsJSON, err := codemode.MarshalEndpoints(endpoints)
+	if err != nil {
+		return nil, fmt.Errorf("encoding endpoints: %w", err)
+	}
+
+	deploy := &appsv1.Deployment{Name: name, Namespace: r.DispatcherNamespace}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
+		if err := setDispatcherMetadata(toolset, deploy); err != nil {
+			return err
+		}
+		r.mutateDispatcherDeployment(deploy, toolset, name, endpointsJSON, timeout)
+		r.mountOpenShellConfig(&deploy.Spec.Template, openShellConfigVersion)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("deployment: %w", err)
+	}
+
+	svc := &corev1.Service{Name: name, Namespace: r.DispatcherNamespace}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+		if err := setDispatcherMetadata(toolset, svc); err != nil {
+			return err
+		}
+		svc.Spec.Type = corev1.ServiceTypeClusterIP
+		svc.Spec.Selector = dispatcherSelector(toolset.Namespace, toolset.Name)
+		svc.Spec.Ports = []corev1.ServicePort{{
+			Name:       dispatcherPortName,
+			Port:       dispatcherPort,
+			TargetPort: intstr.FromString(dispatcherPortName),
+			Protocol:   corev1.ProtocolTCP,
+		}}
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("service: %w", err)
+	}
+
+	return deploy, nil
+}
+
+// setDispatcherMetadata labels and annotates a dispatcher resource for
+// toolset. It refuses to take over an existing resource that belongs to
+// someone else.
+func setDispatcherMetadata(toolset *mcpv1alpha1.MCPToolset, obj client.Object) error {
+	if obj.GetResourceVersion() != "" && !dispatcherOwnedBy(obj, toolset) {
+		return fmt.Errorf("resource %s is not managed by MCPToolset %s/%s",
+			client.ObjectKeyFromObject(obj), toolset.Namespace, toolset.Name)
+	}
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	maps.Copy(labels, dispatcherLabels(toolset.Namespace, toolset.Name))
+	obj.SetLabels(labels)
+	annotations := obj.GetAnnotations()
+	if annotations == nil {
+		annotations = map[string]string{}
+	}
+	maps.Copy(annotations, dispatcherAnnotations(toolset))
+	obj.SetAnnotations(annotations)
+	return nil
+}
+
+// mountOpenShellConfig mounts the operator-level OpenShell gateway Secret into
+// the dispatcher pod. The dispatcher loads the configuration on startup, so
+// the Secret's resourceVersion in a pod annotation rolls the pod on rotation.
+func (r *MCPToolsetReconciler) mountOpenShellConfig(template *corev1.PodTemplateSpec, version string) {
+	if template.Annotations == nil {
+		template.Annotations = map[string]string{}
+	}
+	template.Annotations[openShellConfigVersionAnnotation] = version
+	template.Spec.Volumes = append(template.Spec.Volumes, corev1.Volume{
+		Name:   openShellConfigVolume,
+		Secret: &corev1.SecretVolumeSource{SecretName: r.OpenShellConfigSecret},
+	})
+	dispatcher := &template.Spec.Containers[0]
+	dispatcher.VolumeMounts = append(dispatcher.VolumeMounts, corev1.VolumeMount{
+		Name: openShellConfigVolume, MountPath: openShellConfigDir, ReadOnly: true,
+	})
+	dispatcher.Env = append(dispatcher.Env, corev1.EnvVar{Name: codemode.EnvOpenShellConfigDir, Value: openShellConfigDir})
+}
+
+// dispatcherPropagation tears the dispatcher workload down with foreground
+// propagation (ReplicaSet and pods included) when execution must be disabled.
+const dispatcherPropagation = metav1.DeletePropagationForeground
+
+// dispatcherHasCurrentEndpoints permits the existing dispatcher to survive a
+// temporary outage when the configured names and all resolved addresses still
+// match the allow-list it is serving.
+func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer) (bool, error) {
+	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: dispatcherName(toolset.Namespace, toolset.Name)}
+	var deploy appsv1.Deployment
+	if err := r.Get(ctx, key, &deploy); err != nil {
+		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+	}
+	if !dispatcherOwnedBy(&deploy, toolset) {
+		return true, nil
+	}
+	if !deploy.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
+	currentURLs := make(map[string]string, len(toolset.Spec.Servers))
+	for _, server := range unresolved {
+		if server.Reason == ResolveReasonNotReady {
+			currentURLs[server.Server] = ""
+		}
+	}
+	for _, endpoint := range resolved {
+		currentURLs[endpoint.Server] = endpoint.URL
+	}
+	for _, container := range deploy.Spec.Template.Spec.Containers {
+		if container.Name != "dispatcher" {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name != envDispEndpoints {
+				continue
+			}
+			endpoints, err := codemode.UnmarshalEndpoints(env.Value)
+			if err != nil || len(endpoints) != len(currentURLs) {
+				return false, nil
+			}
+			for _, endpoint := range endpoints {
+				url, ok := currentURLs[endpoint.Server]
+				if !ok || (url != "" && url != endpoint.URL) {
+					return false, nil
+				}
+				delete(currentURLs, endpoint.Server)
+			}
+			return len(currentURLs) == 0, nil
+		}
+	}
+	return false, nil
+}
+
+// deleteDispatcherWorkload stops the dispatcher from serving by deleting its
+// Deployment and Service. It tolerates already-absent resources so it is
+// idempotent. The ServiceAccount is left in place: it grants no serving
+// capability on its own, and the MCPToolset finalizer deletes it.
+func (r *MCPToolsetReconciler) deleteDispatcherWorkload(ctx context.Context, toolset *mcpv1alpha1.MCPToolset) error {
+	return r.deleteDispatcherObjects(ctx, toolset, dispatcherPropagation, &corev1.Service{}, &appsv1.Deployment{})
+}
+
+// deleteDispatcherResources deletes every dispatcher resource of a toolset
+// that is being deleted. Background propagation lets the garbage collector
+// remove the ReplicaSet and pods, so the finalizer does not wait for them.
+func (r *MCPToolsetReconciler) deleteDispatcherResources(ctx context.Context, toolset *mcpv1alpha1.MCPToolset) error {
+	return r.deleteDispatcherObjects(ctx, toolset, metav1.DeletePropagationBackground,
+		&corev1.Service{}, &appsv1.Deployment{}, &corev1.ServiceAccount{})
+}
+
+// deleteDispatcherObjects deletes the named dispatcher objects of toolset. It
+// skips absent objects, objects that are already being deleted, and objects
+// that belong to someone else.
+func (r *MCPToolsetReconciler) deleteDispatcherObjects(
+	ctx context.Context, toolset *mcpv1alpha1.MCPToolset, propagation metav1.DeletionPropagation, objs ...client.Object,
+) error {
+	if r.DispatcherNamespace == "" {
+		return nil
+	}
+	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: dispatcherName(toolset.Namespace, toolset.Name)}
+	var errs []error
+	for _, obj := range objs {
+		if err := r.Get(ctx, key, obj); err != nil {
+			if !apierrors.IsNotFound(err) {
+				errs = append(errs, fmt.Errorf("getting dispatcher %T: %w", obj, err))
+			}
+			continue
+		}
+		if !dispatcherOwnedBy(obj, toolset) || !obj.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		opts := []client.DeleteOption{client.Preconditions{UID: new(obj.GetUID()), ResourceVersion: new(obj.GetResourceVersion())}}
+		if _, ok := obj.(*appsv1.Deployment); ok {
+			opts = append(opts, client.PropagationPolicy(propagation))
+		}
+		if err := r.Delete(ctx, obj, opts...); client.IgnoreNotFound(err) != nil {
+			errs = append(errs, fmt.Errorf("deleting dispatcher %T: %w", obj, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// dispatcherAvailable reports whether the dispatcher Deployment is Available for
+// its current generation: the Deployment controller has observed the latest spec,
+// every desired replica is available, and the Available condition is True. This
+// is what lets Ready mean "executions can actually run" rather than merely
+// "resources were created".
+func dispatcherAvailable(deploy *appsv1.Deployment) bool {
+	if deploy == nil {
+		return false
+	}
+	if deploy.Status.ObservedGeneration < deploy.Generation {
+		return false
+	}
+	desired := int32(1)
+	if deploy.Spec.Replicas != nil {
+		desired = *deploy.Spec.Replicas
+	}
+	if deploy.Status.UpdatedReplicas != desired || deploy.Status.Replicas != desired || deploy.Status.AvailableReplicas != desired {
+		return false
+	}
+	for _, c := range deploy.Status.Conditions {
+		if c.Type == appsv1.DeploymentAvailable {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// mutateDispatcherDeployment sets the desired dispatcher Deployment spec in place.
+func (r *MCPToolsetReconciler) mutateDispatcherDeployment(
+	deploy *appsv1.Deployment,
+	toolset *mcpv1alpha1.MCPToolset,
+	name, endpointsJSON string,
+	timeout time.Duration,
+) {
+	labels := dispatcherLabels(toolset.Namespace, toolset.Name)
+	selector := dispatcherSelector(toolset.Namespace, toolset.Name)
+	replicas := int32(1)
+
+	deploy.Spec.Replicas = &replicas
+	deploy.Spec.Selector = &metav1.LabelSelector{MatchLabels: selector}
+	deploy.Spec.Template.Labels = labels
+	deploy.Spec.Template.Spec = corev1.PodSpec{
+		ServiceAccountName: name,
+		// The dispatcher talks only to the OpenShell gateway and the MCP
+		// servers, never to the Kubernetes API.
+		AutomountServiceAccountToken: new(false),
+		SecurityContext: &corev1.PodSecurityContext{
+			RunAsNonRoot:   new(true),
+			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		},
+		Containers: []corev1.Container{{
+			Name:  "dispatcher",
+			Image: r.DispatcherImage,
+			Ports: []corev1.ContainerPort{{
+				Name:          dispatcherPortName,
+				ContainerPort: dispatcherPort,
+				Protocol:      corev1.ProtocolTCP,
+			}},
+			// A readiness probe so the Deployment reports Available only once the
+			// dispatcher is actually listening; a crash-looping or not-yet-serving
+			// pod then keeps the toolset out of Ready (gated on availability).
+			ReadinessProbe: &corev1.Probe{
+				TCPSocket:           &corev1.TCPSocketAction{Port: intstr.FromString(dispatcherPortName)},
+				InitialDelaySeconds: 2,
+				PeriodSeconds:       10,
+			},
+			Env: []corev1.EnvVar{
+				{Name: envDispToolset, Value: toolset.Name},
+				{Name: envDispNamespace, Value: toolset.Namespace},
+				{Name: envDispRunnerImage, Value: r.RunnerImage},
+				{Name: envDispEndpoints, Value: endpointsJSON},
+				{Name: envDispDefaultTimeout, Value: strconv.FormatInt(int64(timeout.Seconds()), 10)},
+				{Name: envDispListenAddr, Value: fmt.Sprintf(":%d", dispatcherPort)},
+			},
+			SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: new(false),
+				ReadOnlyRootFilesystem:   new(true),
+				RunAsNonRoot:             new(true),
+				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			},
+		}},
+	}
+}

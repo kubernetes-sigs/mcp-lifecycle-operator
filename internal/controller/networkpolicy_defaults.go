@@ -67,7 +67,7 @@ func ParseDefaultPosture(value string) (NetworkPolicyDefaultPosture, error) {
 //     (historical behavior; any source may reach the port).
 //   - PostureRestricted emits no rule (deny-by-default), unless the caller
 //     resolved one or more derived ingress peers (the operator's own pod, a
-//     gateway peer, or both): then it emits a single port-scoped rule admitting
+//     gateway peer, Code Mode clients, or a combination): then it emits a single port-scoped rule admitting
 //     those peers, so verification and the gateway can still reach the server. It
 //     never fabricates a placeholder source such as an empty peer or a universal
 //     CIDR.
