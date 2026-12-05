@@ -134,6 +134,8 @@ cover-clean: ## Remove cover.out and out/coverage.{txt,html} from test-cover.
 	rm -f $(COVER_PROFILE) $(COVER_PROFILE_E2ECOVERAGE) $(COVER_OUTPUT_DIR)/coverage.txt $(COVER_OUTPUT_DIR)/coverage.html
 
 KIND_CLUSTER ?= mcp-lifecycle-operator-test-e2e
+UPGRADE_KIND_CLUSTER ?= mcp-lifecycle-operator-upgrade
+UPGRADE_KUBECONFIG ?= $(LOCALBIN)/upgrade.kubeconfig
 CERT_MANAGER_VERSION ?= v1.17.2
 ENVOY_GATEWAY_VERSION ?= v1.9.0
 ISTIO_VERSION ?= 1.31.0
@@ -235,11 +237,27 @@ stop-cloud-provider-kind: ## Stop cloud-provider-kind if running.
 
 .PHONY: test-e2e
 test-e2e: ## Run the e2e tests (requires operator already deployed, see deploy-test-e2e).
-	go test -tags=e2e ./test/e2e/ -v -count=1 -timeout 1h
+	go test -tags=e2e ./test/e2e/ -count=1 -timeout 1h
+
+.PHONY: setup-test-upgrade
+setup-test-upgrade: ## Create a fresh dedicated Kind cluster with an isolated kubeconfig for upgrade tests.
+	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
+	@clusters="$$($(KIND) get clusters)"; \
+	if printf '%s\n' "$$clusters" | grep -Fxq '$(UPGRADE_KIND_CLUSTER)'; then \
+		echo "Upgrade tests require a fresh cluster. Remove '$(UPGRADE_KIND_CLUSTER)' or choose another UPGRADE_KIND_CLUSTER."; \
+		exit 1; \
+	fi
+	@mkdir -p "$(dir $(abspath $(UPGRADE_KUBECONFIG)))"
+	$(KIND) create cluster --name $(UPGRADE_KIND_CLUSTER) --kubeconfig "$(abspath $(UPGRADE_KUBECONFIG))"
+
+.PHONY: test-upgrade
+test-upgrade: setup-test-upgrade ## Run the opt-in disruptive upgrade suite against a fresh dedicated Kind cluster.
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" $(MAKE) deploy-certmanager KUBECTL='$(KUBECTL) --context=kind-$(UPGRADE_KIND_CLUSTER)'
+	KUBECONFIG="$(abspath $(UPGRADE_KUBECONFIG))" KIND_CLUSTER=$(UPGRADE_KIND_CLUSTER) go test -tags=e2e ./test/e2e/upgrade/ -count=1 -parallel=8 -timeout 1h -profile=upgrade
 
 .PHONY: test-e2e-networkpolicy
 test-e2e-networkpolicy: ## Run only the NetworkPolicy e2e tests (honors E2E_NETWORK_POLICY_POSTURE; requires a matching deploy).
-	go test -tags=e2e ./test/e2e/ -run 'TestNetworkPolicy' -v -count=1 -timeout 1h
+	go test -tags=e2e ./test/e2e/ -run 'TestNetworkPolicy' -count=1 -timeout 1h
 
 .PHONY: deploy-test-e2e-restricted
 deploy-test-e2e-restricted: ## Deploy the operator with the restricted NetworkPolicy posture for e2e.
@@ -286,7 +304,7 @@ deploy-test-e2e-gateway: deploy-test-e2e deploy-cloud-provider-kind ## Deploy op
 
 .PHONY: test-e2e-gateway
 test-e2e-gateway: ## Run gateway e2e tests for a specific provider (set GATEWAY_PROVIDER=httproute|kuadrant).
-	go test -tags=e2e ./test/e2e/gateway/$(GATEWAY_PROVIDER)/... -v -count=1 -timeout 1h -profile gateway-$(GATEWAY_PROVIDER)
+	go test -tags=e2e ./test/e2e/gateway/$(GATEWAY_PROVIDER)/... -count=1 -timeout 1h -profile gateway-$(GATEWAY_PROVIDER)
 
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: stop-cloud-provider-kind ## Tear down the Kind cluster used for e2e tests
