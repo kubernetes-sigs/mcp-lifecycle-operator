@@ -259,6 +259,18 @@ func TestObservedDescriptions(t *testing.T) {
 	}
 }
 
+func TestSampleSkipsCanceledRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	called := false
+	if sample(t, ctx, ContinualCheck{Check: func(context.Context, T, *envconf.Config) { called = true }}, envconf.New()) {
+		t.Fatal("sample accepted a canceled request")
+	}
+	if called {
+		t.Fatal("Check ran with a canceled request")
+	}
+}
+
 func TestSampleReporterAndCheckPanic(t *testing.T) {
 	recorder := &recordingReporter{}
 	reporter := &sampleT{t: recorder}

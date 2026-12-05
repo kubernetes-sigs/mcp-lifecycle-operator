@@ -25,7 +25,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,7 +40,6 @@ const (
 	stateDataKey     = "state.json"
 	runIDAnnotation  = "upgrade-test.mcp.x-k8s.io/run-id"
 	runIDLabel       = "upgrade-test.mcp.x-k8s.io/run-hash"
-	defaultStateNS   = "default"
 	defaultStateName = "mcp-upgrade-test-state"
 )
 
@@ -49,23 +48,11 @@ type stateEnvelope struct {
 	State   State `json:"state"`
 }
 
-func ensureStateAvailable(ctx context.Context, client kubernetes.Interface) error {
-	namespace, name := stateLocation()
-	_, err := client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("check upgrade state ConfigMap %s/%s: %w", namespace, name, err)
-	}
-	return fmt.Errorf("upgrade state ConfigMap %s/%s already contains a prepared run", namespace, name)
-}
-
-// SaveState atomically creates the agreed state ConfigMap. Existing state is
-// never overwritten; an ambiguous successful Create is accepted only after an
-// exact readback of this invocation's payload.
+// SaveState atomically creates the state ConfigMap in the deterministic run namespace.
+// Persisted state requires the observed pre-upgrade OperatorImage. Existing
+// state is never overwritten; ambiguous Create is accepted only after an exact readback.
 func SaveState(ctx context.Context, client kubernetes.Interface, state State) error {
-	if err := validateState(state); err != nil {
+	if err := validatePersistedState(state); err != nil {
 		return err
 	}
 	payload, err := json.Marshal(stateEnvelope{Version: StateFormatVersion, State: state})
@@ -75,34 +62,34 @@ func SaveState(ctx context.Context, client kubernetes.Interface, state State) er
 	if len(payload) > 900*1024 {
 		return fmt.Errorf("upgrade state is too large for a ConfigMap: %d bytes", len(payload))
 	}
-	namespace, name := stateLocation()
-	metadata := metav1.ObjectMeta{Namespace: namespace, Name: name, Annotations: map[string]string{runIDAnnotation: state.RunID}}
+	metadata := metav1.ObjectMeta{Namespace: state.Namespace, Name: defaultStateName, Annotations: map[string]string{runIDAnnotation: state.RunID}}
 	cm := &corev1.ConfigMap{ObjectMeta: metadata, Data: map[string]string{stateDataKey: string(payload)}}
-	_, err = client.CoreV1().ConfigMaps(namespace).Create(ctx, cm, metav1.CreateOptions{})
+	_, err = client.CoreV1().ConfigMaps(state.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 	if err == nil {
 		return nil
 	}
 	if !apierrors.IsTimeout(err) && !apierrors.IsServerTimeout(err) && !apierrors.IsServiceUnavailable(err) && !apierrors.IsInternalError(err) {
-		return fmt.Errorf("create upgrade state ConfigMap %s/%s: %w", namespace, name, err)
+		return fmt.Errorf("create upgrade state ConfigMap %s/%s: %w", state.Namespace, defaultStateName, err)
 	}
-	persisted, getErr := client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	persisted, getErr := client.CoreV1().ConfigMaps(state.Namespace).Get(ctx, defaultStateName, metav1.GetOptions{})
 	if getErr == nil && persisted.Annotations[runIDAnnotation] == state.RunID && persisted.Data[stateDataKey] == string(payload) {
 		return nil
 	}
-	return fmt.Errorf("create upgrade state ConfigMap %s/%s had ambiguous result: %w (readback: %v)", namespace, name, err, getErr)
+	return fmt.Errorf("create upgrade state ConfigMap %s/%s had ambiguous result: %w (readback: %v)", state.Namespace, defaultStateName, err, getErr)
 }
 
-// LoadState requires an independently supplied run ID and validates the entire
-// record before returning it to callers.
+// LoadState finds the ConfigMap in the namespace derived from expectedRunID.
+// SaveState stores it in State.Namespace, so separate-process callers must use
+// the deterministic run namespace to make their state loadable by this API.
 func LoadState(ctx context.Context, client kubernetes.Interface, expectedRunID string) (State, error) {
 	var zero State
 	if expectedRunID == "" {
 		return zero, fmt.Errorf("UPGRADE_TEST_RUN_ID is required")
 	}
-	namespace, name := stateLocation()
-	cm, err := client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	namespace := upgradeNamespaceName(expectedRunID)
+	cm, err := client.CoreV1().ConfigMaps(namespace).Get(ctx, defaultStateName, metav1.GetOptions{})
 	if err != nil {
-		return zero, fmt.Errorf("load upgrade state ConfigMap %s/%s: %w", namespace, name, err)
+		return zero, fmt.Errorf("load upgrade state ConfigMap %s/%s: %w", namespace, defaultStateName, err)
 	}
 	if cm.Annotations[runIDAnnotation] != expectedRunID {
 		return zero, fmt.Errorf("upgrade state ConfigMap run ID does not match expected run %q", expectedRunID)
@@ -118,24 +105,26 @@ func LoadState(ctx context.Context, client kubernetes.Interface, expectedRunID s
 	if envelope.Version != StateFormatVersion || envelope.State.FormatVersion != StateFormatVersion {
 		return zero, fmt.Errorf("unsupported upgrade state envelope version %d / record version %d", envelope.Version, envelope.State.FormatVersion)
 	}
-	if envelope.State.RunID != expectedRunID {
-		return zero, fmt.Errorf("upgrade state payload run ID does not match expected run %q", expectedRunID)
+	if envelope.State.RunID != expectedRunID || envelope.State.Namespace != namespace {
+		return zero, fmt.Errorf("upgrade state payload run ID or namespace does not match expected run %q", expectedRunID)
 	}
-	if err := validateState(envelope.State); err != nil {
+	if err := validatePersistedState(envelope.State); err != nil {
 		return zero, fmt.Errorf("invalid upgrade state: %w", err)
 	}
 	return envelope.State, nil
 }
 
-func stateLocation() (string, string) {
-	ns, name := os.Getenv("UPGRADE_TEST_STATE_NAMESPACE"), os.Getenv("UPGRADE_TEST_STATE_NAME")
-	if ns == "" {
-		ns = defaultStateNS
+func validatePersistedState(state State) error {
+	if err := validateState(state); err != nil {
+		return err
 	}
-	if name == "" {
-		name = defaultStateName
+	if state.Namespace != upgradeNamespaceName(state.RunID) {
+		return fmt.Errorf("persisted upgrade state must use the deterministic run namespace %q", upgradeNamespaceName(state.RunID))
 	}
-	return ns, name
+	if strings.TrimSpace(state.OperatorImage) == "" {
+		return fmt.Errorf("upgrade state requires the observed operator image")
+	}
+	return nil
 }
 
 func runLabel(runID string) string {
@@ -143,8 +132,27 @@ func runLabel(runID string) string {
 	return hex.EncodeToString(sum[:12])
 }
 
+func upgradeNamespaceName(runID string) string {
+	return "mcp-upgrade-" + runLabel(runID)[:12]
+}
+
+func cleanupOwnedLeftoverNamespace(ctx context.Context, client kubernetes.Interface, runID string) error {
+	name := upgradeNamespaceName(runID)
+	ns, err := client.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect prior upgrade namespace %q: %w", name, err)
+	}
+	if !namespaceOwnedBy(ns, runID) {
+		return fmt.Errorf("refusing to remove existing namespace %q without this run's ownership metadata", name)
+	}
+	return deleteOwnedNamespace(ctx, client, State{RunID: runID, Namespace: ns.Name, NamespaceUID: string(ns.UID)})
+}
+
 func createOwnedNamespace(ctx context.Context, client kubernetes.Interface, runID string) (*corev1.Namespace, error) {
-	name := "mcp-upgrade-" + runLabel(runID)[:12]
+	name := upgradeNamespaceName(runID)
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return nil, fmt.Errorf("create namespace ownership token: %w", err)
@@ -163,10 +171,16 @@ func createOwnedNamespace(ctx context.Context, client kubernetes.Interface, runI
 		return nil, fmt.Errorf("create owned upgrade namespace: %w", err)
 	}
 	persisted, getErr := client.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
-	if getErr == nil && persisted.Annotations[runIDAnnotation] == runID && persisted.Labels[runIDLabel] == runLabel(runID) && persisted.Annotations[createOwnershipAnnotation] == ownershipToken {
+	if getErr == nil && namespaceOwnedBy(persisted, runID) && persisted.Annotations[createOwnershipAnnotation] == ownershipToken {
 		return persisted, nil
 	}
 	return nil, fmt.Errorf("create owned upgrade namespace had ambiguous result: %w (readback: %v)", err, getErr)
+}
+
+func namespaceOwnedBy(ns *corev1.Namespace, runID string) bool {
+	return ns.Name == upgradeNamespaceName(runID) && ns.UID != "" &&
+		ns.Annotations[runIDAnnotation] == runID && ns.Labels[runIDLabel] == runLabel(runID) &&
+		ns.Annotations[createOwnershipAnnotation] != ""
 }
 
 func deleteOwnedNamespace(ctx context.Context, client kubernetes.Interface, state State) error {
@@ -178,7 +192,7 @@ func deleteOwnedNamespace(ctx context.Context, client kubernetes.Interface, stat
 	if err != nil {
 		return fmt.Errorf("verify owned upgrade namespace: %w", err)
 	}
-	if string(ns.UID) != state.NamespaceUID || ns.Annotations[runIDAnnotation] != state.RunID || ns.Labels[runIDLabel] != runLabel(state.RunID) {
+	if state.Namespace != upgradeNamespaceName(state.RunID) || !namespaceOwnedBy(ns, state.RunID) || string(ns.UID) != state.NamespaceUID {
 		return fmt.Errorf("refusing to delete namespace %q because its UID or run ownership changed", state.Namespace)
 	}
 	uid := types.UID(state.NamespaceUID)
@@ -199,30 +213,6 @@ func deleteOwnedNamespace(ctx context.Context, client kubernetes.Interface, stat
 		return false, nil
 	}); err != nil {
 		return fmt.Errorf("wait for owned namespace %q cleanup: %w", state.Namespace, err)
-	}
-	return nil
-}
-
-func deleteOwnedState(ctx context.Context, client kubernetes.Interface, state State) error {
-	namespace, name := stateLocation()
-	configMaps := client.CoreV1().ConfigMaps(namespace)
-	cm, err := configMaps.Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("verify upgrade state ConfigMap before deletion: %w", err)
-	}
-	if cm.Annotations[runIDAnnotation] != state.RunID {
-		return fmt.Errorf("refusing to delete state ConfigMap owned by another run")
-	}
-	var envelope stateEnvelope
-	if err := json.Unmarshal([]byte(cm.Data[stateDataKey]), &envelope); err != nil || envelope.State.NamespaceUID != state.NamespaceUID || envelope.State.RunID != state.RunID {
-		return fmt.Errorf("refusing to delete state ConfigMap whose saved ownership does not match the completed run")
-	}
-	uid := cm.UID
-	if err := configMaps.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete upgrade state ConfigMap: %w", err)
 	}
 	return nil
 }

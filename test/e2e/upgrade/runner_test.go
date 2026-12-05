@@ -20,12 +20,14 @@ package upgrade
 
 import (
 	"context"
+	stdErrors "errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
@@ -38,7 +40,11 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
+	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
+	"sigs.k8s.io/e2e-framework/pkg/envconf"
+	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
 func TestScenarioReaderAndInstallerListsAreRaceSafe(t *testing.T) {
@@ -153,6 +159,67 @@ func TestScenarioReaderAndInstallerListsAreRaceSafe(t *testing.T) {
 	}
 }
 
+func TestRunModeFeatureDispatchesMergedProfileLabels(t *testing.T) {
+	client := crfake.NewClientBuilder().WithScheme(runtime.NewScheme()).Build()
+	labels := map[string][]string{ModeLabel: {ModePostUpgrade}, "suite": {"smoke"}}
+	cfg := envconf.New().WithClient(klient.NewFromCRClient(client)).WithLabels(labels)
+	var ran bool
+	runModeFeature(t, cfg, ModePostUpgrade, func(ctx context.Context, _ *testing.T, _ *envconf.Config) context.Context {
+		ran = true
+		return ctx
+	})
+	if !ran {
+		t.Fatal("outer upgrade wrapper skipped the accepted merged profile")
+	}
+	if len(cfg.Labels()) != 2 || cfg.Labels()[ModeLabel][0] != ModePostUpgrade || cfg.Labels()["suite"][0] != "smoke" {
+		t.Fatalf("outer dispatch mutated caller labels: %v", cfg.Labels())
+	}
+}
+
+func TestHookFeatureContextDeadlineCancelsCooperativeWait(t *testing.T) {
+	client := crfake.NewClientBuilder().WithScheme(runtime.NewScheme()).Build()
+	cfg := envconf.New().WithClient(klient.NewFromCRClient(client))
+	testDeadline := time.Now().Add(180 * time.Millisecond)
+	ctx, cancel := hookWorkContext(t.Context(), testDeadline, true)
+	defer cancel()
+	apiWaitCanceled := false
+	feature := features.New("bounded hook").Assess("observe deadline and wait", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+		workDeadline, ok := ctx.Deadline()
+		if !ok || !workDeadline.Before(testDeadline) {
+			t.Errorf("feature deadline = %v, present=%v, test deadline=%v", workDeadline, ok, testDeadline)
+		}
+		select {
+		case <-ctx.Done():
+			apiWaitCanceled = stdErrors.Is(ctx.Err(), context.DeadlineExceeded)
+		case <-time.After(time.Second):
+			t.Error("cooperative API wait did not observe work cancellation")
+		}
+		return ctx
+	}).Feature()
+	runFeatureWithContext(t, cfg, feature, ctx)
+	if !apiWaitCanceled {
+		t.Fatal("cooperative API wait did not report deadline cancellation")
+	}
+}
+
+func TestHookWorkContextAllowsNoDeadline(t *testing.T) {
+	ctx, cancel := hookWorkContext(t.Context(), time.Time{}, false)
+	defer cancel()
+	if _, ok := ctx.Deadline(); ok {
+		t.Fatal("profile-only hook unexpectedly has a work deadline")
+	}
+}
+
+func TestHookCleanupDeadlinesLeaveDeletionTime(t *testing.T) {
+	now := time.Now()
+	testDeadline := now.Add(100 * time.Second)
+	diagnostic := boundedHookDeadline(now, testDeadline, true, 2*time.Minute, true)
+	cleanup := boundedHookDeadline(now, testDeadline, true, 2*time.Minute, false)
+	if !diagnostic.Before(cleanup) || cleanup.After(testDeadline.Add(-time.Second)) {
+		t.Fatalf("diagnostic deadline %v does not leave cleanup time before test deadline %v", diagnostic, cleanup)
+	}
+}
+
 func TestClassifyModeUsesResolvedProfileLabels(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -163,6 +230,7 @@ func TestClassifyModeUsesResolvedProfileLabels(t *testing.T) {
 	}{
 		{name: "canonical", profile: ModeUpgrade, labels: map[string][]string{ModeLabel: {ModeUpgrade}}, want: ModeUpgrade},
 		{name: "custom alias", profile: "vendor-ci", labels: map[string][]string{ModeLabel: {ModePostUpgrade}}, want: ModePostUpgrade},
+		{name: "combined profile labels", profile: "smoke", labels: map[string][]string{ModeLabel: {ModePostUpgrade}, "suite": {"smoke"}}, want: ModePostUpgrade},
 		{name: "no mode", profile: "unit", labels: nil},
 		{name: "reserved missing label", profile: ModePreUpgrade, wantErr: true},
 		{name: "reserved wrong label", profile: ModePostUpgrade, labels: map[string][]string{ModeLabel: {ModeUpgrade}}, wantErr: true},
@@ -178,16 +246,13 @@ func TestClassifyModeUsesResolvedProfileLabels(t *testing.T) {
 	}
 }
 
-func TestPostCleanupRunsAfterSetupFailureAndDeletesStateOnlyAfterNamespaceGone(t *testing.T) {
-	t.Setenv("UPGRADE_TEST_STATE_NAMESPACE", "state-ns")
-	t.Setenv("UPGRADE_TEST_STATE_NAME", "state")
+func TestPostCleanupDeletesOnlyTheOwnedNamespace(t *testing.T) {
 	state := validTestState("run-cleanup")
-	state.Namespace, state.NamespaceUID = "owned", "namespace-uid"
-	state.Stable.Namespace, state.Mutable.Namespace = state.Namespace, state.Namespace
+	state.NamespaceUID = "namespace-uid"
 	metadata := metav1.ObjectMeta{
 		Name: state.Namespace, UID: "namespace-uid",
 		Labels:      map[string]string{runIDLabel: runLabel(state.RunID)},
-		Annotations: map[string]string{runIDAnnotation: state.RunID},
+		Annotations: map[string]string{runIDAnnotation: state.RunID, createOwnershipAnnotation: "create-token"},
 	}
 	namespace := &corev1.Namespace{ObjectMeta: metadata}
 
@@ -196,26 +261,27 @@ func TestPostCleanupRunsAfterSetupFailureAndDeletesStateOnlyAfterNamespaceGone(t
 		if err := SaveState(context.Background(), client, state); err != nil {
 			t.Fatal(err)
 		}
-		if err := postUpgradeCleanup(client, state); err != nil {
+		if err := postUpgradeCleanup(t, client, state); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := client.CoreV1().Namespaces().Get(context.Background(), state.Namespace, metav1.GetOptions{}); !errors.IsNotFound(err) {
 			t.Fatalf("namespace remained after cleanup: %v", err)
 		}
-		var namespaceDelete, stateDelete int
+		var namespaceDelete, configMapDeletes int
 		for index, action := range client.Actions() {
 			if action.GetVerb() == "delete" && action.GetResource().Resource == "namespaces" {
 				namespaceDelete = index + 1
 			}
 			if action.GetVerb() == "delete" && action.GetResource().Resource == "configmaps" {
-				stateDelete = index + 1
+				configMapDeletes++
 			}
 		}
-		if namespaceDelete == 0 || stateDelete <= namespaceDelete {
-			t.Fatalf("expected namespace deletion before state deletion, got actions=%v", client.Actions())
+		if namespaceDelete == 0 || configMapDeletes != 0 {
+			t.Fatalf("expected namespace-only cleanup, got actions=%v", client.Actions())
 		}
-		if _, err := client.CoreV1().ConfigMaps("state-ns").Get(context.Background(), "state", metav1.GetOptions{}); !errors.IsNotFound(err) {
-			t.Fatalf("state was not removed after namespace cleanup: %v", err)
+		// The fake client does not model Kubernetes namespace garbage collection.
+		if _, err := client.CoreV1().ConfigMaps(state.Namespace).Get(context.Background(), defaultStateName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("cleanup explicitly removed co-located state: %v", err)
 		}
 	})
 
@@ -227,13 +293,24 @@ func TestPostCleanupRunsAfterSetupFailureAndDeletesStateOnlyAfterNamespaceGone(t
 		client.PrependReactor("delete", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
 			return true, nil, fmt.Errorf("injected delete failure")
 		})
-		if err := postUpgradeCleanup(client, state); err == nil {
+		if err := postUpgradeCleanup(t, client, state); err == nil {
 			t.Fatal("failed namespace cleanup was ignored")
 		}
-		if _, err := client.CoreV1().ConfigMaps("state-ns").Get(context.Background(), "state", metav1.GetOptions{}); err != nil {
+		if _, err := client.CoreV1().ConfigMaps(state.Namespace).Get(context.Background(), defaultStateName, metav1.GetOptions{}); err != nil {
 			t.Fatalf("state was deleted despite failed namespace cleanup: %v", err)
 		}
 	})
+}
+
+func TestSplitHookProfilesNeedNoTimeoutFlag(t *testing.T) {
+	for _, mode := range []string{ModePreUpgrade, ModePostUpgrade} {
+		if err := validateLiveTimeout(mode, false, true, "0s"); err != nil {
+			t.Errorf("profile-only %s invocation rejected: %v", mode, err)
+		}
+	}
+	if err := validateLiveTimeout(ModeUpgrade, false, true, "0s"); err == nil {
+		t.Fatal("complete upgrade accepted without a positive timeout")
+	}
 }
 
 func TestScenarioNamesAreRandomAndDistinct(t *testing.T) {

@@ -33,10 +33,12 @@ import (
 var (
 	_ func(*testing.T, *envconf.Config, string)                                  = upgrade.RunSelected
 	_ func(disruptive.Tier, disruptive.Installer) error                          = upgrade.RegisterInstaller
+	_ func(upgrade.RunIDResolver) error                                          = upgrade.RegisterRunIDResolver
 	_ func(string, *upgrade.State) features.Feature                              = upgrade.PrepareFeature
 	_ func(*upgrade.State) disruptive.Operation                                  = upgrade.BaselineFeature
 	_ func(*upgrade.State) features.Feature                                      = upgrade.PostUpgradeFeature
 	_ func(*upgrade.State) disruptive.ContinualCheck                             = upgrade.StableAvailabilityCheck
 	_ func(context.Context, kubernetes.Interface, upgrade.State) error           = upgrade.SaveState
 	_ func(context.Context, kubernetes.Interface, string) (upgrade.State, error) = upgrade.LoadState
+	_ func(context.Context, *envconf.Config) (string, error)                     = upgrade.ObserveOperatorImage
 )

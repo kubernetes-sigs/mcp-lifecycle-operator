@@ -43,6 +43,7 @@ func TestScenarioFeaturesReadStateWhenExecuted(t *testing.T) {
 		t.Fatal("test requires feature builders to be created before state is populated")
 	}
 	populated := validTestState("run-timing")
+	namespace := populated.Stable.Namespace
 	*state = populated // Represents PrepareFeature and BaselineFeature completing.
 
 	var mu sync.Mutex
@@ -59,7 +60,7 @@ func TestScenarioFeaturesReadStateWhenExecuted(t *testing.T) {
 			_, _ = io.WriteString(w, `{"apiVersion":"v1","kind":"APIVersions","versions":["v1"],"serverAddressByClientCIDRs":[]}`)
 		case "/api/v1":
 			_, _ = io.WriteString(w, `{"apiVersion":"v1","kind":"APIResourceList","groupVersion":"v1","resources":[{"name":"pods","singularName":"","namespaced":true,"kind":"Pod","verbs":["get","create","delete"]}]}`)
-		case "/api/v1/namespaces/mcp-upgrade-test/pods":
+		case "/api/v1/namespaces/" + namespace + "/pods":
 			if r.Method != http.MethodPost {
 				http.Error(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","code":405}`, http.StatusMethodNotAllowed)
 				return
@@ -75,7 +76,7 @@ func TestScenarioFeaturesReadStateWhenExecuted(t *testing.T) {
 			w.WriteHeader(http.StatusCreated)
 			_ = json.NewEncoder(w).Encode(&pod)
 		default:
-			podName, isPodPath := strings.CutPrefix(r.URL.Path, "/api/v1/namespaces/mcp-upgrade-test/pods/")
+			podName, isPodPath := strings.CutPrefix(r.URL.Path, "/api/v1/namespaces/"+namespace+"/pods/")
 			if isPodPath {
 				if r.Method == http.MethodDelete {
 					w.WriteHeader(http.StatusOK)
@@ -84,7 +85,7 @@ func TestScenarioFeaturesReadStateWhenExecuted(t *testing.T) {
 				}
 				w.WriteHeader(http.StatusOK)
 				pod := &corev1.Pod{
-					Name: podName, Namespace: "mcp-upgrade-test",
+					Name: podName, Namespace: namespace,
 					Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "probe", Ready: true}}},
 				}
 				_ = json.NewEncoder(w).Encode(pod)
@@ -118,11 +119,11 @@ func TestScenarioFeaturesReadStateWhenExecuted(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	want := "POST /api/v1/namespaces/mcp-upgrade-test/pods"
+	want := "POST /api/v1/namespaces/" + namespace + "/pods"
 	foundCreate, foundReadyGet := false, false
 	for _, path := range paths {
 		foundCreate = foundCreate || path == want
-		foundReadyGet = foundReadyGet || strings.HasPrefix(path, "GET /api/v1/namespaces/mcp-upgrade-test/pods/")
+		foundReadyGet = foundReadyGet || strings.HasPrefix(path, "GET /api/v1/namespaces/"+namespace+"/pods/")
 	}
 	if !foundCreate || !foundReadyGet {
 		t.Errorf("expected namespaced pod create and readiness GET, requests: %v", paths)

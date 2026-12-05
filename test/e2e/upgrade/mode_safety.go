@@ -35,6 +35,20 @@ func validateTestRun(mode, canonical string, provided map[string]bool) error {
 	return nil
 }
 
+func validateLiveTimeout(mode string, provided, hasFlag bool, value string) error {
+	if mode != ModeUpgrade && !provided {
+		return nil
+	}
+	if !hasFlag {
+		return fmt.Errorf("live %s mode requires a positive -test.timeout", mode)
+	}
+	timeout, err := time.ParseDuration(value)
+	if err != nil || timeout <= 0 {
+		return fmt.Errorf("live %s mode requires a positive -test.timeout", mode)
+	}
+	return nil
+}
+
 func validateLiveInvocation(mode string, cfg *envconf.Config) error {
 	canonical := map[string]string{
 		ModeUpgrade: "^TestUpgrade$", ModePreUpgrade: "^TestPreUpgrade$", ModePostUpgrade: "^TestPostUpgrade$",
@@ -77,18 +91,19 @@ func validateLiveInvocation(mode string, cfg *envconf.Config) error {
 		return fmt.Errorf("live %s mode requires E2E_COUNT=1", mode)
 	}
 	timeoutFlag := flag.Lookup("test.timeout")
-	if timeoutFlag == nil {
-		return fmt.Errorf("live %s mode requires a positive -test.timeout", mode)
+	hasTimeout := timeoutFlag != nil
+	timeoutValue := ""
+	if hasTimeout {
+		timeoutValue = timeoutFlag.Value.String()
 	}
-	timeout, err := time.ParseDuration(timeoutFlag.Value.String())
-	if err != nil || timeout <= 0 {
-		return fmt.Errorf("live %s mode requires a positive -test.timeout", mode)
+	if err := validateLiveTimeout(mode, provided["test.timeout"], hasTimeout, timeoutValue); err != nil {
+		return err
 	}
 	if cfg.DryRunMode() || cfg.FailFast() {
 		return fmt.Errorf("live %s mode does not support framework dry-run or fail-fast mode", mode)
 	}
 	if cfg.FeatureRegex() != nil || cfg.AssessmentRegex() != nil || cfg.SkipFeatureRegex() != nil || cfg.SkipAssessmentRegex() != nil ||
-		len(cfg.SkipLabels()) != 0 || len(cfg.Labels()) != 1 || len(cfg.Labels()[ModeLabel]) != 1 || cfg.Labels()[ModeLabel][0] != mode {
+		len(cfg.SkipLabels()) != 0 || len(cfg.Labels()[ModeLabel]) != 1 || cfg.Labels()[ModeLabel][0] != mode {
 		return fmt.Errorf("live %s mode rejects feature, assessment, skip, and conflicting label filters", mode)
 	}
 	if provided["test.cpu"] {

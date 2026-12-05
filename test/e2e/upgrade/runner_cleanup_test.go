@@ -36,15 +36,12 @@ import (
 
 func cleanupTestState(t *testing.T) (State, *fake.Clientset) {
 	t.Helper()
-	t.Setenv("UPGRADE_TEST_STATE_NAMESPACE", "state-ns")
-	t.Setenv("UPGRADE_TEST_STATE_NAME", "state")
 	state := validTestState("cleanup-diagnostics")
-	state.Namespace, state.NamespaceUID = "owned", "namespace-uid"
-	state.Stable.Namespace, state.Mutable.Namespace = state.Namespace, state.Namespace
+	state.NamespaceUID = "namespace-uid"
 	namespace := &corev1.Namespace{
 		Name: state.Namespace, UID: "namespace-uid",
 		Labels:      map[string]string{runIDLabel: runLabel(state.RunID)},
-		Annotations: map[string]string{runIDAnnotation: state.RunID},
+		Annotations: map[string]string{runIDAnnotation: state.RunID, createOwnershipAnnotation: "create-token"},
 	}
 	client := fake.NewSimpleClientset(namespace)
 	if err := SaveState(t.Context(), client, state); err != nil {
@@ -58,8 +55,9 @@ func assertPostStateGone(t *testing.T, state State, client *fake.Clientset) {
 	if _, err := client.CoreV1().Namespaces().Get(context.Background(), state.Namespace, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("namespace was not cleaned after diagnostics: %v", err)
 	}
-	if _, err := client.CoreV1().ConfigMaps("state-ns").Get(context.Background(), "state", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("state was not consumed after namespace deletion: %v", err)
+	// The fake client does not model Kubernetes namespace garbage collection.
+	if _, err := client.CoreV1().ConfigMaps(state.Namespace).Get(context.Background(), defaultStateName, metav1.GetOptions{}); err != nil {
+		t.Errorf("namespace cleanup explicitly removed co-located state: %v", err)
 	}
 }
 
@@ -105,12 +103,13 @@ func TestPreCleanupFatalDiagnosticsHelper(t *testing.T) {
 		if _, err := client.CoreV1().Namespaces().Get(context.Background(), state.Namespace, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 			t.Fatalf("failed pre-upgrade namespace was not cleaned: %v", err)
 		}
-		if _, err := client.CoreV1().ConfigMaps("state-ns").Get(context.Background(), "state", metav1.GetOptions{}); err != nil {
-			t.Fatalf("failed pre-upgrade cleanup consumed saved state: %v", err)
+		if _, err := client.CoreV1().ConfigMaps(state.Namespace).Get(context.Background(), defaultStateName, metav1.GetOptions{}); err != nil {
+			t.Fatalf("failed pre-upgrade cleanup explicitly removed co-located state: %v", err)
 		}
 		t.Log("owned cleanup completed after diagnostics")
 	})
-	cleanupFailedPreUpgrade(t, client, state, func() { t.Fatal("injected fatal diagnostics") })
+	registerPreUpgradeCleanup(t, client, state, func() { t.Fatal("injected fatal diagnostics") })
+	t.Error("injected preparation failure")
 }
 
 func TestPostCleanupFatalDiagnosticsHelper(t *testing.T) {

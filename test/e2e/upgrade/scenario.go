@@ -36,7 +36,7 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
-const StateFormatVersion = 1
+const StateFormatVersion = 2
 
 func init() {
 	if err := mcpv1beta1.AddToScheme(scheme.Scheme); err != nil {
@@ -62,6 +62,7 @@ type State struct {
 	RunID         string                     `json:"runID"`
 	Namespace     string                     `json:"namespace"`
 	NamespaceUID  string                     `json:"namespaceUID"`
+	OperatorImage string                     `json:"operatorImage"`
 	Stable        framework.UpgradeResources `json:"stable"`
 	Mutable       framework.UpgradeResources `json:"mutable"`
 }

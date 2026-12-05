@@ -34,26 +34,39 @@ import (
 	ktesting "k8s.io/client-go/testing"
 )
 
-func TestEnsureStateAvailable(t *testing.T) {
-	t.Setenv("UPGRADE_TEST_STATE_NAMESPACE", "state-ns")
-	t.Setenv("UPGRADE_TEST_STATE_NAME", "state")
-	client := fake.NewSimpleClientset()
-	if err := ensureStateAvailable(context.Background(), client); err != nil {
-		t.Fatalf("empty state location rejected: %v", err)
-	}
-	metadata := metav1.ObjectMeta{Name: "state"}
-	_, err := client.CoreV1().ConfigMaps("state-ns").Create(context.Background(), &corev1.ConfigMap{ObjectMeta: metadata}, metav1.CreateOptions{})
-	if err != nil {
+func TestCleanupOwnedLeftoverNamespace(t *testing.T) {
+	runID := "leftover-run"
+	name := upgradeNamespaceName(runID)
+	owned := &corev1.Namespace{
+		Name: name, UID: "old-uid", Labels: map[string]string{runIDLabel: runLabel(runID)},
+		Annotations: map[string]string{runIDAnnotation: runID, createOwnershipAnnotation: "create-token"}}
+	foreign := owned.DeepCopy()
+	foreign.Name = upgradeNamespaceName("foreign-run")
+	client := fake.NewSimpleClientset(owned, foreign)
+	if err := cleanupOwnedLeftoverNamespace(context.Background(), client, runID); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureStateAvailable(context.Background(), client); err == nil {
-		t.Fatal("occupied state location accepted")
+	if _, err := client.CoreV1().Namespaces().Get(context.Background(), name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("owned leftover namespace remains: %v", err)
+	}
+	if _, err := client.CoreV1().Namespaces().Get(context.Background(), foreign.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("foreign namespace was removed: %v", err)
+	}
+}
+
+func TestCleanupOwnedLeftoverNamespaceRejectsIncompleteOwnership(t *testing.T) {
+	runID := "foreign-run"
+	foreign := &corev1.Namespace{Name: upgradeNamespaceName(runID), UID: "foreign-uid"}
+	client := fake.NewSimpleClientset(foreign)
+	if err := cleanupOwnedLeftoverNamespace(context.Background(), client, runID); err == nil {
+		t.Fatal("namespace without owner metadata was deleted")
+	}
+	if _, err := client.CoreV1().Namespaces().Get(context.Background(), foreign.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("foreign namespace was touched: %v", err)
 	}
 }
 
 func TestUpgradeStateConfigMapRoundTripAndNoOverwrite(t *testing.T) {
-	t.Setenv("UPGRADE_TEST_STATE_NAMESPACE", "state-ns")
-	t.Setenv("UPGRADE_TEST_STATE_NAME", "state")
 	client := fake.NewSimpleClientset()
 	want := validTestState("run-a")
 	if err := SaveState(context.Background(), client, want); err != nil {
@@ -68,7 +81,7 @@ func TestUpgradeStateConfigMapRoundTripAndNoOverwrite(t *testing.T) {
 	if string(gotJSON) != string(wantJSON) {
 		t.Fatalf("round trip state differs:\n got %s\nwant %s", gotJSON, wantJSON)
 	}
-	if err := SaveState(context.Background(), client, validTestState("run-b")); err == nil {
+	if err := SaveState(context.Background(), client, validTestState(want.RunID)); err == nil {
 		t.Fatal("SaveState overwrote an existing prepared run")
 	}
 	if _, err := LoadState(context.Background(), client, "other-run"); err == nil {
@@ -76,13 +89,32 @@ func TestUpgradeStateConfigMapRoundTripAndNoOverwrite(t *testing.T) {
 	}
 }
 
+func TestSaveStateRejectsNonDeterministicNamespace(t *testing.T) {
+	state := validTestState("caller-owned")
+	state.Namespace = "caller-owned"
+	state.Stable.Namespace = state.Namespace
+	state.Mutable.Namespace = state.Namespace
+	if err := validateState(state); err != nil {
+		t.Fatalf("custom in-memory namespace should remain valid: %v", err)
+	}
+	if err := SaveState(context.Background(), fake.NewSimpleClientset(), state); err == nil {
+		t.Fatal("SaveState accepted a namespace that LoadState cannot find")
+	}
+}
+
+func TestSaveStateRequiresObservedOperatorImage(t *testing.T) {
+	state := validTestState("missing-image")
+	state.OperatorImage = ""
+	if err := SaveState(context.Background(), fake.NewSimpleClientset(), state); err == nil {
+		t.Fatal("state without a pre-upgrade operator image was saved")
+	}
+}
+
 func TestSaveStateAcceptsAmbiguousCreateOnlyAfterExactReadback(t *testing.T) {
-	t.Setenv("UPGRADE_TEST_STATE_NAMESPACE", "state-ns")
-	t.Setenv("UPGRADE_TEST_STATE_NAME", "state")
 	client := fake.NewSimpleClientset()
 	client.PrependReactor("create", "configmaps", func(action ktesting.Action) (bool, runtime.Object, error) {
 		cm := action.(ktesting.CreateAction).GetObject().(*corev1.ConfigMap)
-		if err := client.Tracker().Create(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, cm, "state-ns"); err != nil {
+		if err := client.Tracker().Create(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, cm, cm.Namespace); err != nil {
 			return true, nil, err
 		}
 		return true, nil, apierrors.NewTimeoutError("response lost after write", 1)
@@ -93,18 +125,16 @@ func TestSaveStateAcceptsAmbiguousCreateOnlyAfterExactReadback(t *testing.T) {
 }
 
 func TestLoadStateRejectsMalformedAndUnsupportedRecords(t *testing.T) {
-	t.Setenv("UPGRADE_TEST_STATE_NAMESPACE", "state-ns")
-	t.Setenv("UPGRADE_TEST_STATE_NAME", "state")
 	for _, tc := range []struct {
 		name    string
 		payload string
 	}{
 		{"malformed", "{"},
-		{"wrong version", `{"version":2,"state":{"formatVersion":2}}`},
+		{"wrong version", `{"version":3,"state":{"formatVersion":3}}`},
 		{"incomplete baseline", `{"version":1,"state":{"formatVersion":1,"runID":"run-a","namespace":"ns","namespaceUID":"uid"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			metadata := metav1.ObjectMeta{Namespace: "state-ns", Name: "state", Annotations: map[string]string{runIDAnnotation: "run-a"}}
+			metadata := metav1.ObjectMeta{Namespace: upgradeNamespaceName("run-a"), Name: defaultStateName, Annotations: map[string]string{runIDAnnotation: "run-a"}}
 			client := fake.NewSimpleClientset(&corev1.ConfigMap{
 				ObjectMeta: metadata,
 				Data:       map[string]string{stateDataKey: tc.payload},
@@ -123,6 +153,7 @@ func TestCreateOwnedNamespaceRecoversOnlyItsAmbiguousCreate(t *testing.T) {
 			deletes := 0
 			client.PrependReactor("create", "namespaces", func(action ktesting.Action) (bool, runtime.Object, error) {
 				created := action.(ktesting.CreateAction).GetObject().(*corev1.Namespace).DeepCopy()
+				created.UID = "created-uid"
 				if !persistOwn {
 					created.Annotations[createOwnershipAnnotation] = "another-invocation"
 				}
@@ -137,7 +168,7 @@ func TestCreateOwnedNamespaceRecoversOnlyItsAmbiguousCreate(t *testing.T) {
 			})
 			ns, err := createOwnedNamespace(context.Background(), client, "same-run")
 			if persistOwn {
-				if err != nil || ns.Annotations[createOwnershipAnnotation] == "" {
+				if err != nil || ns.Annotations[createOwnershipAnnotation] == "" || ns.UID != "created-uid" {
 					t.Fatalf("own persisted create was not recovered: ns=%v err=%v", ns, err)
 				}
 			} else if err == nil {
@@ -151,26 +182,26 @@ func TestCreateOwnedNamespaceRecoversOnlyItsAmbiguousCreate(t *testing.T) {
 }
 
 func TestDeleteOwnedNamespaceRefusesUIDMismatch(t *testing.T) {
+	state := validTestState("run-a")
 	metadata := metav1.ObjectMeta{
-		Name: "owned", UID: types.UID("replacement-uid"),
+		Name: state.Namespace, UID: types.UID("replacement-uid"),
 		Labels:      map[string]string{runIDLabel: runLabel("run-a")},
-		Annotations: map[string]string{runIDAnnotation: "run-a"},
+		Annotations: map[string]string{runIDAnnotation: "run-a", createOwnershipAnnotation: "token"},
 	}
 	client := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metadata})
-	state := validTestState("run-a")
-	state.Namespace, state.NamespaceUID = "owned", "old-uid"
+	state.NamespaceUID = "old-uid"
 	if err := deleteOwnedNamespace(context.Background(), client, state); err == nil {
 		t.Fatal("UID-mismatched namespace was deleted")
 	}
-	if _, err := client.CoreV1().Namespaces().Get(context.Background(), "owned", metav1.GetOptions{}); err != nil {
+	if _, err := client.CoreV1().Namespaces().Get(context.Background(), state.Namespace, metav1.GetOptions{}); err != nil {
 		t.Fatalf("replacement namespace was touched: %v", err)
 	}
 }
 
 func validTestState(runID string) State {
 	ids := framework.UpgradeResources{
-		Namespace: "mcp-upgrade-test", Name: "server", Generation: 1,
-		Spec:         framework.NewMCPServer("server", "mcp-upgrade-test", framework.WithReplicas(1)).Spec,
+		Namespace: upgradeNamespaceName(runID), Name: "server", Generation: 1,
+		Spec:         framework.NewMCPServer("server", upgradeNamespaceName(runID), framework.WithReplicas(1)).Spec,
 		MCPServerUID: "server-uid", DeploymentUID: "deployment-uid", DeploymentReplicas: 1,
 		DeploymentTemplate: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "server"}}}},
 		ServiceUID:         "service-uid", NetworkPolicyUID: "networkpolicy-uid",
@@ -190,5 +221,5 @@ func validTestState(runID string) State {
 		"mutable-0": {UID: "mutable-pod-0", Restarts: map[string]int32{}},
 		"mutable-1": {UID: "mutable-pod-1", Restarts: map[string]int32{}},
 	}
-	return State{FormatVersion: StateFormatVersion, RunID: runID, Namespace: "mcp-upgrade-test", NamespaceUID: "namespace-uid", Stable: stable, Mutable: mutable}
+	return State{FormatVersion: StateFormatVersion, RunID: runID, Namespace: upgradeNamespaceName(runID), NamespaceUID: "namespace-uid", OperatorImage: "operator:v1", Stable: stable, Mutable: mutable}
 }

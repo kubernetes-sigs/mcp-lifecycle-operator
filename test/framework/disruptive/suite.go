@@ -55,8 +55,12 @@ type T interface {
 type Operation = func(ns string) features.Feature
 
 type ContinualCheck struct {
-	Name     string
-	Setup    func(context.Context, *testing.T, *envconf.Config) context.Context
+	Name string
+	// Setup uses *testing.T for e2e-framework callback interoperability. Suite
+	// owns child scheduling; Setup must not call t.Parallel.
+	Setup func(context.Context, *testing.T, *envconf.Config) context.Context
+	// Check may run concurrently. Do not mutate the shared cfg client's resource
+	// wrapper; create a private reader in Setup when needed.
 	Check    func(context.Context, T, *envconf.Config)
 	Interval time.Duration
 }
@@ -140,9 +144,10 @@ func (s Suite) run(t *testing.T, testenv env.Environment) {
 
 	workCtx, cancelWork := context.WithDeadline(context.WithoutCancel(t.Context()), budget.workDeadline)
 	t.Cleanup(cancelWork)
+	resources := cfg.Client().Resources()
 	ns := &corev1.Namespace{}
 	ns.Name = nsName
-	if err := cfg.Client().Resources().Create(workCtx, ns); err != nil {
+	if err := resources.Create(workCtx, ns); err != nil {
 		t.Fatalf("create disruptive namespace %q: %v", nsName, err)
 	}
 	t.Cleanup(func() {
@@ -157,7 +162,7 @@ func (s Suite) run(t *testing.T, testenv env.Environment) {
 		cleanupCtx, cancel := context.WithDeadline(context.Background(), cleanupDeadline)
 		defer cancel()
 		uid := ns.UID
-		err := cfg.Client().Resources().Delete(cleanupCtx, ns, func(opts *metav1.DeleteOptions) {
+		err := resources.Delete(cleanupCtx, ns, func(opts *metav1.DeleteOptions) {
 			opts.Preconditions = &metav1.Preconditions{UID: &uid}
 		})
 		if err != nil && !apierrors.IsNotFound(err) {
@@ -229,34 +234,70 @@ func runContinualCheck(child *testing.T, ctx context.Context, cfg *envconf.Confi
 		}
 		return
 	}
-	if err := setupCtx.Err(); err != nil {
+	requestDeadline := budget.workDeadline
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(requestDeadline) {
+		requestDeadline = deadline
+	}
+	requestCtx, cancelRequests := context.WithDeadline(setupCtx, requestDeadline)
+	stopCheck := context.AfterFunc(ctx, cancelRequests)
+	defer func() {
+		stopCheck()
+		cancelRequests()
+	}()
+	err := ctx.Err()
+	if err == nil {
+		err = requestCtx.Err()
+	}
+	if err != nil {
 		child.Errorf("continual setup %q context canceled before initial sample: %v", check.Name, err)
 		return
 	}
-	if !sample(child, setupCtx, check, cfg) || child.Failed() || child.Skipped() {
+	initialSamplePassed := sample(child, requestCtx, check, cfg)
+	err = ctx.Err()
+	if err == nil {
+		err = requestCtx.Err()
+	}
+	if err != nil {
+		child.Errorf("continual setup %q context canceled during initial sample: %v", check.Name, err)
+		return
+	}
+	if !initialSamplePassed || child.Failed() || child.Skipped() {
 		return
 	}
 
 	child.Parallel()
 	ticker := time.NewTicker(check.Interval)
 	defer ticker.Stop()
+	finish := func() {
+		if err := requestCtx.Err(); err != nil {
+			child.Errorf("continual sampling context canceled: %v", err)
+		}
+		finalSample(child, setupCtx, check, cfg, budget)
+	}
 	for {
 		select {
 		case <-stop:
-			finalSample(child, setupCtx, check, cfg, budget)
+			finish()
 			return
-		case <-ctx.Done():
-			child.Errorf("continual sampling context canceled: %v", ctx.Err())
-			finalSample(child, setupCtx, check, cfg, budget)
+		case <-requestCtx.Done():
+			finish()
 			return
 		case <-ticker.C:
 			select {
 			case <-stop:
-				finalSample(child, setupCtx, check, cfg, budget)
+				finish()
 				return
 			default:
 			}
-			sample(child, setupCtx, check, cfg)
+			if requestCtx.Err() != nil {
+				finish()
+				return
+			}
+			sample(child, requestCtx, check, cfg)
+			if requestCtx.Err() != nil {
+				finish()
+				return
+			}
 		}
 	}
 }
@@ -504,8 +545,7 @@ func setupCheck(t *testing.T, ctx context.Context, check ContinualCheck, cfg *en
 
 func sample(t *testing.T, ctx context.Context, check ContinualCheck, cfg *envconf.Config) bool {
 	t.Helper()
-	if err := ctx.Err(); err != nil {
-		t.Errorf("continual sample %q not run because its context is canceled: %v", check.Name, err)
+	if ctx.Err() != nil {
 		return false
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, sampleTimeout)

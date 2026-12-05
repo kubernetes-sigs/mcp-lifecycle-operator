@@ -91,28 +91,35 @@ func RunSelected(t *testing.T, cfg *envconf.Config, mode string) {
 		t.Fatal(err)
 	}
 	completed := false
-	feature := features.New("upgrade mode "+mode).
-		WithLabel(ModeLabel, mode).
-		Assess("complete selected upgrade mode", func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
-			scoped, err := newScenarioConfig(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			switch mode {
-			case ModeUpgrade:
-				runFullUpgrade(t, scoped)
-			case ModePreUpgrade:
-				runPreUpgrade(t, scoped)
-			case ModePostUpgrade:
-				runPostUpgrade(t, scoped)
-			}
-			completed = !t.Failed()
-			return ctx
-		}).Feature()
-	env.NewWithConfig(cfg).Test(t, feature)
+	runModeFeature(t, cfg, mode, func(ctx context.Context, t *testing.T, _ *envconf.Config) context.Context {
+		scoped, err := newScenarioConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case ModeUpgrade:
+			runFullUpgrade(t, scoped)
+		case ModePreUpgrade:
+			runPreUpgrade(t, scoped)
+		case ModePostUpgrade:
+			runPostUpgrade(t, scoped)
+		}
+		completed = !t.Failed()
+		return ctx
+	})
 	if !completed {
 		t.Fatal("selected upgrade mode did not execute; check profile labels and feature filters")
 	}
+}
+
+func runModeFeature(t *testing.T, cfg *envconf.Config, mode string, assess func(context.Context, *testing.T, *envconf.Config) context.Context) {
+	outerConfig := *cfg
+	outerConfig.WithLabels(map[string][]string{ModeLabel: {mode}})
+	feature := features.New("upgrade mode "+mode).
+		WithLabel(ModeLabel, mode).
+		Assess("complete selected upgrade mode", assess).
+		Feature()
+	env.NewWithConfig(&outerConfig).WithContext(t.Context()).Test(t, feature)
 }
 
 func runFullUpgrade(t *testing.T, cfg *envconf.Config) {
@@ -129,7 +136,9 @@ func runFullUpgrade(t *testing.T, cfg *envconf.Config) {
 			t.Fatal(err)
 		}
 	}
-	prewarmImages(t, cfg)
+	if err := prewarmImages(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
 	state := State{FormatVersion: StateFormatVersion, RunID: randomRunID()}
 	operations := disruptive.Suite{
 		Installations: disruptive.Installations{
@@ -146,83 +155,108 @@ func runFullUpgrade(t *testing.T, cfg *envconf.Config) {
 }
 
 func runPreUpgrade(t *testing.T, cfg *envconf.Config) {
-	runID := os.Getenv("UPGRADE_TEST_RUN_ID")
-	if runID == "" {
-		t.Fatal("UPGRADE_TEST_RUN_ID is required for pre-upgrade mode")
+	testDeadline, hasDeadline := t.Deadline()
+	ctx, cancel := hookWorkContext(t.Context(), testDeadline, hasDeadline)
+	defer cancel()
+	runID, err := resolveRunID()
+	if err != nil {
+		t.Fatal(err)
 	}
 	client, err := kubernetes.NewForConfig(cfg.Client().RESTConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureStateAvailable(t.Context(), client); err != nil {
+	if err := cleanupOwnedLeftoverNamespace(ctx, client, runID); err != nil {
 		t.Fatal(err)
 	}
-	prewarmImages(t, cfg)
-	namespace, err := createOwnedNamespace(t.Context(), client, runID)
+	if err := prewarmImages(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	namespace, err := createOwnedNamespace(ctx, client, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	state := State{FormatVersion: StateFormatVersion, RunID: runID, Namespace: namespace.Name, NamespaceUID: string(namespace.UID)}
-	cleanupFailedPre := func() {
-		cleanupFailedPreUpgrade(t, client, state, func() { dumpDiagnostics(t, cfg, state.Namespace) })
+	retain := registerPreUpgradeCleanup(t, client, state, func() { dumpDiagnostics(t, cfg, state.Namespace) })
+	state.OperatorImage, err = ObserveOperatorImage(ctx, cfg)
+	if err != nil {
+		t.Fatal(fmt.Errorf("observe pre-upgrade operator image: %w", err))
 	}
 	if !runFeature(t, "prepare fixtures", cfg, PrepareFeature(namespace.Name, &state)) {
-		cleanupFailedPre()
 		return
 	}
 	if !runFeature(t, "baseline transition", cfg, BaselineFeature(&state)(namespace.Name)) {
-		cleanupFailedPre()
 		return
 	}
 	if err := validateState(state); err != nil {
 		t.Errorf("prepared upgrade baseline is incomplete: %v", err)
-		cleanupFailedPre()
 		return
 	}
-	if err := SaveState(t.Context(), client, state); err != nil {
+	if err := SaveState(ctx, client, state); err != nil {
 		t.Errorf("save prepared upgrade baseline: %v", err)
-		cleanupFailedPre()
 		return
 	}
+	retain()
 	t.Logf("retained upgrade fixtures in namespace %s for run %s", state.Namespace, state.RunID)
 }
 
-func cleanupFailedPreUpgrade(t *testing.T, client kubernetes.Interface, state State, diagnostics func()) {
+func registerPreUpgradeCleanup(t *testing.T, client kubernetes.Interface, state State, diagnostics func()) func() {
 	t.Helper()
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	retained := false
+	t.Cleanup(func() {
+		if retained {
+			return
+		}
+		ctx, cancel := hookCleanupContext(t)
 		defer cancel()
 		if err := deleteOwnedNamespace(ctx, client, state); err != nil {
 			t.Errorf("clean up failed pre-upgrade namespace: %v", err)
 		}
-	}()
-	diagnostics()
+	})
+	t.Cleanup(func() {
+		if !retained && t.Failed() {
+			diagnostics()
+		}
+	})
+	return func() { retained = true }
 }
 
 func runPostUpgrade(t *testing.T, cfg *envconf.Config) {
-	runID := os.Getenv("UPGRADE_TEST_RUN_ID")
-	if runID == "" {
-		t.Fatal("UPGRADE_TEST_RUN_ID is required for post-upgrade mode")
+	testDeadline, hasDeadline := t.Deadline()
+	ctx, cancel := hookWorkContext(t.Context(), testDeadline, hasDeadline)
+	defer cancel()
+	runID, err := resolveRunID()
+	if err != nil {
+		t.Fatal(err)
 	}
 	client, err := kubernetes.NewForConfig(cfg.Client().RESTConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := LoadState(t.Context(), client, runID)
+	state, err := LoadState(ctx, client, runID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyOwnedNamespace(t.Context(), client, state); err != nil {
+	if err := verifyOwnedNamespace(ctx, client, state); err != nil {
 		t.Fatal(err)
 	}
 	registerPostUpgradeCleanup(t, client, state, func() { dumpDiagnostics(t, cfg, state.Namespace) })
-	prewarmImages(t, cfg)
+	image, err := ObserveOperatorImage(ctx, cfg)
+	if err != nil {
+		t.Fatal(fmt.Errorf("observe post-upgrade operator image: %w", err))
+	}
+	if err := ValidateImageTransition(state.OperatorImage, image); err != nil {
+		t.Fatal(fmt.Errorf("verify operator image transition: %w", err))
+	}
+	if err := prewarmImages(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
 	_ = runFeature(t, "post-upgrade checks", cfg, PostUpgradeFeature(&state))
 }
 
 func registerPostUpgradeCleanup(t *testing.T, client kubernetes.Interface, state State, diagnostics func()) {
 	t.Cleanup(func() {
-		if err := postUpgradeCleanup(client, state); err != nil {
+		if err := postUpgradeCleanup(t, client, state); err != nil {
 			t.Errorf("clean up retained upgrade state: %v", err)
 		}
 	})
@@ -234,14 +268,11 @@ func registerPostUpgradeCleanup(t *testing.T, client kubernetes.Interface, state
 	})
 }
 
-func postUpgradeCleanup(client kubernetes.Interface, state State) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+func postUpgradeCleanup(t *testing.T, client kubernetes.Interface, state State) error {
+	cleanupCtx, cancel := hookCleanupContext(t)
 	defer cancel()
 	if err := deleteOwnedNamespace(cleanupCtx, client, state); err != nil {
 		return fmt.Errorf("delete retained namespace: %w", err)
-	}
-	if err := deleteOwnedState(cleanupCtx, client, state); err != nil {
-		return fmt.Errorf("delete consumed state: %w", err)
 	}
 	return nil
 }
@@ -251,7 +282,7 @@ func verifyOwnedNamespace(ctx context.Context, client kubernetes.Interface, stat
 	if err != nil {
 		return fmt.Errorf("verify retained upgrade namespace: %w", err)
 	}
-	if string(ns.UID) != state.NamespaceUID || ns.Annotations[runIDAnnotation] != state.RunID || ns.Labels[runIDLabel] != runLabel(state.RunID) {
+	if state.Namespace != upgradeNamespaceName(state.RunID) || string(ns.UID) != state.NamespaceUID || !namespaceOwnedBy(ns, state.RunID) {
 		return fmt.Errorf("retained upgrade namespace %q does not match saved ownership and UID", state.Namespace)
 	}
 	return nil
@@ -259,23 +290,71 @@ func verifyOwnedNamespace(ctx context.Context, client kubernetes.Interface, stat
 
 func dumpDiagnostics(t *testing.T, cfg *envconf.Config, namespace string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := hookDiagnosticContext(t)
 	defer cancel()
 	framework.DumpDiagnostics(ctx, t, cfg, namespace)
 }
 
-func prewarmImages(t *testing.T, cfg *envconf.Config) {
-	t.Helper()
-	if _, err := framework.PrewarmImages(framework.DefaultMCPServerImage, framework.UpgradeProbeImage)(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+func prewarmImages(ctx context.Context, cfg *envconf.Config) error {
+	_, err := framework.PrewarmImages(framework.DefaultMCPServerImage, framework.UpgradeProbeImage)(ctx, cfg)
+	return err
 }
 
 func runFeature(parent *testing.T, name string, cfg *envconf.Config, feature features.Feature) bool {
 	parent.Helper()
 	return parent.Run(name, func(t *testing.T) {
-		env.NewWithConfig(cfg).Test(t, feature)
+		testDeadline, hasDeadline := t.Deadline()
+		ctx, cancel := hookWorkContext(t.Context(), testDeadline, hasDeadline)
+		defer cancel()
+		runFeatureWithContext(t, cfg, feature, ctx)
 	})
+}
+
+func runFeatureWithContext(t *testing.T, cfg *envconf.Config, feature features.Feature, ctx context.Context) {
+	env.NewWithConfig(cfg).WithContext(ctx).Test(t, feature)
+}
+
+func hookWorkContext(parent context.Context, testDeadline time.Time, hasDeadline bool) (context.Context, context.CancelFunc) {
+	if !hasDeadline {
+		return context.WithCancel(parent)
+	}
+	remaining := time.Until(testDeadline)
+	if remaining > 0 {
+		reserve := min(30*time.Second, remaining/3)
+		testDeadline = testDeadline.Add(-reserve)
+	}
+	return context.WithDeadline(parent, testDeadline)
+}
+
+func hookCleanupContext(t *testing.T) (context.Context, context.CancelFunc) {
+	return boundedHookContext(t, 2*time.Minute, false)
+}
+
+func hookDiagnosticContext(t *testing.T) (context.Context, context.CancelFunc) {
+	return boundedHookContext(t, 45*time.Second, true)
+}
+
+func boundedHookContext(t *testing.T, timeout time.Duration, leaveCleanupTime bool) (context.Context, context.CancelFunc) {
+	testDeadline, hasDeadline := t.Deadline()
+	deadline := boundedHookDeadline(time.Now(), testDeadline, hasDeadline, timeout, leaveCleanupTime)
+	return context.WithDeadline(context.Background(), deadline)
+}
+
+func boundedHookDeadline(now, testDeadline time.Time, hasDeadline bool, timeout time.Duration, leaveCleanupTime bool) time.Time {
+	deadline := now.Add(timeout)
+	if hasDeadline {
+		goDeadline := testDeadline.Add(-time.Second)
+		if leaveCleanupTime {
+			remaining := goDeadline.Sub(now)
+			if remaining > 0 {
+				goDeadline = goDeadline.Add(-min(30*time.Second, remaining/3))
+			}
+		}
+		if goDeadline.Before(deadline) {
+			deadline = goDeadline
+		}
+	}
+	return deadline
 }
 
 func newScenarioConfig(cfg *envconf.Config) (*envconf.Config, error) {

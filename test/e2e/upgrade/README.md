@@ -30,21 +30,17 @@ Use a fresh, isolated cluster only. Do not run these tests against a shared, dev
 | `pre-upgrade` | Prepare and check workloads, save their baseline to a ConfigMap, and leave the fixtures alive. |
 | `post-upgrade` | Load the saved baseline, check the original workloads, and clean up the fixtures. |
 
-The complete scenario is selected by `make test-upgrade`. For direct invocation, `upgrade` needs at least two parallel test slots and a positive timeout. Live profiles reject partial test, feature, and assessment filters. The `pre-upgrade` and `post-upgrade` profiles run in separate processes around an independently managed operator upgrade:
+The complete scenario is selected by `make test-upgrade`. For direct invocation, `upgrade` needs at least two parallel test slots and a positive timeout. Live profiles reject partial test, feature, and assessment filters. The `pre-upgrade` and `post-upgrade` profiles run in separate processes around an independently managed operator upgrade. Each split hook can be invoked with only its profile:
 
 ```sh
-export KUBECONFIG=/path/to/isolated.kubeconfig
-export UPGRADE_TEST_RUN_ID="upgrade-unique-id"
-go test -tags=e2e ./test/e2e/upgrade \
-  -profile=pre-upgrade -run '^TestPreUpgrade$' -count=1 -timeout=1h
-# Upgrade the operator on the same isolated cluster.
-go test -tags=e2e ./test/e2e/upgrade \
-  -profile=post-upgrade -run '^TestPostUpgrade$' -count=1 -timeout=1h
+go test -tags=e2e ./test/e2e/upgrade -profile=pre-upgrade
+# Upgrade the operator on the same cluster.
+go test -tags=e2e ./test/e2e/upgrade -profile=post-upgrade
 ```
 
-Both invocations must use the same cluster, state location, and unique `UPGRADE_TEST_RUN_ID`. The state ConfigMap defaults to `default/mcp-upgrade-test-state`; override its location with `UPGRADE_TEST_STATE_NAMESPACE` and `UPGRADE_TEST_STATE_NAME`. The state namespace must exist, and the test identity needs permission to manage that ConfigMap and the test-owned workload namespace.
+Both invocations must use the same cluster and run ID. Run only one upgrade lifecycle per cluster at a time. No run-ID environment variable or platform-specific parameter is required: the default is exactly `-0xDEEDBEEF`. Set `UPGRADE_TEST_RUN_ID` to override it, or register a custom `RunIDResolver` from an imported package's `init` function. An empty resolver result selects the default; a resolver error fails the hook.
 
-The post profile fails if saved state is missing, incompatible, or belongs to another run. It does not create replacement workloads or capture a new baseline. Existing state is not overwritten, and a partially completed hook is not an automatic resume. If the post profile does not run, delete the disposable cluster to remove the retained fixtures and state. State is removed only after fixture cleanup succeeds.
+The test creates a run-specific namespace named `mcp-upgrade-<run-hash>` and stores `mcp-upgrade-test-state` in that namespace. It records the observed pre-upgrade operator image reference; post-upgrade must observe a different reference before changing workloads. A pre hook removes a leftover namespace only when its namespace name, run ID, hash label, and nonempty create token prove test ownership. Foreign or ambiguous namespaces are never adopted or deleted. Successful pre retains both workloads and state. Post fails if the namespace, state, image evidence, or baseline is missing or invalid. It does not recreate workloads, capture a new baseline, or turn cleanup into a passing test. Namespace cleanup removes the co-located state through Kubernetes garbage collection; if post never runs, remove the retained owned namespace or delete the disposable cluster.
 
 ## Reuse in platform integration tests
 
@@ -64,7 +60,7 @@ Choose the integration point that matches who owns the test lifecycle:
 
    Register the platform installer before the test runs. Its `Base` and `Disrupt` operations provide the installation and upgrade actions; the reusable test owns the workload setup, availability checks, and post-upgrade assertions. `RunSelected` requires the matching profile label. See Profiles above for invocation and runtime requirements.
 
-2. **Use the pre/post-upgrade hooks.** Let the platform own installation and the upgrade itself. Invoke the `pre-upgrade` profile before the upgrade and `post-upgrade` afterward, as shown in [Profiles](#profiles). These hooks do not invoke an installer. They retain workloads and save/load their baseline between processes; both calls need the same unique run ID and state location. The platform must arrange cleanup if the post hook never runs.
+2. **Use the pre/post-upgrade hooks.** Let the platform own installation and the upgrade itself. Invoke the `pre-upgrade` profile before the upgrade and `post-upgrade` afterward, as shown in [Profiles](#profiles). These hooks do not invoke an installer. They retain workloads and save/load their baseline between processes; both calls need the same run ID. The hooks verify that the observed operator image reference changed; the platform remains responsible for performing the upgrade itself. Arrange cleanup if the post hook never runs.
 
 3. **Import features and build a custom test.** Import `github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/upgrade` and compose the exported builders with the platform's own features:
 
@@ -77,4 +73,4 @@ Choose the integration point that matches who owns the test lifecycle:
 
    Execute `prepare`, then `baseline`, then the platform upgrade, and finally `post`. Stop before the upgrade if preparation or the baseline transition fails. The caller owns namespace creation and cleanup. Use an environment whose filters do not skip these required features; profile mode labels select the complete hooks, not these individual builders.
 
-   The builders share a `*upgrade.State`, populated when features execute rather than when they are constructed. Separate-process tests can persist the completed baseline with `SaveState` and restore it with `LoadState`. For through-upgrade sampling, add `StableAvailabilityCheck(state)` to `disruptive.Suite.Tests.Continual`. A custom `disruptive.Suite` can combine these operations with other checks and owns its namespace lifecycle and native subtest scheduling.
+   The builders share a `*upgrade.State`, populated when features execute rather than when they are constructed. Separate-process tests can persist the completed baseline with `SaveState` and restore it with `LoadState`; set `State.OperatorImage` to the observed pre-upgrade reference before saving. `SaveState` writes into `State.Namespace`; `LoadState` derives the run namespace from the expected run ID, so separate-process callers must use that deterministic namespace. For through-upgrade sampling, add `StableAvailabilityCheck(state)` to `disruptive.Suite.Tests.Continual`. A custom `disruptive.Suite` can combine these operations with other checks and owns its namespace lifecycle and native subtest scheduling.
