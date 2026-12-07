@@ -1,6 +1,6 @@
 module github.com/kubernetes-sigs/mcp-lifecycle-operator/config/grafana
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/prometheus/prometheus v0.314.0

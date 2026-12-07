@@ -149,7 +149,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "100 * sum(rate(controller_runtime_reconcile_total{controller=\"mcpserver\",result=\"success\"}[5m])) / clamp_min(sum(rate(controller_runtime_reconcile_total{controller=\"mcpserver\"}[5m])), 1e-9)",
+          "expr": "100 * sum(rate(controller_runtime_reconcile_total{controller=\"mcpserver\",result=\"success\"}[5m])) / clamp_min(sum(rate(controller_runtime_reconcile_total{controller=\"mcpserver\",result=\"success\"}[5m])) + sum(rate(controller_runtime_reconcile_total{controller=\"mcpserver\",result=\"error\"}[5m])), 1e-9)",
           "range": true,
           "refId": "A"
         }
@@ -336,7 +336,8 @@
           "editorMode": "code",
           "expr": "sum(increase(controller_runtime_reconcile_time_seconds_bucket{controller=\"mcpserver\"}[5m])) by (le)",
           "range": true,
-          "refId": "A"
+          "refId": "A",
+          "format": "heatmap"
         }
       ],
       "title": "Reconciliation duration",
@@ -445,7 +446,7 @@
             "uid": "${datasource}"
           },
           "editorMode": "code",
-          "expr": "sum(rate(controller_runtime_reconcile_total{controller=\"mcpserver\",result=~\"requeue.*\"}[5m]))",
+          "expr": "sum(rate(controller_runtime_reconcile_total{controller=\"mcpserver\",result=~\"requeue.*\"}[5m])) by (result)",
           "range": true,
           "refId": "A",
           "legendFormat": "{{result}}"
@@ -474,7 +475,7 @@
               "mode": "none"
             }
           },
-          "unit": "ops"
+          "unit": "s"
         },
         "overrides": []
       },

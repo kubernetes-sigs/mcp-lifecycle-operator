@@ -36,11 +36,12 @@ Custom metrics use the Prometheus namespace **`mcpserver`** (exported names star
 | Metric | Type | Description |
 | --- | --- | --- |
 | `mcpserver_condition_info` | gauge | Current **Accepted** / **Available** / **Verified** condition snapshot per `MCPServer`. Value is always `1`; filter by labels. |
-| `mcpserver_validation_failures_total` | counter | Total permanent configuration validation failures (`ValidationError`). |
+| `mcpserver_validation_failures_total` | counter | Total permanent configuration validation failures (reason label currently `Invalid`). |
 | `mcpserver_deployment_failures_total` | counter | Total failures when reconciling the workload Deployment (`reason` is currently `ReconcileError`). |
 | `mcpserver_service_failures_total` | counter | Total failures when reconciling the Service (`reason` is currently `ReconcileError`). |
 | `mcpserver_networkpolicy_failures_total` | counter | Total failures when reconciling the NetworkPolicy (`reason` is currently `ReconcileError`). |
-| `mcpserver_reconcile_phase_duration_seconds` | histogram | Duration of reconciliation phases **validation**, **deployment**, **service**, and **networkpolicy** (seconds; default Prometheus histogram buckets). |
+| `mcpserver_gateway_binding_failures_total` | counter | Total failures when reconciling the MCPGatewayBinding (`reason` is currently `ReconcileError`). |
+| `mcpserver_reconcile_phase_duration_seconds` | histogram | Duration of reconciliation phases **validation**, **deployment**, **service**, **networkpolicy**, and **gatewaybinding** (seconds; default Prometheus histogram buckets). |
 | `mcpserver_handshake_total` | counter | Total MCP handshake outcomes per `MCPServer`, broken down by `result`. |
 | `mcpserver_handshake_duration_seconds` | histogram | Duration of MCP handshake operations in seconds (buckets: 0.1, 0.25, 0.5, 1, 2.5, 5, 10). |
 | `mcpserver_capability_changes_total` | counter | Total MCP server capability changes detected between reconcile generations. |
@@ -62,7 +63,7 @@ Only one active series exists per `(name, namespace, type)`. On delete, both gau
 | `type` | Typical `reason` values | `status` notes |
 | --- | --- | --- |
 | `Accepted` | `Valid`, `Invalid` | Usually `True` or `False` |
-| `Available` | `Available`, `ConfigurationInvalid`, `DeploymentUnavailable`, `ServiceUnavailable`, `NetworkPolicyUnavailable`, `ScaledToZero`, `Initializing`, `GatewayNotRegistered` | May be `Unknown` (for example `Initializing` while the Deployment has not reported conditions yet) |
+| `Available` | `Available`, `ConfigurationInvalid`, `WorkloadUnavailable`, `ServiceUnavailable`, `NetworkPolicyUnavailable`, `ScaledToZero`, `Initializing`, `GatewayNotRegistered` | May be `Unknown` (for example `Initializing` while the Deployment has not reported conditions yet) |
 | `Verified` | `Verified`, `NotVerified`, `EndpointUnavailable` | Handshake / endpoint verification state |
 
 ### Gauge versus API status
@@ -156,13 +157,13 @@ sum(rate(mcpserver_capability_changes_total[5m])) by (name, namespace)
 **`reason` values**
 
 - **`mcpserver_validation_failures_total`** — permanent validation errors currently use `Invalid`.
-- **`mcpserver_deployment_failures_total`**, **`mcpserver_service_failures_total`**, and **`mcpserver_networkpolicy_failures_total`** — currently `ReconcileError` when the corresponding reconcile step returns an error.
+- **`mcpserver_deployment_failures_total`**, **`mcpserver_service_failures_total`**, **`mcpserver_networkpolicy_failures_total`**, and **`mcpserver_gateway_binding_failures_total`** — currently `ReconcileError` when the corresponding reconcile step returns an error.
 
 ### Labels for `mcpserver_reconcile_phase_duration_seconds`
 
 | Label | Description |
 | --- | --- |
-| `phase` | Reconciliation phase: `validation`, `deployment`, `service`, or `networkpolicy` |
+| `phase` | Reconciliation phase: `validation`, `deployment`, `service`, `networkpolicy`, or `gatewaybinding` |
 
 Histogram time series use the usual `_bucket`, `_sum`, and `_count` suffixes for quantiles and averages.
 
@@ -184,6 +185,8 @@ spec:
     - path: /metrics
       port: https
       scheme: https
+      # Keep MCPServer namespace labels; required for dashboard MCPServer filters.
+      honorLabels: true
       bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
       tlsConfig:
         insecureSkipVerify: true   # tighten for production (e.g. cert-manager); see repo sample
