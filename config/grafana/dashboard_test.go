@@ -195,6 +195,16 @@ func TestDashboardKustomizationBuilds(t *testing.T) {
 	if kustomize == "" {
 		kustomize = filepath.Join("..", "..", "bin", "kustomize")
 	}
+	// Callers (make verify-grafana-dashboard) should pass an absolute path so a
+	// relative LOCALBIN still works after this package's working directory is
+	// config/grafana. Resolve relative values against the process cwd as a fallback.
+	if !filepath.IsAbs(kustomize) {
+		abs, err := filepath.Abs(kustomize)
+		if err != nil {
+			t.Fatalf("resolve kustomize path %q: %v", kustomize, err)
+		}
+		kustomize = abs
+	}
 	if _, err := os.Stat(kustomize); err != nil {
 		t.Fatalf("kustomize binary missing at %s: %v", kustomize, err)
 	}

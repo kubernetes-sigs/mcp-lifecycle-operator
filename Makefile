@@ -102,7 +102,8 @@ kuadrant-test-crds: kustomize ## Download Kuadrant CRDs for unit tests.
 
 .PHONY: verify-grafana-dashboard
 verify-grafana-dashboard: kustomize ## Validate Grafana dashboard JSON and PromQL references.
-	KUSTOMIZE="$(KUSTOMIZE)" ./hack/verify-grafana-dashboard.sh
+	# Absolutize so relative LOCALBIN paths survive the script's cd into config/grafana.
+	KUSTOMIZE="$(abspath $(KUSTOMIZE))" ./hack/verify-grafana-dashboard.sh
 
 .PHONY: test
 # The main run is untagged, so it exercises the production build - including the

@@ -22,7 +22,17 @@ PY
 
 echo "==> Running Go dashboard unit tests"
 # Prefer the Makefile-configured binary so LOCALBIN outside the checkout still works.
+# Resolve to an absolute path before cd'ing into config/grafana; otherwise a relative
+# path like ../tools/kustomize (LOCALBIN=../tools) is resolved against the wrong cwd.
 KUSTOMIZE_BIN="${KUSTOMIZE:-${ROOT}/bin/kustomize}"
+if [[ "${KUSTOMIZE_BIN}" != /* ]]; then
+  KUSTOMIZE_DIR="$(cd "$(dirname "${KUSTOMIZE_BIN}")" && pwd)"
+  KUSTOMIZE_BIN="${KUSTOMIZE_DIR}/$(basename "${KUSTOMIZE_BIN}")"
+fi
+if [[ ! -x "${KUSTOMIZE_BIN}" ]]; then
+  echo "ERROR: kustomize binary not executable at ${KUSTOMIZE_BIN}" >&2
+  exit 1
+fi
 (cd "${ROOT}/config/grafana" && KUSTOMIZE="${KUSTOMIZE_BIN}" go test -v ./...)
 
 if [[ -n "${PROMETHEUS_URL:-}" ]]; then
