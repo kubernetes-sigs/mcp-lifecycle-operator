@@ -28,7 +28,7 @@ This design is extensible - any provider can implement its own integration contr
 Add `spec.gateway` to your MCPServer to enable gateway integration:
 
 ```yaml
-apiVersion: mcp.x-k8s.io/v1beta1
+apiVersion: mcp.x-k8s.io/v1
 kind: MCPServer
 metadata:
   name: my-mcp-server
@@ -50,6 +50,8 @@ spec:
 |--------------------|----------|------------------------------------------------------------------|
 | `gateway.provider` | Yes      | Provider name that identifies the integration controller          |
 | `gateway.configRef` | No       | Name of a ConfigMap with provider-specific configuration          |
+
+Gateway integration also works with [existing workloads and Services](byo.md). When `serviceRef` is set, both built-in providers route to that Service using the same resolved Service port as endpoint verification. Keep `config.port` as the container port for managed workloads, even if the referenced Service exposes a different port. The published address can be a gateway URL while verification still targets the internal Service URL.
 
 ## MCPGatewayBinding
 
@@ -188,11 +190,13 @@ kubectl get mcpserver my-mcp-server -o jsonpath='{.status.address.url}'
 
 The operator includes an integration controller for the `kuadrant` provider, which registers MCP servers with the [Kuadrant MCP Gateway](https://docs.kuadrant.io/latest/mcp-gateway/). It creates a Gateway API HTTPRoute and a Kuadrant `MCPServerRegistration` resource that enables the MCP Gateway broker to discover and federate the server's tools and prompts.
 
+For components, Gateway and extension setup, listener selection, and request flow diagrams, see [Kuadrant MCP Gateway Architecture](kuadrant-architecture.md).
+
 ### Prerequisites
 
 - [Gateway API CRDs](https://gateway-api.sigs.k8s.io/guides/#installing-gateway-api) installed on the cluster
 - [Kuadrant MCP Gateway](https://docs.kuadrant.io/latest/mcp-gateway/docs/guides/how-to-install-and-configure/) installed (provides the `MCPServerRegistration` CRD)
-- A Gateway resource with an MCP listener (typically named `mcps`) managed by a gateway controller (e.g., Istio)
+- An `MCPGatewayExtension` targeting an existing Gateway, managed by a gateway controller (e.g., Istio), with a wildcard listener for per-server routes (for example, `*.mcp.local`)
 
 !!! note
     The operator checks for both the HTTPRoute and MCPServerRegistration CRDs at startup. If either is missing, the `kuadrant` controller is skipped. Install the required CRDs and restart the operator to enable it.
@@ -208,32 +212,32 @@ metadata:
   name: mcp-kuadrant-config
   namespace: default
 data:
-  gateway-name: mcp-gateway
-  gateway-namespace: mcp-system
-  prefix: myserver_
-  section-name: mcps
+  extension-name: mcp-gateway-extension
+  extension-namespace: mcp-system
+  # section-name: mcps  # Optional when the Gateway has exactly one wildcard listener
 ```
 
-| Key                 | Required | Default | Description                                                  |
-|---------------------|----------|---------|--------------------------------------------------------------|
-| `gateway-name`      | Yes      |         | Name of the existing Gateway resource                        |
-| `gateway-namespace` | Yes      |         | Namespace where the Gateway resource lives                   |
-| `route-hostname`    | No       | auto    | Hostname for the HTTPRoute. When omitted, auto-constructed from the Gateway listener's wildcard hostname (e.g., `*.mcp.local` + MCPServer name = `my-server.mcp.local`). Set explicitly to override. |
-| `public-hostname`   | No       | auto    | Public hostname for the status URL. When omitted, resolved via: MCPGatewayExtension `publicHost` → public listener hostname. Set explicitly to override all auto-resolution. |
-| `prefix`            | Yes      |         | Tool/prompt name prefix for federation (e.g., `myserver_`)   |
-| `section-name`      | No       | `mcps`  | Gateway listener section name for the parent reference       |
+| Key                    | Required | Default | Description                                                  |
+|------------------------|----------|---------|--------------------------------------------------------------|
+| `extension-name`       | Yes      |         | Name of the MCPGatewayExtension resource                     |
+| `extension-namespace`  | Yes      |         | Namespace where the MCPGatewayExtension resource lives       |
+| `route-hostname`       | No       | auto    | Hostname for the HTTPRoute. When omitted, auto-constructed from the Gateway listener's wildcard hostname (e.g., `*.mcp.local` + MCPServer `my-server` in namespace `team-a` = `my-server.team-a.mcp.local`). Set explicitly to override. |
+| `prefix`               | No       | auto    | Tool/prompt name prefix for federation (e.g., `myserver_`). When omitted, auto-generated as a short hash of the MCPServer name and namespace (e.g., `mcp_17ee74f4_`). Set explicitly only if the auto-generated prefix conflicts with another MCPServerRegistration. |
+| `section-name`         | No       | auto    | Gateway listener for per-server routes. When omitted, selects the Gateway's single wildcard listener; set explicitly if there are zero or multiple wildcard listeners. |
+
+The extension's `targetRef.sectionName` selects the listener for the **broker route**. The ConfigMap's `section-name` independently selects the listener for **per-server routes**; it does not inherit the extension's listener. If auto-discovery finds zero or multiple wildcard listeners, reconciliation reports an error requesting an explicit `section-name`. When selecting a listener without a hostname, also set `route-hostname`.
 
 ### What It Creates
 
 For each registered binding, the controller creates:
 
 1. An **HTTPRoute** that:
-    - References the specified Gateway with the configured `sectionName` (default `mcps`)
+    - References the extension's Gateway with the explicitly configured or auto-discovered `sectionName`
     - Sets the hostname from `route-hostname` (or auto-constructed from the listener wildcard)
     - Matches the MCPServer's path (default `/mcp`) using `PathPrefix`
     - Routes traffic to the MCPServer's Service and port
 
-2. An **MCPServerRegistration** (`mcp.kuadrant.io/v1alpha1`) that:
+2. An **MCPServerRegistration** (`mcp.kuadrant.io/v1`) that:
     - References the HTTPRoute via `targetRef`
     - Sets the MCP server path for the broker
     - Sets the tool/prompt prefix if configured
@@ -244,7 +248,7 @@ Both resources are owned by the MCPGatewayBinding, so they are automatically del
 ### MCPServer Configuration
 
 ```yaml
-apiVersion: mcp.x-k8s.io/v1beta1
+apiVersion: mcp.x-k8s.io/v1
 kind: MCPServer
 metadata:
   name: my-mcp-server

@@ -20,6 +20,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -31,19 +33,42 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 )
 
 func (r *MCPServerReconciler) reconcileNetworkPolicy(
 	ctx context.Context,
-	mcpServer *mcpv1beta1.MCPServer,
+	mcpServer *mcpv1.MCPServer,
 ) error {
+	_, err := r.ensureNetworkPolicy(ctx, mcpServer)
+	return err
+}
+
+// ensureNetworkPolicy reconciles the operand NetworkPolicy and returns the
+// desired policy it built. Returning the policy lets the caller report the
+// posture from the same object instead of rebuilding it via createNetworkPolicy.
+func (r *MCPServerReconciler) ensureNetworkPolicy(
+	ctx context.Context,
+	mcpServer *mcpv1.MCPServer,
+) (*networkingv1.NetworkPolicy, error) {
 	logger := log.FromContext(ctx)
 
-	netpol := r.createNetworkPolicy(mcpServer)
+	// Compose the derived restricted-posture ingress peers additively: the
+	// operator's own controller pod (so verification can reach the operand) plus
+	// any gateway peer. NetworkPolicy "from" peers are OR'ed, so both sources are
+	// admitted. Both are nil outside the restricted posture or when the server
+	// declares its own ingress source.
+	derivedPeers := r.operatorIngressPeers(ctx, mcpServer)
+	gatewayPeers, gwErr := r.gatewayIngressPeers(ctx, mcpServer)
+	if gwErr != nil {
+		logger.Error(gwErr, "Failed to resolve gateway ingress peers")
+		return nil, gwErr
+	}
+	derivedPeers = append(derivedPeers, gatewayPeers...)
+	netpol := r.createNetworkPolicy(mcpServer, derivedPeers)
 	if err := controllerutil.SetControllerReference(mcpServer, netpol, r.Scheme); err != nil {
 		logger.Error(err, "Failed to set controller reference for NetworkPolicy")
-		return err
+		return nil, err
 	}
 
 	existingNetpol := &networkingv1.NetworkPolicy{}
@@ -51,28 +76,28 @@ func (r *MCPServerReconciler) reconcileNetworkPolicy(
 	if err != nil && apierrors.IsNotFound(err) {
 		logger.Info("Creating NetworkPolicy", keyName, netpol.Name)
 		if err := applyCustomNetworkPolicyMetadata(mcpServer, netpol); err != nil {
-			return fmt.Errorf("applying custom metadata failed; %w", err)
+			return nil, fmt.Errorf("applying custom metadata failed; %w", err)
 		}
 		if err := r.Create(ctx, netpol); err != nil {
 			logger.Error(err, "Failed to create NetworkPolicy")
-			return err
+			return nil, err
 		}
-		if mcpServer.Spec.Network == nil || len(mcpServer.Spec.Network.IngressFrom) == 0 {
+		if !hasIngressSourceRestriction(netpol) {
 			logger.Info("NetworkPolicy created without ingress source restrictions", keyName, netpol.Name)
 		}
 		if mcpServer.Spec.Network == nil || (len(mcpServer.Spec.Network.EgressTo) == 0 && len(mcpServer.Spec.Network.EgressPorts) == 0) {
 			logger.Info("NetworkPolicy created without egress destination restrictions", keyName, netpol.Name)
 		}
 		auditNetworkPolicyCreated(ctx, mcpServer, netpol.Name, hasIngressSourceRestriction(netpol), hasEgressDestinationRestriction(netpol))
-		return nil
+		return netpol, nil
 	} else if err != nil {
 		logger.Error(err, "Failed to get NetworkPolicy")
-		return err
+		return nil, err
 	}
 
 	if err := r.validateOwnership(ctx, existingNetpol, mcpServer); err != nil {
 		logger.Error(err, "NetworkPolicy ownership validation failed")
-		return err
+		return nil, err
 	}
 
 	oldOwnerUID := ""
@@ -82,7 +107,7 @@ func (r *MCPServerReconciler) reconcileNetworkPolicy(
 
 	if err := controllerutil.SetControllerReference(mcpServer, existingNetpol, r.Scheme); err != nil {
 		logger.Error(err, "Failed to set controller reference for existing NetworkPolicy")
-		return err
+		return nil, err
 	}
 
 	ownershipChanged := false
@@ -101,46 +126,40 @@ func (r *MCPServerReconciler) reconcileNetworkPolicy(
 		}
 		maps.Copy(existingNetpol.Labels, netpol.Labels)
 		if err := applyCustomNetworkPolicyMetadata(mcpServer, existingNetpol); err != nil {
-			return fmt.Errorf("applying custom networkpolicy metadata; %w", err)
+			return nil, fmt.Errorf("applying custom networkpolicy metadata; %w", err)
 		}
 		existingNetpol.Spec = netpol.Spec
 		if err := r.Update(ctx, existingNetpol); err != nil {
 			logger.Error(err, "Failed to update NetworkPolicy")
-			return err
+			return nil, err
 		}
 		auditNetworkPolicyUpdated(ctx, mcpServer, existingNetpol.Name)
 	} else {
 		logger.Info("NetworkPolicy already exists and is up to date", keyName, netpol.Name)
 	}
 
-	return nil
+	return netpol, nil
 }
 
-func (r *MCPServerReconciler) createNetworkPolicy(mcpServer *mcpv1beta1.MCPServer) *networkingv1.NetworkPolicy {
+// createNetworkPolicy builds the desired operand NetworkPolicy. It is pure (no
+// API access): the caller resolves any derived ingress peers beforehand and
+// passes them in, so the posture-reporting path can rebuild the policy without a
+// client. derivedPeers is nil unless the restricted posture derived at least one
+// source (the operator's own pod, a gateway peer, or both).
+func (r *MCPServerReconciler) createNetworkPolicy(
+	mcpServer *mcpv1.MCPServer,
+	derivedPeers []networkingv1.NetworkPolicyPeer,
+) *networkingv1.NetworkPolicy {
 	labels := managedWorkloadLabels(mcpServer.Name)
-	port := intstr.FromInt32(mcpServer.Spec.Config.Port)
-	protocol := corev1.ProtocolTCP
 
-	ingressRule := networkingv1.NetworkPolicyIngressRule{
-		Ports: []networkingv1.NetworkPolicyPort{
-			{
-				Port:     &port,
-				Protocol: &protocol,
-			},
-		},
-	}
-	if mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.IngressFrom) > 0 {
-		ingressRule.From = mcpServer.Spec.Network.DeepCopy().IngressFrom
-	}
+	ingressRules := defaultIngressRules(mcpServer, r.NetworkPolicyDefaultPosture, derivedPeers)
 
 	egressRules := buildEgressRules(mcpServer)
 
 	return &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      mcpServer.Name,
-			Namespace: mcpServer.Namespace,
-			Labels:    labels,
-		},
+		Name:      mcpServer.Name,
+		Namespace: mcpServer.Namespace,
+		Labels:    labels,
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{
 				MatchLabels: managedWorkloadSelector(mcpServer.Name),
@@ -149,19 +168,26 @@ func (r *MCPServerReconciler) createNetworkPolicy(mcpServer *mcpv1beta1.MCPServe
 				networkingv1.PolicyTypeIngress,
 				networkingv1.PolicyTypeEgress,
 			},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{
-				ingressRule,
-			},
-			Egress: egressRules,
+			Ingress: ingressRules,
+			Egress:  egressRules,
 		},
 	}
 }
 
-func buildEgressRules(mcpServer *mcpv1beta1.MCPServer) []networkingv1.NetworkPolicyEgressRule {
+func buildEgressRules(mcpServer *mcpv1.MCPServer) []networkingv1.NetworkPolicyEgressRule {
 	hasEgressTo := mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.EgressTo) > 0
 	hasEgressPorts := mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.EgressPorts) > 0
 
 	if !hasEgressTo && !hasEgressPorts {
+		// Default egress is allow-all: a single empty rule permits unrestricted
+		// outbound traffic to any destination on any port. This is intentional -
+		// MCP servers commonly reach arbitrary external endpoints (the APIs they
+		// front), and standard NetworkPolicy cannot select DNS names or reliably
+		// represent dynamically addressed destinations, so a narrower default
+		// would break legitimate traffic. Callers that need to restrict egress
+		// set Spec.Network.EgressTo/EgressPorts, or govern it with a separate
+		// network control (an allow-all rule is additive and cannot be narrowed
+		// by another NetworkPolicy).
 		return []networkingv1.NetworkPolicyEgressRule{{}}
 	}
 
@@ -190,15 +216,144 @@ func buildEgressRules(mcpServer *mcpv1beta1.MCPServer) []networkingv1.NetworkPol
 	return []networkingv1.NetworkPolicyEgressRule{dnsRule, userRule}
 }
 
+// networkPolicyPostureCondition reports whether the operator-managed
+// NetworkPolicy restricts ingress sources and egress destinations. It derives
+// the posture from the desired policy built by createNetworkPolicy, using the
+// same restriction-detection helpers as the audit signal so the two never
+// disagree. The condition is informational and never gates readiness.
+//
+// This path builds the policy without any derived ingress peers (nil): the
+// deny-by-default rule set and a peer-scoped rule set (operator and/or gateway)
+// all report as ingress restricted, so the posture verdict is unaffected. The
+// success path reports from the actually-applied policy via
+// networkPolicyPostureConditionFor.
+func (r *MCPServerReconciler) networkPolicyPostureCondition(
+	mcpServer *mcpv1.MCPServer,
+	generation int64,
+	existingConditions []metav1.Condition,
+) metav1.Condition {
+	return r.networkPolicyPostureConditionFor(
+		mcpServer, generation, existingConditions, r.createNetworkPolicy(mcpServer, nil))
+}
+
+// networkPolicyPostureConditionFor derives the posture condition from an
+// already-built NetworkPolicy, so a caller that just reconciled the policy can
+// reuse that object instead of rebuilding it via createNetworkPolicy.
+func (r *MCPServerReconciler) networkPolicyPostureConditionFor(
+	mcpServer *mcpv1.MCPServer,
+	generation int64,
+	existingConditions []metav1.Condition,
+	netpol *networkingv1.NetworkPolicy,
+) metav1.Condition {
+	ingressRestricted := hasIngressSourceRestriction(netpol)
+	egressRestricted := hasEgressDestinationRestriction(netpol)
+
+	var (
+		status  metav1.ConditionStatus
+		reason  string
+		message string
+	)
+	switch {
+	case ingressRestricted && egressRestricted:
+		status = metav1.ConditionTrue
+		reason = ReasonNetworkPolicyRestricted
+		// Egress counts as restricted when a rule constrains either destinations
+		// or ports. Phrase the message for what is actually constrained so a
+		// ports-only egress (any destination reachable on those ports) is not
+		// reported as restricting destinations.
+		if egressDestinationsRestricted(mcpServer) {
+			message = "NetworkPolicy restricts both ingress sources and egress destinations"
+		} else {
+			message = "NetworkPolicy restricts ingress sources and limits egress to specific ports"
+		}
+	case ingressRestricted && !egressRestricted:
+		status = metav1.ConditionFalse
+		reason = ReasonNetworkPolicyEgressUnrestricted
+		message = "NetworkPolicy allows egress to any destination"
+	case !ingressRestricted && egressRestricted:
+		status = metav1.ConditionFalse
+		reason = ReasonNetworkPolicyIngressUnrestricted
+		message = "NetworkPolicy allows ingress from any source"
+	default:
+		status = metav1.ConditionFalse
+		reason = ReasonNetworkPolicyUnrestricted
+		message = "NetworkPolicy allows ingress from any source and egress to any destination"
+	}
+
+	c := newCondition(ConditionTypeNetworkPolicyRestricted, status, reason, message, generation)
+	preserveLastTransitionTime(&c, existingConditions)
+	return c
+}
+
 func hasIngressSourceRestriction(netpol *networkingv1.NetworkPolicy) bool {
+	// An empty ingress rule set with Ingress declared in policyTypes denies all
+	// ingress - the most restrictive posture - so it counts as restricted. Without
+	// this the deny-by-default policy would be misreported as source-unrestricted.
+	if len(netpol.Spec.Ingress) == 0 && slices.Contains(netpol.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) {
+		return true
+	}
 	for _, rule := range netpol.Spec.Ingress {
-		for _, peer := range rule.From {
-			if peer.PodSelector != nil || peer.NamespaceSelector != nil || peer.IPBlock != nil {
-				return true
-			}
+		// A rule restricts ingress only when it constrains both the source and the
+		// destination port. A rule that names a source but leaves ports empty still
+		// admits that source on every port, so it is not a genuine restriction.
+		if len(rule.Ports) == 0 {
+			continue
+		}
+		// Peers within a rule are OR'ed, so the rule restricts sources only when it
+		// names at least one peer and every peer narrows the source set. A single
+		// admit-all peer (e.g. 0.0.0.0/0 listed alongside a podSelector) opens the
+		// rule to every source, so it must not be reported as restricted.
+		if len(rule.From) > 0 && !slices.ContainsFunc(rule.From, peerAdmitsAllSources) {
+			return true
 		}
 	}
 	return false
+}
+
+// peerRestrictsSource reports whether an ingress peer actually narrows the set of
+// allowed sources. Patterns that match every source - an empty namespaceSelector
+// (all namespaces), or a universal CIDR with no exceptions - do not count, so
+// they are not misreported as a restriction.
+func peerRestrictsSource(peer networkingv1.NetworkPolicyPeer) bool {
+	if peer.IPBlock != nil {
+		return len(peer.IPBlock.Except) > 0 || !isUniversalCIDR(peer.IPBlock.CIDR)
+	}
+	// A podSelector with match criteria narrows sources regardless of namespace.
+	if peer.PodSelector != nil && !isEmptyLabelSelector(peer.PodSelector) {
+		return true
+	}
+	// A namespaceSelector narrows sources only when it selects a subset of
+	// namespaces; an empty selector matches all namespaces.
+	if peer.NamespaceSelector != nil && !isEmptyLabelSelector(peer.NamespaceSelector) {
+		return true
+	}
+	// An empty podSelector with no namespaceSelector restricts to the policy's own
+	// namespace, which is a genuine (if broad) restriction.
+	return peer.PodSelector != nil && peer.NamespaceSelector == nil
+}
+
+// peerAdmitsAllSources reports whether an ingress peer admits every source. It is
+// the inverse of peerRestrictsSource and is used to detect an admit-all peer OR'ed
+// into an otherwise restrictive rule, which opens the rule to all sources.
+func peerAdmitsAllSources(peer networkingv1.NetworkPolicyPeer) bool {
+	return !peerRestrictsSource(peer)
+}
+
+func isEmptyLabelSelector(selector *metav1.LabelSelector) bool {
+	return selector != nil && len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0
+}
+
+// isUniversalCIDR reports whether cidr covers every address, i.e. it has a prefix
+// length of zero. Detecting universality by mask size rather than by matching the
+// canonical literals "0.0.0.0/0" / "::/0" also catches non-canonical spellings
+// such as "10.0.0.0/0" or "0::/0". Invalid input is not universal.
+func isUniversalCIDR(cidr string) bool {
+	_, ipNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return false
+	}
+	ones, _ := ipNet.Mask.Size()
+	return ones == 0
 }
 
 func hasEgressDestinationRestriction(netpol *networkingv1.NetworkPolicy) bool {
@@ -208,4 +363,15 @@ func hasEgressDestinationRestriction(netpol *networkingv1.NetworkPolicy) bool {
 		}
 	}
 	return false
+}
+
+// egressDestinationsRestricted reports whether the user restricted the set of
+// application egress destinations, i.e. Spec.Network.EgressTo is non-empty. It is
+// deliberately narrower than hasEgressDestinationRestriction (which also treats a
+// ports-only rule as restricted) and it intentionally ignores the operator's own
+// DNS egress carve-out: DNSEgressPeer gives the DNS rule a To, which must not make
+// a ports-only application egress read as restricting destinations. It is used
+// only to phrase the posture message accurately.
+func egressDestinationsRestricted(mcpServer *mcpv1.MCPServer) bool {
+	return mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.EgressTo) > 0
 }

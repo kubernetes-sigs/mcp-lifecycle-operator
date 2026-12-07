@@ -26,6 +26,11 @@ const (
 // in operator-created Deployments.
 const ManagedWorkloadName = "mcp-server"
 
+// mcpPortName is the canonical name of the MCP endpoint port on managed
+// Deployments and Services, and the preferred port name when resolving a BYO
+// Service endpoint.
+const mcpPortName = "mcp"
+
 // Metric label and structured-log field keys. The same value is used both as a
 // Prometheus label name and as a logr key so metrics and logs stay correlated.
 const (
@@ -55,6 +60,49 @@ const (
 	ReasonGatewayNotRegistered   = "GatewayNotRegistered"
 	ReasonGatewayBindingNotFound = "BindingNotFound"
 	ReasonPublicAddressPending   = "PublicAddressPending"
+)
+
+// NetworkPolicy posture condition type and reasons. This is an informational,
+// administrator-visible signal reporting whether the operator-managed
+// NetworkPolicy restricts ingress sources and egress destinations. It never
+// gates readiness (Available is computed independently).
+const (
+	ConditionTypeNetworkPolicyRestricted = "NetworkPolicyRestricted"
+
+	// ReasonNetworkPolicyRestricted (status True): both ingress source and egress
+	// destination are restricted (least-privilege).
+	ReasonNetworkPolicyRestricted = "Restricted"
+	// ReasonNetworkPolicyIngressUnrestricted (status False): ingress allows any source.
+	ReasonNetworkPolicyIngressUnrestricted = "IngressUnrestricted"
+	// ReasonNetworkPolicyEgressUnrestricted (status False): egress allows any destination.
+	ReasonNetworkPolicyEgressUnrestricted = "EgressUnrestricted"
+	// ReasonNetworkPolicyUnrestricted (status False): both directions are unrestricted
+	// (the default when Spec.Network is unset).
+	ReasonNetworkPolicyUnrestricted = "Unrestricted"
+)
+
+// Admission policy enforcement condition type and reasons. This is an
+// informational, administrator-visible signal reporting whether the validating
+// admission webhook - which enforces the image allowlist, digest pinning,
+// storage-mount and securityContext policies - is active. The webhook is opt-in
+// (--enable-webhook defaults to false), so without this signal a cluster
+// operator has no way to tell that MCPServer specs are admitted unvalidated.
+// It never gates readiness (Available is computed independently).
+const (
+	ConditionTypePolicyEnforced = "PolicyEnforced"
+
+	// ReasonWebhookEnabled (status True): the validating admission webhook is
+	// active, so the configured admission policies are enforced on every apply.
+	ReasonWebhookEnabled = "WebhookEnabled"
+	// ReasonWebhookDisabled (status False): the validating admission webhook is
+	// disabled, so admission policies are NOT enforced and MCPServer specs are
+	// admitted without validation.
+	ReasonWebhookDisabled = "WebhookDisabled"
+	// ReasonNoPolicyConfigured (status False): the validating admission webhook is
+	// enabled but no admission rules are configured, so specs are still admitted
+	// without validation. The webhook being present does not by itself enforce
+	// anything.
+	ReasonNoPolicyConfigured = "NoPolicyConfigured"
 )
 
 // MetricReasonReconcileError is the `reason` label on deployment/service failure counters

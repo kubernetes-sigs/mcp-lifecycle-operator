@@ -22,6 +22,8 @@ import (
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 )
 
 func TestParseAdmissionPolicy(t *testing.T) {
@@ -31,6 +33,7 @@ func TestParseAdmissionPolicy(t *testing.T) {
 	t.Setenv("REQUIRE_IMAGE_DIGEST", "")
 	t.Setenv("MAX_STORAGE_MOUNTS", "")
 	t.Setenv("REQUIRED_LABELS", "")
+	t.Setenv("DISALLOW_PRIVILEGED_SECURITY_CONTEXT", "")
 
 	t.Run("empty allowlist", func(t *testing.T) {
 		p := ParseAdmissionPolicy(log, PolicyFlags{MaxStorageMounts: -1})
@@ -134,6 +137,105 @@ func TestParseAdmissionPolicy(t *testing.T) {
 		require.Len(t, p.RequiredLabels, 1)
 		assert.Equal(t, "flag-label", p.RequiredLabels[0])
 	})
+
+	// The privileged-securityContext guardrail defaults ON (secure-by-default);
+	// the on-by-default value is bound to the --disallow-privileged-security-context
+	// flag in cmd/main.go and arrives here via PolicyFlags.DisallowPrivilegedSecurityContext.
+	// These cases exercise the flag-vs-env precedence (flag wins when explicitly
+	// set; env applies only when the flag is not set; env may turn the guardrail
+	// on or off).
+	t.Run("disallow privileged security context explicit flag wins over env", func(t *testing.T) {
+		t.Setenv("DISALLOW_PRIVILEGED_SECURITY_CONTEXT", "true")
+		p := ParseAdmissionPolicy(log, PolicyFlags{
+			DisallowPrivilegedSecurityContext:    false,
+			DisallowPrivilegedSecurityContextSet: true,
+			MaxStorageMounts:                     -1,
+		})
+		assert.False(t, p.DisallowPrivilegedSecurityContext, "explicit --disallow-privileged-security-context=false must opt out even when env says true")
+	})
+
+	t.Run("disallow privileged security context explicit flag on", func(t *testing.T) {
+		p := ParseAdmissionPolicy(log, PolicyFlags{
+			DisallowPrivilegedSecurityContext:    true,
+			DisallowPrivilegedSecurityContextSet: true,
+			MaxStorageMounts:                     -1,
+		})
+		assert.True(t, p.DisallowPrivilegedSecurityContext)
+	})
+
+	t.Run("disallow privileged security context env opt-out when flag unset", func(t *testing.T) {
+		t.Setenv("DISALLOW_PRIVILEGED_SECURITY_CONTEXT", "false")
+		// Flag unset: the bound default (true) arrives as the flag value; env turns it off.
+		p := ParseAdmissionPolicy(log, PolicyFlags{
+			DisallowPrivilegedSecurityContext:    true,
+			DisallowPrivilegedSecurityContextSet: false,
+			MaxStorageMounts:                     -1,
+		})
+		assert.False(t, p.DisallowPrivilegedSecurityContext, "DISALLOW_PRIVILEGED_SECURITY_CONTEXT=false must opt out when the flag is not set")
+	})
+
+	t.Run("disallow privileged security context env opt-in when flag unset", func(t *testing.T) {
+		t.Setenv("DISALLOW_PRIVILEGED_SECURITY_CONTEXT", "true")
+		p := ParseAdmissionPolicy(log, PolicyFlags{
+			DisallowPrivilegedSecurityContext:    false,
+			DisallowPrivilegedSecurityContextSet: false,
+			MaxStorageMounts:                     -1,
+		})
+		assert.True(t, p.DisallowPrivilegedSecurityContext)
+	})
+
+	t.Run("disallow privileged security context defaults on", func(t *testing.T) {
+		// Flag unset and env unset: the on-by-default value bound to the flag is preserved.
+		p := ParseAdmissionPolicy(log, PolicyFlags{
+			DisallowPrivilegedSecurityContext:    true,
+			DisallowPrivilegedSecurityContextSet: false,
+			MaxStorageMounts:                     -1,
+		})
+		assert.True(t, p.DisallowPrivilegedSecurityContext)
+	})
+
+	t.Run("disallow privileged security context fails safe on unrecognized env", func(t *testing.T) {
+		// A value that is neither "true" nor "false" (typo, "1", "yes", trailing
+		// space, etc.) must NOT silently disable the guardrail: a secure-by-default
+		// control fails safe, keeping the default ON rather than failing open.
+		for _, bad := range []string{"1", "yes", "on", "enabled", "tru", "truee", "garbage"} {
+			t.Run(bad, func(t *testing.T) {
+				t.Setenv("DISALLOW_PRIVILEGED_SECURITY_CONTEXT", bad)
+				p := ParseAdmissionPolicy(log, PolicyFlags{
+					DisallowPrivilegedSecurityContext:    true,
+					DisallowPrivilegedSecurityContextSet: false,
+					MaxStorageMounts:                     -1,
+				})
+				assert.True(t, p.DisallowPrivilegedSecurityContext,
+					"unrecognized DISALLOW_PRIVILEGED_SECURITY_CONTEXT=%q must keep the guardrail enabled", bad)
+			})
+		}
+	})
+
+	t.Run("disallow privileged security context env accepts true/false case-insensitively", func(t *testing.T) {
+		for _, v := range []string{"false", "FALSE", " false ", "False"} {
+			t.Run("off/"+v, func(t *testing.T) {
+				t.Setenv("DISALLOW_PRIVILEGED_SECURITY_CONTEXT", v)
+				p := ParseAdmissionPolicy(log, PolicyFlags{
+					DisallowPrivilegedSecurityContext:    true,
+					DisallowPrivilegedSecurityContextSet: false,
+					MaxStorageMounts:                     -1,
+				})
+				assert.False(t, p.DisallowPrivilegedSecurityContext)
+			})
+		}
+		for _, v := range []string{"true", "TRUE", " true ", "True"} {
+			t.Run("on/"+v, func(t *testing.T) {
+				t.Setenv("DISALLOW_PRIVILEGED_SECURITY_CONTEXT", v)
+				p := ParseAdmissionPolicy(log, PolicyFlags{
+					DisallowPrivilegedSecurityContext:    false,
+					DisallowPrivilegedSecurityContextSet: false,
+					MaxStorageMounts:                     -1,
+				})
+				assert.True(t, p.DisallowPrivilegedSecurityContext)
+			})
+		}
+	})
 }
 
 func TestHasActiveRules(t *testing.T) {
@@ -160,6 +262,11 @@ func TestHasActiveRules(t *testing.T) {
 
 	t.Run("with required labels", func(t *testing.T) {
 		p := &AdmissionPolicy{RequiredLabels: []string{"team"}}
+		assert.True(t, p.HasActiveRules())
+	})
+
+	t.Run("with disallow privileged security context", func(t *testing.T) {
+		p := &AdmissionPolicy{DisallowPrivilegedSecurityContext: true}
 		assert.True(t, p.HasActiveRules())
 	})
 }
@@ -313,4 +420,155 @@ func TestValidateRuntimePolicy(t *testing.T) {
 		errs := p.ValidateRuntimePolicy(5, map[string]string{})
 		assert.Len(t, errs, 3) // 1 storage + 2 labels
 	})
+}
+
+func TestValidateSecurityContext(t *testing.T) {
+	t.Run("guardrail disabled allows everything", func(t *testing.T) {
+		p := &AdmissionPolicy{DisallowPrivilegedSecurityContext: false}
+		errs := p.ValidateSecurityContext(nil, &corev1.SecurityContext{
+			Privileged: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+		})
+		assert.Empty(t, errs)
+	})
+
+	tests := []struct {
+		name        string
+		podSC       *corev1.PodSecurityContext
+		containerSC *corev1.SecurityContext
+		wantErrs    int
+	}{
+		{
+			name:        "nil contexts allowed",
+			podSC:       nil,
+			containerSC: nil,
+			wantErrs:    0,
+		},
+		{
+			name: "benign restricted context allowed",
+			podSC: &corev1.PodSecurityContext{
+				RunAsNonRoot: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+				RunAsUser:    ptr.To[int64](1000),
+			},
+			containerSC: &corev1.SecurityContext{
+				Privileged:               ptr.To(false), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+				AllowPrivilegeEscalation: ptr.To(false), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+				RunAsNonRoot:             ptr.To(true),  //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+				RunAsUser:                ptr.To[int64](1000),
+				Capabilities: &corev1.Capabilities{
+					Drop: []corev1.Capability{"ALL"},
+					Add:  []corev1.Capability{"NET_BIND_SERVICE"},
+				},
+			},
+			wantErrs: 0,
+		},
+		{
+			name: "privileged rejected",
+			containerSC: &corev1.SecurityContext{
+				Privileged: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "allowPrivilegeEscalation true rejected",
+			containerSC: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "container runAsUser 0 rejected",
+			containerSC: &corev1.SecurityContext{
+				RunAsUser: ptr.To[int64](0),
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "pod runAsUser 0 rejected",
+			podSC: &corev1.PodSecurityContext{
+				RunAsUser: ptr.To[int64](0),
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "container runAsNonRoot false rejected",
+			containerSC: &corev1.SecurityContext{
+				RunAsNonRoot: ptr.To(false), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "pod runAsNonRoot false rejected",
+			podSC: &corev1.PodSecurityContext{
+				RunAsNonRoot: ptr.To(false), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "capability add SYS_ADMIN rejected",
+			containerSC: &corev1.SecurityContext{
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"SYS_ADMIN"},
+				},
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "capability add ALL rejected",
+			containerSC: &corev1.SecurityContext{
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"ALL"},
+				},
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "capability add SYS_MODULE rejected",
+			containerSC: &corev1.SecurityContext{
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"SYS_MODULE"},
+				},
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "capability add DAC_READ_SEARCH rejected",
+			containerSC: &corev1.SecurityContext{
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"DAC_READ_SEARCH"},
+				},
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "capability add SETUID rejected",
+			containerSC: &corev1.SecurityContext{
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"SETUID"},
+				},
+			},
+			wantErrs: 1,
+		},
+		{
+			name: "multiple violations each reported",
+			podSC: &corev1.PodSecurityContext{
+				RunAsUser: ptr.To[int64](0),
+			},
+			containerSC: &corev1.SecurityContext{
+				Privileged:               ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+				AllowPrivilegeEscalation: ptr.To(true), //nolint:modernize // modernize suggests new(expr); ptr.To keeps the boolean literal explicit
+				Capabilities: &corev1.Capabilities{
+					Add: []corev1.Capability{"NET_ADMIN", "SYS_PTRACE"},
+				},
+			},
+			wantErrs: 5, // pod runAsUser + privileged + apE + 2 caps
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &AdmissionPolicy{DisallowPrivilegedSecurityContext: true}
+			errs := p.ValidateSecurityContext(tc.podSC, tc.containerSC)
+			assert.Len(t, errs, tc.wantErrs)
+		})
+	}
 }

@@ -18,7 +18,11 @@ package kuadrant
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -39,40 +44,130 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	mcpcontroller "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller"
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller/providers"
 	kuadrantapi "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller/providers/kuadrant/api"
 )
 
 func init() {
-	providers.Register(ProviderName, Setup)
+	providers.Register(ProviderName, providers.Registration{
+		Factory: Setup,
+		RequiredCRDs: []schema.GroupVersionKind{
+			{Group: gatewayv1.GroupName, Version: "v1", Kind: "HTTPRoute"},
+			{Group: gatewayv1.GroupName, Version: "v1", Kind: "Gateway"},
+			{Group: kuadrantapi.SchemeGroupVersion.Group, Version: kuadrantapi.SchemeGroupVersion.Version, Kind: "MCPServerRegistration"},
+			{Group: kuadrantapi.SchemeGroupVersion.Group, Version: kuadrantapi.SchemeGroupVersion.Version, Kind: "MCPGatewayExtension"},
+		},
+	})
+}
+
+// allowedExtensionNamespaces is the operator-level allowlist of namespaces the
+// provider is permitted to read MCPGatewayExtension routing config from. It is
+// configured once at startup via SetAllowedExtensionNamespaces and consumed by
+// Setup when the reconciler is constructed. Empty means unrestricted (the
+// historical default behavior).
+var allowedExtensionNamespaces []string
+
+// SetAllowedExtensionNamespaces configures the trusted extension-namespace
+// allowlist applied to kuadrant reconcilers created by Setup. It must be called
+// before providers.SetupAll. An empty or nil slice disables the control.
+func SetAllowedExtensionNamespaces(namespaces []string) {
+	allowedExtensionNamespaces = namespaces
+}
+
+const envAllowedExtensionNamespaces = "KUADRANT_ALLOWED_EXTENSION_NAMESPACES"
+
+// ParseAllowedExtensionNamespaces reads the trusted extension-namespace
+// allowlist. When flagSet is true the flag was provided on the command line and
+// its value wins (even an explicit empty value, which disables the control);
+// only when flagSet is false does it fall back to the
+// KUADRANT_ALLOWED_EXTENSION_NAMESPACES env var. The value is a comma-separated
+// list of namespace names; blank entries are ignored. A nil result means the
+// control is disabled (unrestricted).
+func ParseAllowedExtensionNamespaces(flagValue string, flagSet bool) []string {
+	raw := flagValue
+	if !flagSet {
+		raw = os.Getenv(envAllowedExtensionNamespaces)
+	}
+	var out []string
+	for ns := range strings.SplitSeq(raw, ",") {
+		if trimmed := strings.TrimSpace(ns); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// ValidExtensionNamespace reports whether ns is a syntactically valid extension
+// namespace name (an RFC 1123 label). This is the single source of truth for
+// the namespace-name rule, applied both to allowlist entries at startup and to
+// the tenant-supplied extension-namespace at reconcile time.
+func ValidExtensionNamespace(ns string) bool {
+	return len(validation.IsDNS1123Label(ns)) == 0
+}
+
+// ValidExtensionName reports whether name is a syntactically valid extension
+// resource name (an RFC 1123 subdomain).
+func ValidExtensionName(name string) bool {
+	return len(validation.IsDNS1123Subdomain(name)) == 0
+}
+
+// PartitionExtensionNamespaces splits allowlist entries into valid and invalid
+// namespace names using ValidExtensionNamespace. It is pure so the startup
+// fail-closed decision (non-empty allowlist that yields no valid entries) can
+// be unit-tested without a process exit.
+func PartitionExtensionNamespaces(entries []string) (valid, invalid []string) {
+	for _, ns := range entries {
+		if ValidExtensionNamespace(ns) {
+			valid = append(valid, ns)
+		} else {
+			invalid = append(invalid, ns)
+		}
+	}
+	return valid, invalid
+}
+
+// ResolveAllowedExtensionNamespaces parses the allowlist (flag with env fallback,
+// see ParseAllowedExtensionNamespaces) and validates each entry as an RFC 1123
+// namespace label. It returns the valid entries and the dropped invalid entries
+// (for logging). It fails closed: if the configuration is non-empty but yields no
+// valid entries, it returns an error instead of silently collapsing to the
+// unrestricted default, so a typo (or an uppercase value that can never match a
+// lowercase namespace) is a fatal startup error rather than a silent fail-open. An
+// empty/unset configuration returns nil with no error (control disabled).
+func ResolveAllowedExtensionNamespaces(flagValue string, flagSet bool) (allowed, invalid []string, err error) {
+	parsed := ParseAllowedExtensionNamespaces(flagValue, flagSet)
+	allowed, invalid = PartitionExtensionNamespaces(parsed)
+	if len(parsed) > 0 && len(allowed) == 0 {
+		return nil, invalid, fmt.Errorf(
+			"kuadrant extension-namespace allowlist was configured (%v) but contains no valid RFC 1123 namespace names",
+			parsed)
+	}
+	return allowed, invalid, nil
 }
 
 // Setup creates the kuadrant provider controller and registers it with the manager.
 func Setup(mgr ctrl.Manager) error {
-	if err := kuadrantapi.AddToScheme(mgr.GetScheme()); err != nil {
-		return fmt.Errorf("registering Kuadrant types: %w", err)
-	}
 	return (&Reconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:                     mgr.GetClient(),
+		APIReader:                  mgr.GetAPIReader(),
+		Scheme:                     mgr.GetScheme(),
+		AllowedExtensionNamespaces: allowedExtensionNamespaces,
 	}).SetupWithManager(mgr)
 }
 
 const (
 	ProviderName = "kuadrant"
 
-	configKeyGatewayName      = "gateway-name"
-	configKeyGatewayNamespace = "gateway-namespace"
-	configKeyRouteHostname    = "route-hostname"
-	configKeyPublicHostname   = "public-hostname"
-	configKeyPrefix           = "prefix"
-	configKeySectionName      = "section-name"
+	configKeyExtensionName      = "extension-name"
+	configKeyExtensionNamespace = "extension-namespace"
+	configKeyRouteHostname      = "route-hostname"
+	configKeyPrefix             = "prefix"
+	configKeySectionName        = "section-name"
 
-	defaultSectionName = "mcps"
-
+	reasonExtensionNotReady    = "ExtensionNotReady"
 	reasonRouteNotAccepted     = "RouteNotAccepted"
 	reasonRegistrationNotReady = "RegistrationNotReady"
 )
@@ -82,24 +177,35 @@ const (
 // resources that register MCP servers with the Kuadrant MCP Gateway.
 type Reconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	// APIReader reads ConfigMap contents and backend Services without starting
+	// full informers. Both resource types are watched metadata-only.
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
+
+	// AllowedExtensionNamespaces is an opt-in allowlist of namespaces from which
+	// the provider may read an MCPGatewayExtension. The extension namespace is
+	// supplied by a tenant-controlled ConfigMap, so when this list is non-empty
+	// any namespace outside it is rejected to prevent routing config from being
+	// read out of an attacker-planted namespace. Empty means no restriction.
+	AllowedExtensionNamespaces []string
 }
 
-// +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpgatewaybindings,verbs=get;list;watch
+// +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpgatewaybindings,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpgatewaybindings/finalizers,verbs=update
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpgatewaybindings/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpservers,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps;services,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=httproutes,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=gateway.networking.k8s.io,resources=gateways,verbs=get;list;watch
 // +kubebuilder:rbac:groups=mcp.kuadrant.io,resources=mcpserverregistrations,verbs=get;list;watch;create;update;delete
 // +kubebuilder:rbac:groups=mcp.kuadrant.io,resources=mcpgatewayextensions,verbs=get;list;watch
 
 type parsedConfig struct {
-	gwName, gwNamespace, sectionName string
-	routeHostname                    string
-	publicHostname                   string
-	prefix, path                     string
+	extensionName, extensionNamespace string
+	sectionName                       string // optional override
+	routeHostname                     string // optional
+	prefix, path                      string
+	prefixAutoGenerated               bool
 }
 
 type publicEndpoint struct {
@@ -107,13 +213,13 @@ type publicEndpoint struct {
 	scheme string
 }
 
-func (r *Reconciler) parseConfig(ctx context.Context, binding *mcpv1alpha1.MCPGatewayBinding, mcpServer *mcpv1beta1.MCPServer) (*parsedConfig, error) {
+func (r *Reconciler) parseConfig(ctx context.Context, binding *mcpv1alpha1.MCPGatewayBinding, mcpServer *mcpv1.MCPServer) (*parsedConfig, error) {
 	configMap := &corev1.ConfigMap{}
 	if binding.Spec.ConfigRef == "" {
 		return nil, r.setNotRegistered(ctx, binding,
 			"spec.configRef is required for kuadrant provider")
 	}
-	if err := r.Get(ctx, client.ObjectKey{Name: binding.Spec.ConfigRef, Namespace: binding.Namespace}, configMap); err != nil {
+	if err := r.APIReader.Get(ctx, client.ObjectKey{Name: binding.Spec.ConfigRef, Namespace: binding.Namespace}, configMap); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return nil, err
 		}
@@ -121,25 +227,45 @@ func (r *Reconciler) parseConfig(ctx context.Context, binding *mcpv1alpha1.MCPGa
 			fmt.Sprintf("ConfigMap %q not found", binding.Spec.ConfigRef))
 	}
 
-	gwName, ok := configMap.Data[configKeyGatewayName]
-	if !ok || gwName == "" {
+	extName, ok := configMap.Data[configKeyExtensionName]
+	if !ok || extName == "" {
 		return nil, r.setNotRegistered(ctx, binding,
-			fmt.Sprintf("ConfigMap %q missing required key %q", binding.Spec.ConfigRef, configKeyGatewayName))
+			fmt.Sprintf("ConfigMap %q missing required key %q", binding.Spec.ConfigRef, configKeyExtensionName))
 	}
-	gwNamespace, ok := configMap.Data[configKeyGatewayNamespace]
-	if !ok || gwNamespace == "" {
+	extNamespace, ok := configMap.Data[configKeyExtensionNamespace]
+	if !ok || extNamespace == "" {
 		return nil, r.setNotRegistered(ctx, binding,
-			fmt.Sprintf("ConfigMap %q missing required key %q", binding.Spec.ConfigRef, configKeyGatewayNamespace))
-	}
-	sectionName := defaultSectionName
-	if sn, ok := configMap.Data[configKeySectionName]; ok && sn != "" {
-		sectionName = sn
+			fmt.Sprintf("ConfigMap %q missing required key %q", binding.Spec.ConfigRef, configKeyExtensionNamespace))
 	}
 
-	prefix, ok := configMap.Data[configKeyPrefix]
-	if !ok || prefix == "" {
+	// Always-on, cheap format validation: both values are read from a
+	// tenant-controlled ConfigMap and used to build an object key, so reject
+	// syntactically invalid names before touching the API server. Resource names
+	// are RFC 1123 subdomains; namespace names are RFC 1123 labels.
+	if !ValidExtensionName(extName) {
 		return nil, r.setNotRegistered(ctx, binding,
-			fmt.Sprintf("ConfigMap %q missing required key %q", binding.Spec.ConfigRef, configKeyPrefix))
+			fmt.Sprintf("%q value %q is not a valid RFC 1123 name", configKeyExtensionName, extName))
+	}
+	if !ValidExtensionNamespace(extNamespace) {
+		return nil, r.setNotRegistered(ctx, binding,
+			fmt.Sprintf("%q value %q is not a valid RFC 1123 namespace name", configKeyExtensionNamespace, extNamespace))
+	}
+
+	// Opt-in trust gate: when an allowlist is configured, refuse to read routing
+	// config from any namespace outside it. A tenant that controls the ConfigMap
+	// could otherwise point extension-namespace at a namespace they planted an
+	// MCPGatewayExtension in, hijacking the server's routing.
+	if len(r.AllowedExtensionNamespaces) > 0 && !slices.Contains(r.AllowedExtensionNamespaces, extNamespace) {
+		return nil, r.setNotRegistered(ctx, binding,
+			fmt.Sprintf("%q %q is not in the operator's trusted extension-namespace allowlist", configKeyExtensionNamespace, extNamespace))
+	}
+
+	prefix := configMap.Data[configKeyPrefix]
+	prefixAutoGenerated := false
+	if prefix == "" {
+		h := sha256.Sum256([]byte(mcpServer.Name + "/" + mcpServer.Namespace))
+		prefix = "mcp_" + hex.EncodeToString(h[:4]) + "_"
+		prefixAutoGenerated = true
 	}
 
 	path := mcpServer.Spec.Config.Path
@@ -147,14 +273,25 @@ func (r *Reconciler) parseConfig(ctx context.Context, binding *mcpv1alpha1.MCPGa
 		path = mcpcontroller.DefaultMCPPath
 	}
 
+	// Record which MCPGatewayExtension this binding resolves to so
+	// findBindingsForGatewayExtension can select it from the cached binding list
+	// on extension events without reading the uncached ConfigMap. Stamp before the
+	// extension existence check so a not-yet-created extension still enqueues this
+	// binding once it appears.
+	if err := providers.EnsureBindingAnnotations(ctx, r.Client, binding, map[string]string{
+		providers.AnnotationExtensionRef: providers.RefKey(extNamespace, extName),
+	}); err != nil {
+		return nil, err
+	}
+
 	return &parsedConfig{
-		gwName:         gwName,
-		gwNamespace:    gwNamespace,
-		sectionName:    sectionName,
-		routeHostname:  configMap.Data[configKeyRouteHostname],
-		publicHostname: configMap.Data[configKeyPublicHostname],
-		prefix:         prefix,
-		path:           path,
+		extensionName:       extName,
+		extensionNamespace:  extNamespace,
+		sectionName:         configMap.Data[configKeySectionName],
+		routeHostname:       configMap.Data[configKeyRouteHostname],
+		prefix:              prefix,
+		path:                path,
+		prefixAutoGenerated: prefixAutoGenerated,
 	}, nil
 }
 
@@ -175,7 +312,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	logger.Info("Reconciling MCPGatewayBinding", "name", binding.Name, "namespace", binding.Namespace)
 
-	mcpServer := &mcpv1beta1.MCPServer{}
+	mcpServer := &mcpv1.MCPServer{}
 	if err := r.Get(ctx, client.ObjectKey{Name: binding.Spec.MCPServerRef, Namespace: binding.Namespace}, mcpServer); err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
@@ -188,17 +325,64 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	routeHostname := cfg.routeHostname
-	if routeHostname == "" {
-		var resolveErr error
-		routeHostname, resolveErr = r.resolveHostname(ctx, mcpServer.Name, cfg.gwName, cfg.gwNamespace, cfg.sectionName)
-		if resolveErr != nil {
-			return ctrl.Result{}, r.setNotRegistered(ctx, binding, resolveErr.Error())
+	ext := &kuadrantapi.MCPGatewayExtension{}
+	if err := r.Get(ctx, client.ObjectKey{Name: cfg.extensionName, Namespace: cfg.extensionNamespace}, ext); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, r.setNotRegistered(ctx, binding,
+				fmt.Sprintf("MCPGatewayExtension %q not found in namespace %q", cfg.extensionName, cfg.extensionNamespace))
 		}
+		return ctrl.Result{}, err
 	}
 
-	if err := r.reconcileHTTPRoute(ctx, binding, mcpServer, cfg.gwName, cfg.gwNamespace, routeHostname, cfg.sectionName, cfg.path); err != nil {
+	ref := ext.Spec.TargetRef
+	gwName := ref.Name
+	gwNamespace := ref.Namespace
+	if gwNamespace == "" {
+		gwNamespace = ext.Namespace
+	}
+
+	// Record the Gateway (resolved via the extension's targetRef) so
+	// findBindingsForGateway can select this binding on Gateway events without
+	// reading the uncached ConfigMap. Stamp regardless of extension readiness so
+	// the reverse index stays complete while the extension is still converging.
+	if err := providers.EnsureBindingAnnotations(ctx, r.Client, binding, map[string]string{
+		providers.AnnotationGatewayRef: providers.RefKey(gwNamespace, gwName),
+	}); err != nil {
 		return ctrl.Result{}, err
+	}
+
+	if !isExtensionReady(ext) {
+		msg := fmt.Sprintf("MCPGatewayExtension %q is not ready", cfg.extensionName)
+		if readyCond := meta.FindStatusCondition(ext.Status.Conditions, "Ready"); readyCond != nil && readyCond.Message != "" {
+			msg = readyCond.Message
+		}
+		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
+			reasonExtensionNotReady, msg, "")
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
+	}
+
+	sectionName := cfg.sectionName
+	if sectionName == "" {
+		discovered, discoverErr := r.discoverWildcardListener(ctx, gwName, gwNamespace)
+		if discoverErr != nil {
+			return ctrl.Result{}, r.setNotRegistered(ctx, binding, discoverErr.Error())
+		}
+		sectionName = discovered
+	}
+
+	routeHostname, hostnameWarning, resolveErr := r.resolveRouteHostname(ctx, binding, mcpServer, cfg, gwName, gwNamespace, sectionName)
+	if resolveErr != nil {
+		return ctrl.Result{}, r.setNotRegistered(ctx, binding, resolveErr.Error())
+	}
+
+	if err := r.reconcileHTTPRoute(ctx, binding, mcpServer, gwName, gwNamespace, routeHostname, sectionName, cfg.path); err != nil {
+		return ctrl.Result{}, err
+	}
+
+	if msg, err := r.checkPrefixConflict(ctx, binding, cfg); err != nil {
+		return ctrl.Result{}, err
+	} else if msg != "" {
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, r.setNotRegistered(ctx, binding, msg)
 	}
 
 	if err := r.reconcileMCPServerRegistration(ctx, binding, cfg.path, cfg.prefix); err != nil {
@@ -210,8 +394,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	if !isHTTPRouteAccepted(route, cfg.gwName, cfg.gwNamespace) {
-		statusErr := r.updateBindingStatus(ctx, binding, metav1.ConditionFalse,
+	if !providers.IsHTTPRouteAccepted(route, gwName, gwNamespace) {
+		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
 			reasonRouteNotAccepted, "Waiting for gateway to accept HTTPRoute", "")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
@@ -226,33 +410,43 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if readyCond := meta.FindStatusCondition(reg.Status.Conditions, "Ready"); readyCond != nil {
 			msg = readyCond.Message
 		}
-		statusErr := r.updateBindingStatus(ctx, binding, metav1.ConditionFalse,
+		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
 			reasonRegistrationNotReady, msg, "")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
-	ep, resolveErr := r.resolvePublicEndpoint(ctx, cfg)
+	ep, resolveErr := r.resolvePublicEndpoint(ctx, ext)
 	if resolveErr != nil {
-		return ctrl.Result{}, r.updateBindingStatus(ctx, binding, metav1.ConditionFalse,
+		return ctrl.Result{}, providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
 			mcpcontroller.ReasonGatewayNotRegistered, resolveErr.Error(), "")
 	}
 	if ep == nil {
-		statusErr := r.updateBindingStatus(ctx, binding, metav1.ConditionFalse,
+		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
 			mcpcontroller.ReasonPublicAddressPending,
-			"Waiting for public address: no public-hostname in ConfigMap, no MCPGatewayExtension publicHost, and no public listener hostname available", "")
+			"Waiting for public address: MCPGatewayExtension has no publicHost and no public listener hostname available", "")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
 	statusURL := fmt.Sprintf("%s://%s%s", ep.scheme, providers.FormatHost(ep.host), cfg.path)
 
-	return ctrl.Result{}, r.updateBindingStatus(ctx, binding, metav1.ConditionTrue,
-		mcpcontroller.ReasonGatewayRegistered, "HTTPRoute accepted and MCPServerRegistration ready", statusURL)
+	statusMsg := "HTTPRoute accepted and MCPServerRegistration ready"
+	if hostnameWarning != "" {
+		statusMsg = statusMsg + "; " + hostnameWarning
+	}
+
+	return ctrl.Result{}, providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionTrue,
+		mcpcontroller.ReasonGatewayRegistered, statusMsg, statusURL)
+}
+
+func isExtensionReady(ext *kuadrantapi.MCPGatewayExtension) bool {
+	cond := meta.FindStatusCondition(ext.Status.Conditions, "Ready")
+	return cond != nil && cond.Status == metav1.ConditionTrue
 }
 
 func (r *Reconciler) reconcileHTTPRoute(
 	ctx context.Context,
 	binding *mcpv1alpha1.MCPGatewayBinding,
-	mcpServer *mcpv1beta1.MCPServer,
+	mcpServer *mcpv1.MCPServer,
 	gwName, gwNamespace, hostname, sectionName, path string,
 ) error {
 	logger := log.FromContext(ctx)
@@ -260,13 +454,14 @@ func (r *Reconciler) reconcileHTTPRoute(
 	pathType := gatewayv1.PathMatchPathPrefix
 	gwNS := gatewayv1.Namespace(gwNamespace)
 	sn := gatewayv1.SectionName(sectionName)
-	port := mcpServer.Spec.Config.Port
+	endpoint, err := providers.ResolveAndRecordBackendService(ctx, r.Client, r.APIReader, binding, mcpServer)
+	if err != nil {
+		return err
+	}
 
 	httpRoute := &gatewayv1.HTTPRoute{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      binding.Name,
-			Namespace: binding.Namespace,
-		},
+		Name:      binding.Name,
+		Namespace: binding.Namespace,
 		Spec: gatewayv1.HTTPRouteSpec{
 			CommonRouteSpec: gatewayv1.CommonRouteSpec{
 				ParentRefs: []gatewayv1.ParentReference{
@@ -296,8 +491,8 @@ func (r *Reconciler) reconcileHTTPRoute(
 								BackendObjectReference: gatewayv1.BackendObjectReference{
 									Group: ptr.To(gatewayv1.Group("")),
 									Kind:  ptr.To(gatewayv1.Kind("Service")),
-									Name:  gatewayv1.ObjectName(mcpServer.Name),
-									Port:  &port,
+									Name:  gatewayv1.ObjectName(endpoint.Name),
+									Port:  &endpoint.Port,
 								},
 								Weight: ptr.To(int32(1)), //nolint:modernize // value is 1, not zero
 							},
@@ -313,7 +508,7 @@ func (r *Reconciler) reconcileHTTPRoute(
 	}
 
 	existing := &gatewayv1.HTTPRoute{}
-	err := r.Get(ctx, client.ObjectKey{Name: httpRoute.Name, Namespace: httpRoute.Namespace}, existing)
+	err = r.Get(ctx, client.ObjectKey{Name: httpRoute.Name, Namespace: httpRoute.Namespace}, existing)
 	if apierrors.IsNotFound(err) {
 		logger.Info("Creating HTTPRoute", "name", httpRoute.Name)
 		if createErr := r.Create(ctx, httpRoute); createErr != nil {
@@ -348,13 +543,11 @@ func (r *Reconciler) reconcileMCPServerRegistration(
 	logger := log.FromContext(ctx)
 
 	reg := &kuadrantapi.MCPServerRegistration{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      binding.Name,
-			Namespace: binding.Namespace,
-		},
+		Name:      binding.Name,
+		Namespace: binding.Namespace,
 		Spec: kuadrantapi.MCPServerRegistrationSpec{
 			TargetRef: kuadrantapi.TargetReference{
-				Group: "gateway.networking.k8s.io",
+				Group: gatewayv1.GroupName,
 				Kind:  "HTTPRoute",
 				Name:  binding.Name,
 			},
@@ -397,6 +590,26 @@ func (r *Reconciler) reconcileMCPServerRegistration(
 	return nil
 }
 
+func (r *Reconciler) checkPrefixConflict(ctx context.Context, binding *mcpv1alpha1.MCPGatewayBinding, cfg *parsedConfig) (string, error) {
+	regList := &kuadrantapi.MCPServerRegistrationList{}
+	if err := r.List(ctx, regList); err != nil {
+		return "", err
+	}
+	for i := range regList.Items {
+		reg := &regList.Items[i]
+		if (reg.Name != binding.Name || reg.Namespace != binding.Namespace) && reg.Spec.Prefix == cfg.prefix {
+			if cfg.prefixAutoGenerated {
+				return fmt.Sprintf("auto-generated prefix %q is already in use by MCPServerRegistration %s/%s; "+
+					"set a custom %q in ConfigMap %q to resolve this",
+					cfg.prefix, reg.Namespace, reg.Name, configKeyPrefix, binding.Spec.ConfigRef), nil
+			}
+			return fmt.Sprintf("prefix %q is already in use by MCPServerRegistration %s/%s",
+				cfg.prefix, reg.Namespace, reg.Name), nil
+		}
+	}
+	return "", nil
+}
+
 func (r *Reconciler) setNotRegistered(
 	ctx context.Context,
 	binding *mcpv1alpha1.MCPGatewayBinding,
@@ -405,7 +618,7 @@ func (r *Reconciler) setNotRegistered(
 	if err := r.deleteStaleResources(ctx, binding); err != nil {
 		return err
 	}
-	return r.updateBindingStatus(ctx, binding, metav1.ConditionFalse, mcpcontroller.ReasonGatewayNotRegistered, message, "")
+	return providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse, mcpcontroller.ReasonGatewayNotRegistered, message, "")
 }
 
 func (r *Reconciler) deleteStaleResources(ctx context.Context, binding *mcpv1alpha1.MCPGatewayBinding) error {
@@ -416,8 +629,10 @@ func (r *Reconciler) deleteStaleResources(ctx context.Context, binding *mcpv1alp
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("checking for stale HTTPRoute: %w", err)
 		}
-	} else if err := r.Delete(ctx, route); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("deleting stale HTTPRoute: %w", err)
+	} else if metav1.IsControlledBy(route, binding) {
+		if err := r.Delete(ctx, route); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("deleting stale HTTPRoute: %w", err)
+		}
 	}
 
 	reg := &kuadrantapi.MCPServerRegistration{}
@@ -426,17 +641,129 @@ func (r *Reconciler) deleteStaleResources(ctx context.Context, binding *mcpv1alp
 		if !apierrors.IsNotFound(err) {
 			return fmt.Errorf("checking for stale MCPServerRegistration: %w", err)
 		}
-	} else if err := r.Delete(ctx, reg); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("deleting stale MCPServerRegistration: %w", err)
+	} else if metav1.IsControlledBy(reg, binding) {
+		if err := r.Delete(ctx, reg); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("deleting stale MCPServerRegistration: %w", err)
+		}
 	}
 
 	return nil
 }
 
+// resolveRouteHostname determines the backend hostname for the HTTPRoute. When
+// route-hostname is not set it is derived from the selected Gateway listener via
+// resolveHostname. When route-hostname is set explicitly it is validated and the
+// same listener safety guard is applied, so the explicit path cannot be used to
+// bypass the HTTPS/TLS direct-hostname check. It returns the hostname, an
+// optional status warning, and an error describing why the binding cannot be
+// registered.
+func (r *Reconciler) resolveRouteHostname(
+	ctx context.Context,
+	binding *mcpv1alpha1.MCPGatewayBinding,
+	mcpServer *mcpv1.MCPServer,
+	cfg *parsedConfig,
+	gwName, gwNamespace, sectionName string,
+) (string, string, error) {
+	if cfg.routeHostname == "" {
+		return r.resolveHostname(ctx, mcpServer.Name, mcpServer.Namespace, gwName, gwNamespace, sectionName)
+	}
+	if err := providers.ValidateHostname(cfg.routeHostname); err != nil {
+		return "", "", fmt.Errorf("invalid %q in ConfigMap %q: %v", configKeyRouteHostname, binding.Spec.ConfigRef, err)
+	}
+	// An explicit route-hostname bypasses resolveHostname, so apply the same
+	// listener safety guard here: an HTTPS/TLS listener with a direct
+	// (non-wildcard) hostname cannot host per-server routing even when the user
+	// supplies their own hostname.
+	if err := r.checkListenerHostnameGuard(ctx, gwName, gwNamespace, sectionName); err != nil {
+		return "", "", err
+	}
+	return cfg.routeHostname, "", nil
+}
+
 // resolveHostname constructs the backend hostname from the Gateway listener's
-// wildcard hostname. For example, if the listener hostname is "*.mcp.local" and
-// the MCPServer name is "my-server", the result is "my-server.mcp.local".
-func (r *Reconciler) resolveHostname(ctx context.Context, mcpServerName, gwName, gwNamespace, sectionName string) (string, error) {
+// hostname. For wildcard hostnames (e.g. "*.mcp.local") it constructs a
+// per-server hostname like "my-server.team-a.mcp.local". For direct (non-wildcard)
+// HTTP hostnames it returns the hostname as-is with a warning that only one
+// MCPServer can route through that listener. HTTPS/TLS listeners require a
+// wildcard hostname for per-server routing and return an error for direct hostnames.
+func (r *Reconciler) resolveHostname(ctx context.Context, mcpServerName, mcpServerNamespace, gwName, gwNamespace, sectionName string) (string, string, error) {
+	listener, err := r.findGatewayListener(ctx, gwName, gwNamespace, sectionName)
+	if err != nil {
+		return "", "", err
+	}
+
+	if listener.Hostname == nil {
+		return "", "", fmt.Errorf("gateway listener %q has no hostname; set %q in the ConfigMap", sectionName, configKeyRouteHostname)
+	}
+	h := string(*listener.Hostname)
+	if strings.HasPrefix(h, "*.") {
+		return fmt.Sprintf("%s.%s%s", mcpServerName, mcpServerNamespace, h[1:]), "", nil
+	}
+	if err := guardDirectHostnameListener(listener, sectionName); err != nil {
+		return "", "", err
+	}
+	warning := fmt.Sprintf("listener %q uses a direct hostname; only one MCPServer can route through this listener", sectionName)
+	log.FromContext(ctx).Info(warning)
+	return h, warning, nil
+}
+
+// findGatewayListener fetches the Gateway and returns the listener matching
+// sectionName, or an error if the Gateway or listener is not found.
+func (r *Reconciler) findGatewayListener(ctx context.Context, gwName, gwNamespace, sectionName string) (*gatewayv1.Listener, error) {
+	gw := &gatewayv1.Gateway{}
+	if err := r.Get(ctx, client.ObjectKey{Name: gwName, Namespace: gwNamespace}, gw); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("gateway %s/%s not found", gwNamespace, gwName)
+		}
+		return nil, err
+	}
+	for i := range gw.Spec.Listeners {
+		if string(gw.Spec.Listeners[i].Name) == sectionName {
+			return &gw.Spec.Listeners[i], nil
+		}
+	}
+	return nil, fmt.Errorf("gateway %s/%s has no listener named %q", gwNamespace, gwName, sectionName)
+}
+
+// checkListenerHostnameGuard verifies that the selected listener can safely host
+// a per-server HTTPRoute. It is used on the explicit route-hostname path, which
+// does not go through resolveHostname, so the same safety guard would otherwise
+// be skipped. The guard only rejects a positively identified HTTPS/TLS listener
+// bound to a direct hostname; a missing Gateway or listener is not treated as a
+// new failure here (the explicit path never required the Gateway to be present),
+// leaving gateway-absence to be surfaced by the rest of the reconcile.
+func (r *Reconciler) checkListenerHostnameGuard(ctx context.Context, gwName, gwNamespace, sectionName string) error {
+	gw := &gatewayv1.Gateway{}
+	if err := r.Get(ctx, client.ObjectKey{Name: gwName, Namespace: gwNamespace}, gw); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	for i := range gw.Spec.Listeners {
+		if string(gw.Spec.Listeners[i].Name) == sectionName {
+			return guardDirectHostnameListener(&gw.Spec.Listeners[i], sectionName)
+		}
+	}
+	return nil
+}
+
+// guardDirectHostnameListener rejects listeners that cannot host per-server
+// routing with a direct (non-wildcard) hostname. Wildcard listeners and
+// listeners without a hostname are considered safe (the latter is paired with an
+// explicit route-hostname). An HTTPS/TLS listener bound to a direct hostname is
+// rejected because per-server routing requires a wildcard hostname.
+func guardDirectHostnameListener(listener *gatewayv1.Listener, sectionName string) error {
+	if listener.Hostname == nil || strings.HasPrefix(string(*listener.Hostname), "*.") {
+		return nil
+	}
+	if listener.Protocol == gatewayv1.HTTPSProtocolType || listener.Protocol == gatewayv1.TLSProtocolType {
+		return fmt.Errorf("gateway listener %q uses HTTPS/TLS with a direct hostname %q; HTTPS listeners require a wildcard hostname for per-server routing", sectionName, string(*listener.Hostname))
+	}
+	return nil
+}
+
+func (r *Reconciler) discoverWildcardListener(ctx context.Context, gwName, gwNamespace string) (string, error) {
 	gw := &gatewayv1.Gateway{}
 	if err := r.Get(ctx, client.ObjectKey{Name: gwName, Namespace: gwNamespace}, gw); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -445,149 +772,48 @@ func (r *Reconciler) resolveHostname(ctx context.Context, mcpServerName, gwName,
 		return "", err
 	}
 
+	var wildcardListeners []string
 	for _, listener := range gw.Spec.Listeners {
-		if string(listener.Name) != sectionName {
-			continue
+		if listener.Hostname != nil && strings.HasPrefix(string(*listener.Hostname), "*.") {
+			wildcardListeners = append(wildcardListeners, string(listener.Name))
 		}
-		if listener.Hostname == nil {
-			return "", fmt.Errorf("gateway listener %q has no hostname; set %q in the ConfigMap", sectionName, configKeyRouteHostname)
-		}
-		h := string(*listener.Hostname)
-		if !strings.HasPrefix(h, "*.") {
-			return "", fmt.Errorf("gateway listener %q hostname %q is not a wildcard; set %q in the ConfigMap", sectionName, h, configKeyRouteHostname)
-		}
-		return mcpServerName + h[1:], nil
 	}
 
-	return "", fmt.Errorf("gateway %s/%s has no listener named %q", gwNamespace, gwName, sectionName)
+	switch len(wildcardListeners) {
+	case 1:
+		return wildcardListeners[0], nil
+	case 0:
+		return "", fmt.Errorf("gateway %s/%s has no wildcard listeners; set %q in the ConfigMap to select a listener "+
+			"(also set %q when that listener has no hostname of its own)",
+			gwNamespace, gwName, configKeySectionName, configKeyRouteHostname)
+	default:
+		return "", fmt.Errorf("gateway %s/%s has multiple wildcard listeners (%s); set %q in the ConfigMap to select one",
+			gwNamespace, gwName, strings.Join(wildcardListeners, ", "), configKeySectionName)
+	}
 }
 
-// resolvePublicEndpoint determines the public host and scheme for the status URL.
-// Fallback chain: ConfigMap public-hostname → MCPGatewayExtension.publicHost →
-// public listener hostname.
-// Returns nil when no source provides a public hostname (caller should requeue).
-func (r *Reconciler) resolvePublicEndpoint(ctx context.Context, cfg *parsedConfig) (*publicEndpoint, error) {
-	if cfg.publicHostname != "" {
-		scheme, err := r.schemeFromListener(ctx, cfg.gwName, cfg.gwNamespace, cfg.sectionName)
-		if err != nil {
-			return nil, err
-		}
-		return &publicEndpoint{host: cfg.publicHostname, scheme: scheme}, nil
+func (r *Reconciler) resolvePublicEndpoint(ctx context.Context, ext *kuadrantapi.MCPGatewayExtension) (*publicEndpoint, error) {
+	ref := ext.Spec.TargetRef
+	gwNamespace := ref.Namespace
+	if gwNamespace == "" {
+		gwNamespace = ext.Namespace
 	}
 
-	ext, err := r.findMCPGatewayExtension(ctx, cfg.gwName, cfg.gwNamespace, cfg.sectionName)
+	scheme, err := r.schemeFromListener(ctx, ref.Name, gwNamespace, ref.SectionName)
 	if err != nil {
 		return nil, err
 	}
 
-	if ext != nil {
-		scheme := r.schemeFromExtension(ctx, cfg.gwName, cfg.gwNamespace, cfg.sectionName, ext)
+	if ext.Spec.PublicHost != "" {
+		return &publicEndpoint{host: ext.Spec.PublicHost, scheme: scheme}, nil
+	}
 
-		if ext.Spec.PublicHost != "" {
-			return &publicEndpoint{host: ext.Spec.PublicHost, scheme: scheme}, nil
-		}
-
-		listenerHost := r.listenerHostname(ctx, cfg.gwName, cfg.gwNamespace, ext.Spec.TargetRef.SectionName)
-		if listenerHost != "" {
-			return &publicEndpoint{host: listenerHost, scheme: scheme}, nil
-		}
+	listenerHost := r.listenerHostname(ctx, ref.Name, gwNamespace, ref.SectionName)
+	if listenerHost != "" {
+		return &publicEndpoint{host: listenerHost, scheme: scheme}, nil
 	}
 
 	return nil, nil
-}
-
-// findMCPGatewayExtension finds the MCPGatewayExtension for the given Gateway
-// and config listener. It uses port-based matching: an extension qualifies when
-// its target listener shares the same port as the config's sectionName listener.
-// This mirrors how the Kuadrant mcp-gateway controller associates resources
-// with extensions via the Gateway's listener ports (see
-// httpRouteAttachesToListener in
-// github.com/Kuadrant/mcp-gateway/internal/controller/mcpgatewayextension.go).
-func (r *Reconciler) findMCPGatewayExtension(ctx context.Context, gwName, gwNamespace, sectionName string) (*kuadrantapi.MCPGatewayExtension, error) {
-	extList := &kuadrantapi.MCPGatewayExtensionList{}
-	if err := r.List(ctx, extList); err != nil {
-		return nil, fmt.Errorf("listing MCPGatewayExtensions: %w", err)
-	}
-
-	var allForGateway []kuadrantapi.MCPGatewayExtension
-	for _, ext := range extList.Items {
-		ref := ext.Spec.TargetRef
-		if ref.Group != "" && ref.Group != gatewayv1.GroupName {
-			continue
-		}
-		refNS := ref.Namespace
-		if refNS == "" {
-			refNS = ext.Namespace
-		}
-		if ref.Kind != "Gateway" || ref.Name != gwName || refNS != gwNamespace {
-			continue
-		}
-		allForGateway = append(allForGateway, ext)
-	}
-
-	if len(allForGateway) == 0 {
-		return nil, nil
-	}
-
-	matches, err := r.filterExtensionsByPort(ctx, gwName, gwNamespace, sectionName, allForGateway)
-	if err != nil {
-		return nil, err
-	}
-
-	switch len(matches) {
-	case 0:
-		return nil, nil
-	case 1:
-		return &matches[0], nil
-	default:
-		return nil, fmt.Errorf("multiple MCPGatewayExtensions target gateway %s/%s on the same port; set %q in the ConfigMap to specify the public hostname", gwNamespace, gwName, configKeyPublicHostname)
-	}
-}
-
-// filterExtensionsByPort returns extensions whose target listener shares the
-// same port as the given sectionName listener on the Gateway.
-func (r *Reconciler) filterExtensionsByPort(ctx context.Context, gwName, gwNamespace, sectionName string, extensions []kuadrantapi.MCPGatewayExtension) ([]kuadrantapi.MCPGatewayExtension, error) {
-	gw := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, client.ObjectKey{Name: gwName, Namespace: gwNamespace}, gw); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("gateway %s/%s not found", gwNamespace, gwName)
-		}
-		return nil, fmt.Errorf("failed to get Gateway %s/%s: %w", gwNamespace, gwName, err)
-	}
-
-	configPort, ok := listenerPort(gw, sectionName)
-	if !ok {
-		return nil, nil
-	}
-
-	samePortListeners := listenerNamesByPort(gw, configPort)
-
-	var matches []kuadrantapi.MCPGatewayExtension
-	for _, ext := range extensions {
-		if samePortListeners[ext.Spec.TargetRef.SectionName] {
-			matches = append(matches, ext)
-		}
-	}
-	return matches, nil
-}
-
-func listenerPort(gw *gatewayv1.Gateway, sectionName string) (gatewayv1.PortNumber, bool) {
-	for _, l := range gw.Spec.Listeners {
-		if string(l.Name) == sectionName {
-			return l.Port, true
-		}
-	}
-	return 0, false
-}
-
-func listenerNamesByPort(gw *gatewayv1.Gateway, port gatewayv1.PortNumber) map[string]bool {
-	names := make(map[string]bool)
-	for _, l := range gw.Spec.Listeners {
-		if l.Port == port {
-			names[string(l.Name)] = true
-		}
-	}
-	return names
 }
 
 func (r *Reconciler) schemeFromListener(ctx context.Context, gwName, gwNamespace, sectionName string) (string, error) {
@@ -600,25 +826,10 @@ func (r *Reconciler) schemeFromListener(ctx context.Context, gwName, gwNamespace
 	}
 	for _, listener := range gw.Spec.Listeners {
 		if string(listener.Name) == sectionName {
-			return protocolToScheme(listener.Protocol), nil
+			return providers.ProtocolToScheme(listener.Protocol), nil
 		}
 	}
 	return providers.SchemeHTTP, nil
-}
-
-func (r *Reconciler) schemeFromExtension(ctx context.Context, gwName, gwNamespace, configSectionName string, ext *kuadrantapi.MCPGatewayExtension) string {
-	sectionName := ext.Spec.TargetRef.SectionName
-	if sectionName == "" {
-		sectionName = configSectionName
-	}
-	if sectionName == "" {
-		return providers.SchemeHTTP
-	}
-	scheme, err := r.schemeFromListener(ctx, gwName, gwNamespace, sectionName)
-	if err != nil {
-		return providers.SchemeHTTP
-	}
-	return scheme
 }
 
 func (r *Reconciler) listenerHostname(ctx context.Context, gwName, gwNamespace, sectionName string) string {
@@ -640,89 +851,26 @@ func (r *Reconciler) listenerHostname(ctx context.Context, gwName, gwNamespace, 
 	return ""
 }
 
-func protocolToScheme(protocol gatewayv1.ProtocolType) string {
-	switch protocol {
-	case gatewayv1.HTTPSProtocolType, gatewayv1.TLSProtocolType:
-		return providers.SchemeHTTPS
-	default:
-		return providers.SchemeHTTP
-	}
-}
-
-func (r *Reconciler) updateBindingStatus(
-	ctx context.Context,
-	binding *mcpv1alpha1.MCPGatewayBinding,
-	status metav1.ConditionStatus,
-	reason, message, url string,
-) error {
-	existing := meta.FindStatusCondition(binding.Status.Conditions, mcpcontroller.ConditionTypeRegistered)
-	if existing != nil && existing.Status == status && existing.Reason == reason &&
-		existing.Message == message && binding.Status.URL == url &&
-		existing.ObservedGeneration == binding.Generation {
-		return nil
-	}
-
-	condition := metav1.Condition{
-		Type:               mcpcontroller.ConditionTypeRegistered,
-		Status:             status,
-		Reason:             reason,
-		Message:            message,
-		ObservedGeneration: binding.Generation,
-	}
-	meta.SetStatusCondition(&binding.Status.Conditions, condition)
-	binding.Status.URL = url
-
-	return r.Status().Update(ctx, binding)
-}
-
 // SetupWithManager sets up the controller with the Manager.
-// It checks whether the Gateway API HTTPRoute CRD and the Kuadrant
-// MCPServerRegistration CRD are installed before registering.
-// If either CRD is not available, the controller is skipped.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
-	setupLog := mgr.GetLogger().WithName("setup")
-
-	httpRouteGVK := schema.GroupVersionKind{
-		Group:   "gateway.networking.k8s.io",
-		Version: "v1",
-		Kind:    "HTTPRoute",
-	}
-	if _, err := mgr.GetRESTMapper().RESTMapping(httpRouteGVK.GroupKind(), httpRouteGVK.Version); err != nil {
-		if meta.IsNoMatchError(err) {
-			setupLog.Info("Gateway API HTTPRoute CRD not found, skipping MCPGatewayBinding kuadrant controller. "+
-				"Install Gateway API CRDs and restart the operator to enable Kuadrant gateway integration.",
-				"gvk", httpRouteGVK.String())
-			return nil
-		}
-		return fmt.Errorf("checking for HTTPRoute CRD: %w", err)
-	}
-
-	regGVK := schema.GroupVersionKind{
-		Group:   "mcp.kuadrant.io",
-		Version: "v1alpha1",
-		Kind:    "MCPServerRegistration",
-	}
-	if _, err := mgr.GetRESTMapper().RESTMapping(regGVK.GroupKind(), regGVK.Version); err != nil {
-		if meta.IsNoMatchError(err) {
-			setupLog.Info("Kuadrant MCPServerRegistration CRD not found, skipping MCPGatewayBinding kuadrant controller. "+
-				"Install Kuadrant MCP Gateway CRDs and restart the operator to enable Kuadrant gateway integration.",
-				"gvk", regGVK.String())
-			return nil
-		}
-		return fmt.Errorf("checking for MCPServerRegistration CRD: %w", err)
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&mcpv1alpha1.MCPGatewayBinding{}, builder.WithPredicates(providers.MatchesProvider(ProviderName))).
 		Owns(&gatewayv1.HTTPRoute{}).
 		Owns(&kuadrantapi.MCPServerRegistration{}).
-		Watches(
+		WatchesMetadata(
+			&corev1.Service{},
+			handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []ctrl.Request {
+				return providers.FindBindingsForService(ctx, r.Client, ProviderName, obj)
+			}),
+			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
+		).
+		WatchesMetadata(
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(r.findBindingsForConfigMap),
 			builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
 		).
 		Watches(
-			&mcpv1beta1.MCPServer{},
+			&mcpv1.MCPServer{},
 			handler.EnqueueRequestsFromMapFunc(r.findBindingsForMCPServer),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
@@ -745,41 +893,6 @@ func isRegistrationReady(reg *kuadrantapi.MCPServerRegistration) bool {
 	return cond != nil && cond.Status == metav1.ConditionTrue
 }
 
-func isHTTPRouteAccepted(route *gatewayv1.HTTPRoute, gwName, gwNamespace string) bool {
-	for _, parent := range route.Status.Parents {
-		if string(parent.ParentRef.Name) != gwName {
-			continue
-		}
-		ns := route.Namespace
-		if parent.ParentRef.Namespace != nil {
-			ns = string(*parent.ParentRef.Namespace)
-		}
-		if ns != gwNamespace {
-			continue
-		}
-
-		accepted := false
-		resolvedRefs := false
-		for _, cond := range parent.Conditions {
-			if cond.ObservedGeneration < route.Generation {
-				continue
-			}
-			if cond.Type == string(gatewayv1.RouteConditionAccepted) &&
-				cond.Status == metav1.ConditionTrue {
-				accepted = true
-			}
-			if cond.Type == string(gatewayv1.RouteConditionResolvedRefs) &&
-				cond.Status == metav1.ConditionTrue {
-				resolvedRefs = true
-			}
-		}
-		if accepted && resolvedRefs {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *Reconciler) findBindingsForConfigMap(ctx context.Context, obj client.Object) []ctrl.Request {
 	bindingList := &mcpv1alpha1.MCPGatewayBindingList{}
 	if err := r.List(ctx, bindingList, client.InNamespace(obj.GetNamespace())); err != nil {
@@ -797,27 +910,24 @@ func (r *Reconciler) findBindingsForConfigMap(ctx context.Context, obj client.Ob
 	return requests
 }
 
+// findBindingsForGateway selects the bindings that reference the changed Gateway
+// using the gateway-ref annotation stamped during Reconcile (resolved via the
+// extension's targetRef). Matching against the cached binding list avoids reading
+// each eligible binding's (uncached) ConfigMap and its extension on every Gateway
+// event.
 func (r *Reconciler) findBindingsForGateway(ctx context.Context, obj client.Object) []ctrl.Request {
-	return r.findBindingsForGatewayByNamespace(ctx, obj.GetName(), obj.GetNamespace())
-}
-
-func (r *Reconciler) findBindingsForGatewayByNamespace(ctx context.Context, gwName, gwNamespace string) []ctrl.Request {
 	bindingList := &mcpv1alpha1.MCPGatewayBindingList{}
 	if err := r.List(ctx, bindingList); err != nil {
 		return nil
 	}
+	want := providers.RefKey(obj.GetNamespace(), obj.GetName())
 	var requests []ctrl.Request
 	for i := range bindingList.Items {
 		b := &bindingList.Items[i]
-		if b.Spec.Provider != ProviderName || b.Spec.ConfigRef == "" {
+		if b.Spec.Provider != ProviderName {
 			continue
 		}
-		cm := &corev1.ConfigMap{}
-		if err := r.Get(ctx, client.ObjectKey{Name: b.Spec.ConfigRef, Namespace: b.Namespace}, cm); err != nil {
-			continue
-		}
-		if cm.Data[configKeyGatewayName] == gwName &&
-			cm.Data[configKeyGatewayNamespace] == gwNamespace {
+		if b.Annotations[providers.AnnotationGatewayRef] == want {
 			requests = append(requests, ctrl.Request{
 				NamespacedName: client.ObjectKeyFromObject(b),
 			})
@@ -826,24 +936,29 @@ func (r *Reconciler) findBindingsForGatewayByNamespace(ctx context.Context, gwNa
 	return requests
 }
 
+// findBindingsForGatewayExtension selects the bindings that reference the changed
+// MCPGatewayExtension using the extension-ref annotation stamped during Reconcile.
+// Matching against the cached binding list avoids reading each eligible binding's
+// (uncached) ConfigMap on every extension event.
 func (r *Reconciler) findBindingsForGatewayExtension(ctx context.Context, obj client.Object) []ctrl.Request {
-	ext, ok := obj.(*kuadrantapi.MCPGatewayExtension)
-	if !ok {
+	bindingList := &mcpv1alpha1.MCPGatewayBindingList{}
+	if err := r.List(ctx, bindingList); err != nil {
 		return nil
 	}
-	ref := ext.Spec.TargetRef
-	if ref.Kind != "Gateway" || ref.Name == "" {
-		return nil
+	want := providers.RefKey(obj.GetNamespace(), obj.GetName())
+	var requests []ctrl.Request
+	for i := range bindingList.Items {
+		b := &bindingList.Items[i]
+		if b.Spec.Provider != ProviderName {
+			continue
+		}
+		if b.Annotations[providers.AnnotationExtensionRef] == want {
+			requests = append(requests, ctrl.Request{
+				NamespacedName: client.ObjectKeyFromObject(b),
+			})
+		}
 	}
-	// An empty targetRef.namespace defaults to the extension's own namespace,
-	// matching how resolvePublicHostname selects the extension. Without this,
-	// a co-located extension (namespace omitted) that the resolver does match
-	// would never re-enqueue its bindings on change, leaving status stale.
-	gwNamespace := ref.Namespace
-	if gwNamespace == "" {
-		gwNamespace = ext.Namespace
-	}
-	return r.findBindingsForGatewayByNamespace(ctx, ref.Name, gwNamespace)
+	return requests
 }
 
 func (r *Reconciler) findBindingsForMCPServer(ctx context.Context, obj client.Object) []ctrl.Request {

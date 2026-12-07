@@ -27,9 +27,7 @@ import (
 	uzap "go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -206,26 +204,22 @@ func reconcileLogLevel(t *testing.T, initialLevel zapcore.Level, configLevel str
 
 	atomicLevel := uzap.NewAtomicLevelAt(initialLevel)
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mcp-lifecycle-operator-config",
-			Namespace: "system",
-		},
+		Name:      "mcp-lifecycle-operator-config",
+		Namespace: "system",
 		Data: map[string]string{
 			"log-level": configLevel,
 		},
 	}
 
 	reconciler := &logLevelReconciler{
-		Client:      fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build(),
+		apiReader:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build(),
 		atomicLevel: atomicLevel,
 		key:         "log-level",
 	}
 
 	if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{
-		NamespacedName: types.NamespacedName{
-			Namespace: "system",
-			Name:      "mcp-lifecycle-operator-config",
-		},
+		Namespace: "system",
+		Name:      "mcp-lifecycle-operator-config",
 	}); err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
 	}
@@ -272,22 +266,20 @@ func TestLogLevelReconciler_Idempotent(t *testing.T) {
 
 	atomicLevel := uzap.NewAtomicLevelAt(uzap.DebugLevel)
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mcp-lifecycle-operator-config",
-			Namespace: "system",
-		},
+		Name:      "mcp-lifecycle-operator-config",
+		Namespace: "system",
 		Data: map[string]string{
 			"log-level": "debug",
 		},
 	}
 
 	reconciler := &logLevelReconciler{
-		Client:      fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build(),
+		apiReader:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build(),
 		atomicLevel: atomicLevel,
 		key:         "log-level",
 	}
 
-	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "system", Name: "mcp-lifecycle-operator-config"}}
+	req := reconcile.Request{Namespace: "system", Name: "mcp-lifecycle-operator-config"}
 	if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
 		t.Fatalf("first Reconcile() error = %v", err)
 	}
@@ -307,16 +299,14 @@ func TestLogLevelReconciler_NotFound(t *testing.T) {
 	}
 
 	reconciler := &logLevelReconciler{
-		Client:      fake.NewClientBuilder().WithScheme(scheme).Build(),
+		apiReader:   fake.NewClientBuilder().WithScheme(scheme).Build(),
 		atomicLevel: uzap.NewAtomicLevelAt(uzap.InfoLevel),
 		key:         "log-level",
 	}
 
 	_, err := reconciler.Reconcile(context.Background(), reconcile.Request{
-		NamespacedName: types.NamespacedName{
-			Namespace: "system",
-			Name:      "missing-config",
-		},
+		Namespace: "system",
+		Name:      "missing-config",
 	})
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)
@@ -331,7 +321,7 @@ func TestLogLevelReconciler_GetError(t *testing.T) {
 
 	getErr := errors.New("simulated get error")
 	reconciler := &logLevelReconciler{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		apiReader: fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 				return getErr
 			},
@@ -341,10 +331,8 @@ func TestLogLevelReconciler_GetError(t *testing.T) {
 	}
 
 	_, err := reconciler.Reconcile(context.Background(), reconcile.Request{
-		NamespacedName: types.NamespacedName{
-			Namespace: "system",
-			Name:      "mcp-lifecycle-operator-config",
-		},
+		Namespace: "system",
+		Name:      "mcp-lifecycle-operator-config",
 	})
 	if !errors.Is(err, getErr) {
 		t.Fatalf("Reconcile() error = %v, want %v", err, getErr)
@@ -359,24 +347,20 @@ func TestLogLevelReconciler_MissingKey(t *testing.T) {
 
 	atomicLevel := uzap.NewAtomicLevelAt(uzap.InfoLevel)
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "mcp-lifecycle-operator-config",
-			Namespace: "system",
-		},
-		Data: map[string]string{},
+		Name:      "mcp-lifecycle-operator-config",
+		Namespace: "system",
+		Data:      map[string]string{},
 	}
 
 	reconciler := &logLevelReconciler{
-		Client:      fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build(),
+		apiReader:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build(),
 		atomicLevel: atomicLevel,
 		key:         "log-level",
 	}
 
 	_, err := reconciler.Reconcile(context.Background(), reconcile.Request{
-		NamespacedName: types.NamespacedName{
-			Namespace: "system",
-			Name:      "mcp-lifecycle-operator-config",
-		},
+		Namespace: "system",
+		Name:      "mcp-lifecycle-operator-config",
 	})
 	if err != nil {
 		t.Fatalf("Reconcile() error = %v", err)

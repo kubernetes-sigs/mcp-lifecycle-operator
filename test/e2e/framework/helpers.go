@@ -19,6 +19,8 @@ package framework
 import (
 	"context"
 	"fmt"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -39,9 +41,11 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
 	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	mcpcontroller "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller"
+	gwproviders "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller/providers"
 )
 
 // ContextKey is used to store values in context.
@@ -61,7 +65,8 @@ func ServerFromContext(ctx context.Context) *mcpv1beta1.MCPServer {
 
 // SetupMCPServer creates an MCPServer, optionally waits for it to become available,
 // and stores it in context. Pass waitForReady=true to block until the server reaches
-// Available=True before returning.
+// Available=True before returning. Creation is retried on transient API errors
+// (e.g. conversion-webhook restarts) to avoid flaking on short-lived outages.
 func SetupMCPServer(ctx context.Context, t *testing.T, cfg *envconf.Config, name string, waitForReady bool, opts ...MCPServerOption) context.Context {
 	t.Helper()
 	ns, ok := ctx.Value(NsKey).(string)
@@ -71,7 +76,13 @@ func SetupMCPServer(ctx context.Context, t *testing.T, cfg *envconf.Config, name
 	r := cfg.Client().Resources()
 
 	server := NewMCPServer(name, ns, opts...)
-	if err := r.Create(ctx, server); err != nil {
+	webhookRestartBackoff := retry.DefaultBackoff
+	webhookRestartBackoff.Steps = 8
+	webhookRestartBackoff.Duration = time.Second
+	webhookRestartBackoff.Factor = 1.5
+	if err := retry.OnError(webhookRestartBackoff, apierrors.IsInternalError, func() error {
+		return r.Create(ctx, server)
+	}); err != nil {
 		t.Fatalf("failed to create MCPServer: %v", err)
 	}
 	t.Logf("created MCPServer %s/%s", ns, server.Name)
@@ -145,6 +156,31 @@ func WaitForMCPServerGatewayAddress(ctx context.Context, t *testing.T, r *resour
 	if err != nil {
 		t.Fatalf("MCPServer %s/%s: timed out waiting for GatewayRegistered=True and status.address.url to be set: %v",
 			server.Namespace, server.Name, err)
+	}
+}
+
+// WaitForMCPServerAddressContains polls until the MCPServer's status.address.url
+// contains the given substring. Useful for waiting on a ConfigMap change to
+// propagate through reconciliation.
+func WaitForMCPServerAddressContains(ctx context.Context, t *testing.T, r *resources.Resources,
+	server *mcpv1beta1.MCPServer, substring string, timeout ...time.Duration) {
+	t.Helper()
+	d := 3 * time.Minute
+	if len(timeout) > 0 {
+		d = timeout[0]
+	}
+	err := wait.For(
+		conditions.New(r).ResourceMatch(server, func(obj k8s.Object) bool {
+			s := obj.(*mcpv1beta1.MCPServer)
+			return s.Status.Address != nil && strings.Contains(s.Status.Address.URL, substring)
+		}),
+		wait.WithContext(ctx),
+		wait.WithTimeout(d),
+		wait.WithInterval(2*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("MCPServer %s/%s: timed out waiting for status.address.url to contain %q: %v",
+			server.Namespace, server.Name, substring, err)
 	}
 }
 
@@ -295,7 +331,7 @@ func TeardownMCPServer(ctx context.Context, t *testing.T, cfg *envconf.Config) c
 	go func() {
 		defer wg.Done()
 		dep := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{Name: server.Name, Namespace: server.Namespace},
+			Name: server.Name, Namespace: server.Namespace,
 		}
 		if err := wait.For(
 			conditions.New(r).ResourceDeleted(dep),
@@ -309,7 +345,7 @@ func TeardownMCPServer(ctx context.Context, t *testing.T, cfg *envconf.Config) c
 	go func() {
 		defer wg.Done()
 		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{Name: server.Name, Namespace: server.Namespace},
+			Name: server.Name, Namespace: server.Namespace,
 		}
 		if err := wait.For(
 			conditions.New(r).ResourceDeleted(svc),
@@ -323,7 +359,7 @@ func TeardownMCPServer(ctx context.Context, t *testing.T, cfg *envconf.Config) c
 	go func() {
 		defer wg.Done()
 		netpol := &networkingv1.NetworkPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: server.Name, Namespace: server.Namespace},
+			Name: server.Name, Namespace: server.Namespace,
 		}
 		if err := wait.For(
 			conditions.New(r).ResourceDeleted(netpol),
@@ -382,24 +418,13 @@ func WaitForEndpointsReady(ctx context.Context, t *testing.T, cfg *envconf.Confi
 }
 
 // CreateGatewayConfigMap creates a ConfigMap with gateway integration settings.
-// It copies all entries from configData except "gateway-class", which is not a
-// ConfigMap key but a provider registration detail.
 func CreateGatewayConfigMap(ctx context.Context, t *testing.T, cfg *envconf.Config,
 	name, namespace string, configData map[string]string) {
 	t.Helper()
-	data := make(map[string]string, len(configData))
-	for k, v := range configData {
-		if k == "gateway-class" {
-			continue
-		}
-		data[k] = v
-	}
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-		Data: data,
+		Name:      name,
+		Namespace: namespace,
+		Data:      configData,
 	}
 	if err := cfg.Client().Resources().Create(ctx, cm); err != nil {
 		t.Fatalf("failed to create gateway ConfigMap: %v", err)
@@ -407,69 +432,92 @@ func CreateGatewayConfigMap(ctx context.Context, t *testing.T, cfg *envconf.Conf
 	t.Logf("created gateway ConfigMap %s/%s", namespace, name)
 }
 
-const defaultListenerName = "http"
-
-// EnsureGateway creates a GatewayClass, namespace, and Gateway resource if they don't
-// already exist. The Gateway allows routes from all namespaces so that HTTPRoutes
-// created in per-test namespaces are accepted by the gateway controller.
-// It returns the listener name of the actual Gateway on the cluster so that
-// callers can align their section-name config with the deployed Gateway.
-func EnsureGateway(ctx context.Context, t *testing.T, cfg *envconf.Config,
-	name, namespace, gatewayClassName string) string {
+// UpdateGatewayConfigMap updates an existing gateway ConfigMap's data using
+// a read-modify-write loop with automatic retry on conflict.
+func UpdateGatewayConfigMap(ctx context.Context, t *testing.T, cfg *envconf.Config,
+	name, namespace string, data map[string]string) {
 	t.Helper()
 	r := cfg.Client().Resources()
+	cm := &corev1.ConfigMap{
+		Name:      name,
+		Namespace: namespace,
+	}
+	UpdateWithRetry(ctx, t, r, cm, func(c *corev1.ConfigMap) {
+		c.Data = data
+	})
+	t.Logf("updated gateway ConfigMap %s/%s", namespace, name)
+}
 
-	gc := &gatewayv1.GatewayClass{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: gatewayClassName,
-		},
-		Spec: gatewayv1.GatewayClassSpec{
-			ControllerName: "gateway.envoyproxy.io/gatewayclass-controller",
-		},
-	}
-	if err := r.Create(ctx, gc); err != nil && !apierrors.IsAlreadyExists(err) {
-		t.Fatalf("failed to create GatewayClass %s: %v", gatewayClassName, err)
-	}
+const defaultListenerName = "http"
 
-	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}
-	if err := r.Create(ctx, ns); err != nil && !apierrors.IsAlreadyExists(err) {
-		t.Fatalf("failed to create namespace %s: %v", namespace, err)
+// WaitForGatewayAddress polls until the Gateway has a LoadBalancer address,
+// using the same address-type preference as the controller.
+func WaitForGatewayAddress(ctx context.Context, t *testing.T, r *resources.Resources, name, namespace string) string {
+	t.Helper()
+	deadline := time.Now().Add(120 * time.Second)
+	for {
+		addr, err := gwproviders.GatewayAddress(ctx, r.GetControllerRuntimeClient(), name, namespace)
+		if err != nil {
+			t.Fatalf("failed to read Gateway %s/%s: %v", namespace, name, err)
+		}
+		if addr != "" {
+			// Cloud providers (e.g. AWS ELB) assign hostname-based
+			// LoadBalancer addresses that may take time to propagate
+			// in DNS. Wait for resolution before returning.
+			if net.ParseIP(addr) == nil {
+				dnsTimeout := 15 * time.Minute
+				if v := os.Getenv("E2E_DNS_TIMEOUT"); v != "" {
+					if d, err := time.ParseDuration(v); err == nil {
+						dnsTimeout = d
+					}
+				}
+				dnsDeadline := time.Now().Add(dnsTimeout)
+				t.Logf("waiting for DNS resolution of %s ...", addr)
+				for {
+					lookupCtx, lookupCancel := context.WithTimeout(ctx, 10*time.Second)
+					_, err := net.DefaultResolver.LookupHost(lookupCtx, addr)
+					lookupCancel()
+					if err == nil {
+						t.Logf("DNS resolved %s", addr)
+						break
+					}
+					if time.Now().After(dnsDeadline) {
+						t.Fatalf("timed out waiting for DNS resolution of gateway address %s", addr)
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("context cancelled while waiting for DNS resolution of %s", addr)
+					case <-time.After(5 * time.Second):
+					}
+				}
+			}
+			return addr
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for Gateway %s/%s to receive a LoadBalancer address", namespace, name)
+		}
+		time.Sleep(2 * time.Second)
 	}
+}
 
-	fromAll := gatewayv1.NamespacesFromAll
-	gw := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
-		Spec: gatewayv1.GatewaySpec{
-			GatewayClassName: gatewayv1.ObjectName(gatewayClassName),
-			Listeners: []gatewayv1.Listener{{
-				Name:     defaultListenerName,
-				Protocol: gatewayv1.HTTPProtocolType,
-				Port:     80,
-				AllowedRoutes: &gatewayv1.AllowedRoutes{
-					Namespaces: &gatewayv1.RouteNamespaces{
-						From: &fromAll,
-					},
-				},
-			}},
-		},
-	}
-	if err := r.Create(ctx, gw); err != nil && !apierrors.IsAlreadyExists(err) {
-		t.Fatalf("failed to create Gateway %s/%s: %v", namespace, name, err)
-	}
-
-	existing := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, name, namespace, existing); err != nil {
+// DiscoverGateway reads an existing Gateway and returns its first listener name
+// and gateway class name. The gateway is expected to have been created by
+// lifecycle hooks.
+func DiscoverGateway(ctx context.Context, t *testing.T, cfg *envconf.Config,
+	name, namespace string) (listenerName, gatewayClassName string) {
+	t.Helper()
+	r := cfg.Client().Resources()
+	gw := &gatewayv1.Gateway{}
+	if err := r.Get(ctx, name, namespace, gw); err != nil {
 		t.Fatalf("failed to read Gateway %s/%s: %v", namespace, name, err)
 	}
-	listenerName := defaultListenerName
-	if len(existing.Spec.Listeners) > 0 {
-		listenerName = string(existing.Spec.Listeners[0].Name)
+	gatewayClassName = string(gw.Spec.GatewayClassName)
+	listenerName = defaultListenerName
+	if len(gw.Spec.Listeners) > 0 {
+		listenerName = string(gw.Spec.Listeners[0].Name)
 	}
-	t.Logf("ensured Gateway %s/%s (class=%s, listener=%s)", namespace, name, gatewayClassName, listenerName)
-	return listenerName
+	t.Logf("discovered Gateway %s/%s (class=%s, listener=%s)", namespace, name, gatewayClassName, listenerName)
+	return listenerName, gatewayClassName
 }
 
 // WaitForBindingRegistered polls until the MCPGatewayBinding's Registered condition
@@ -538,4 +586,100 @@ func UpdateWithRetry[T k8s.Object](ctx context.Context, t *testing.T, r *resourc
 		t.Fatalf("failed to update %s/%s after retries: %v",
 			obj.GetNamespace(), obj.GetName(), err)
 	}
+}
+
+// DumpDiagnostics logs cluster state for debugging when a test fails.
+func DumpDiagnostics(ctx context.Context, t *testing.T, cfg *envconf.Config, ns string) {
+	t.Helper()
+	t.Log("=== DIAGNOSTICS DUMP (test failed) ===")
+	r := cfg.Client().Resources(ns)
+
+	var servers mcpv1.MCPServerList
+	if err := r.List(ctx, &servers); err == nil {
+		for _, s := range servers.Items {
+			t.Logf("MCPServer %s/%s generation=%d observedGeneration=%d",
+				s.Namespace, s.Name, s.Generation, s.Status.ObservedGeneration)
+			if s.Status.Address != nil {
+				t.Logf("  address: %s", s.Status.Address.URL)
+			}
+			for _, c := range s.Status.Conditions {
+				t.Logf("  condition %s=%s reason=%s message=%q",
+					c.Type, c.Status, c.Reason, c.Message)
+			}
+		}
+	}
+
+	var bindings mcpv1alpha1.MCPGatewayBindingList
+	if err := r.List(ctx, &bindings); err == nil {
+		for _, b := range bindings.Items {
+			t.Logf("MCPGatewayBinding %s/%s provider=%s mcpServerRef=%s",
+				b.Namespace, b.Name, b.Spec.Provider, b.Spec.MCPServerRef)
+			for _, c := range b.Status.Conditions {
+				t.Logf("  condition %s=%s reason=%s message=%q",
+					c.Type, c.Status, c.Reason, c.Message)
+			}
+		}
+	}
+
+	var httpRoutes gatewayv1.HTTPRouteList
+	if err := r.List(ctx, &httpRoutes); err == nil {
+		for _, hr := range httpRoutes.Items {
+			t.Logf("HTTPRoute %s/%s parentRefs=%d rules=%d",
+				hr.Namespace, hr.Name, len(hr.Spec.ParentRefs), len(hr.Spec.Rules))
+		}
+	}
+
+	var deployments appsv1.DeploymentList
+	if err := r.List(ctx, &deployments); err == nil {
+		for _, d := range deployments.Items {
+			desired := int32(1)
+			if d.Spec.Replicas != nil {
+				desired = *d.Spec.Replicas
+			}
+			t.Logf("Deployment %s replicas=%d/%d available=%d",
+				d.Name, d.Status.ReadyReplicas, desired, d.Status.AvailableReplicas)
+		}
+	}
+
+	var pods corev1.PodList
+	if err := r.List(ctx, &pods); err == nil {
+		for _, p := range pods.Items {
+			t.Logf("Pod %s phase=%s", p.Name, p.Status.Phase)
+			for _, cs := range p.Status.ContainerStatuses {
+				t.Logf("  container %s ready=%v restarts=%d", cs.Name, cs.Ready, cs.RestartCount)
+				if cs.State.Waiting != nil {
+					t.Logf("    waiting: %s - %s", cs.State.Waiting.Reason, cs.State.Waiting.Message)
+				}
+			}
+		}
+	}
+
+	var events corev1.EventList
+	if err := r.List(ctx, &events); err == nil {
+		for _, e := range events.Items {
+			t.Logf("Event %s %s/%s: %s - %s",
+				e.Type, e.InvolvedObject.Kind, e.InvolvedObject.Name,
+				e.Reason, e.Message)
+		}
+	}
+
+	t.Log("--- controller-manager logs ---")
+	opRef := MustDiscoverOperatorOnce(ctx, cfg, t)
+	controllerNs := opRef.Namespace
+	rCtrl := cfg.Client().Resources(controllerNs)
+	var ctrlPods corev1.PodList
+	if err := rCtrl.List(ctx, &ctrlPods); err == nil {
+		for _, p := range ctrlPods.Items {
+			if p.Status.Phase == corev1.PodRunning {
+				logs := PodLogs(ctx, t, cfg, p.Name, controllerNs)
+				lines := strings.Split(logs, "\n")
+				if len(lines) > 50 {
+					lines = lines[len(lines)-50:]
+				}
+				t.Logf("Pod %s (last %d lines):\n%s", p.Name, len(lines), strings.Join(lines, "\n"))
+			}
+		}
+	}
+
+	t.Log("=== END DIAGNOSTICS ===")
 }

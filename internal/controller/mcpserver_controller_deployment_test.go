@@ -38,7 +38,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 )
 
 var _ = Describe("MCPServer Controller - reconcileDeployment", func() {
@@ -57,14 +57,14 @@ var _ = Describe("MCPServer Controller - reconcileDeployment", func() {
 	})
 
 	AfterEach(func() {
-		resource := &mcpv1beta1.MCPServer{}
+		resource := &mcpv1.MCPServer{}
 		err := k8sClient.Get(ctx, typeNamespacedName, resource)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
 	})
 
 	It("should create a deployment when none exists", func() {
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 
 		reconciler := &MCPServerReconciler{
@@ -80,7 +80,7 @@ var _ = Describe("MCPServer Controller - reconcileDeployment", func() {
 	})
 
 	It("should persist image pull settings through reconciliation", func() {
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 		mcpServer.Spec.Source.ContainerImage.Ref = "docker.io/library/test-image:v1"
 		Expect(k8sClient.Update(ctx, mcpServer)).To(Succeed())
@@ -179,7 +179,7 @@ var _ = Describe("MCPServer Controller - reconcileDeployment", func() {
 	})
 
 	It("should return existing deployment without error on second call", func() {
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 
 		reconciler := &MCPServerReconciler{
@@ -314,17 +314,15 @@ var _ = Describe("MCPServer Controller - reconcileDeployment", func() {
 		mcpServer.UID = "fake-uid"
 
 		brokenDeployment := &appsv1.Deployment{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-empty-containers",
-				Namespace: "default",
-				OwnerReferences: []metav1.OwnerReference{
-					{
-						APIVersion: "mcp.x-k8s.io/v1beta1",
-						Kind:       "MCPServer",
-						Name:       "test-empty-containers",
-						UID:        "fake-uid",
-						Controller: new(true),
-					},
+			Name:      "test-empty-containers",
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "mcp.x-k8s.io/v1beta1",
+					Kind:       "MCPServer",
+					Name:       "test-empty-containers",
+					UID:        "fake-uid",
+					Controller: new(true),
 				},
 			},
 			Spec: appsv1.DeploymentSpec{
@@ -422,14 +420,14 @@ var _ = Describe("MCPServer Controller - Deployment Reconciliation Failures", fu
 	})
 
 	AfterEach(func() {
-		resource := &mcpv1beta1.MCPServer{}
+		resource := &mcpv1.MCPServer{}
 		err := k8sClient.Get(ctx, typeNamespacedName, resource)
 		if err == nil {
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
 		}
 	})
 
-	It("should update status with DeploymentUnavailable when deployment creation fails", func() {
+	It("should update status with WorkloadUnavailable when deployment creation fails", func() {
 		By("Creating interceptor that returns error on Deployment Create")
 		wrappedClient, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
 		Expect(err).NotTo(HaveOccurred())
@@ -456,8 +454,8 @@ var _ = Describe("MCPServer Controller - Deployment Reconciliation Failures", fu
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("simulated deployment creation failure"))
 
-		By("Verifying status is updated with DeploymentUnavailable")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		By("Verifying status is updated with WorkloadUnavailable")
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 
 		acceptedCondition := meta.FindStatusCondition(mcpServer.Status.Conditions, "Accepted")
@@ -468,12 +466,12 @@ var _ = Describe("MCPServer Controller - Deployment Reconciliation Failures", fu
 		availableCondition := meta.FindStatusCondition(mcpServer.Status.Conditions, "Available")
 		Expect(availableCondition).NotTo(BeNil())
 		Expect(availableCondition.Status).To(Equal(metav1.ConditionFalse))
-		Expect(availableCondition.Reason).To(Equal(ReasonDeploymentUnavailable))
+		Expect(availableCondition.Reason).To(Equal(ReasonWorkloadUnavailable))
 		Expect(availableCondition.Message).To(ContainSubstring("Failed to reconcile Deployment"))
 		Expect(availableCondition.Message).To(ContainSubstring("simulated deployment creation failure"))
 	})
 
-	It("should update status with DeploymentUnavailable when deployment update fails", func() {
+	It("should update status with WorkloadUnavailable when deployment update fails", func() {
 		By("Initial reconcile to create resources")
 		initialReconciler := &MCPServerReconciler{
 			Client:    k8sClient,
@@ -512,7 +510,7 @@ var _ = Describe("MCPServer Controller - Deployment Reconciliation Failures", fu
 		}
 
 		By("Updating MCPServer spec to trigger deployment reconciliation")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 		mcpServer.Spec.Config.Env = []corev1.EnvVar{{Name: "TEST_VAR", Value: "test_value"}}
 		Expect(k8sClient.Update(ctx, mcpServer)).To(Succeed())
@@ -524,7 +522,7 @@ var _ = Describe("MCPServer Controller - Deployment Reconciliation Failures", fu
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("simulated deployment update failure"))
 
-		By("Verifying status is updated with DeploymentUnavailable")
+		By("Verifying status is updated with WorkloadUnavailable")
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 
 		acceptedCondition := meta.FindStatusCondition(mcpServer.Status.Conditions, "Accepted")
@@ -535,7 +533,7 @@ var _ = Describe("MCPServer Controller - Deployment Reconciliation Failures", fu
 		availableCondition := meta.FindStatusCondition(mcpServer.Status.Conditions, "Available")
 		Expect(availableCondition).NotTo(BeNil())
 		Expect(availableCondition.Status).To(Equal(metav1.ConditionFalse))
-		Expect(availableCondition.Reason).To(Equal(ReasonDeploymentUnavailable))
+		Expect(availableCondition.Reason).To(Equal(ReasonWorkloadUnavailable))
 		Expect(availableCondition.Message).To(ContainSubstring("Failed to reconcile Deployment"))
 		Expect(availableCondition.Message).To(ContainSubstring("simulated deployment update failure"))
 	})
@@ -553,15 +551,13 @@ var _ = Describe("MCPServer Controller - Transient Validation Errors", func() {
 
 	BeforeEach(func() {
 		resource := newTestMCPServer(resourceName)
-		resource.Spec.Config.Storage = []mcpv1beta1.StorageMount{
+		resource.Spec.Config.Storage = []mcpv1.StorageMount{
 			{
 				Path: "/data",
-				Source: mcpv1beta1.StorageSource{
-					Type: mcpv1beta1.StorageTypeConfigMap,
+				Source: mcpv1.StorageSource{
+					Type: mcpv1.StorageTypeConfigMap,
 					ConfigMap: &corev1.ConfigMapVolumeSource{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "test-config",
-						},
+						Name: "test-config",
 					},
 				},
 			},
@@ -570,7 +566,7 @@ var _ = Describe("MCPServer Controller - Transient Validation Errors", func() {
 	})
 
 	AfterEach(func() {
-		resource := &mcpv1beta1.MCPServer{}
+		resource := &mcpv1.MCPServer{}
 		err := k8sClient.Get(ctx, typeNamespacedName, resource)
 		if err == nil {
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
@@ -612,7 +608,7 @@ var _ = Describe("MCPServer Controller - Transient Validation Errors", func() {
 		Expect(err.Error()).To(ContainSubstring("transient error validating ConfigMap"))
 
 		By("Verifying status conditions are NOT updated")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 
 		// Status should have no conditions set - the transient path preserves
@@ -630,11 +626,9 @@ var _ = Describe("MCPServer Controller - Transient Validation Errors", func() {
 	It("should preserve existing status conditions on transient error after prior successful reconcile", func() {
 		By("First reconcile succeeds with ConfigMap present")
 		configMap := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-config",
-				Namespace: "default",
-			},
-			Data: map[string]string{"key": "value"},
+			Name:      "test-config",
+			Namespace: "default",
+			Data:      map[string]string{"key": "value"},
 		}
 		Expect(k8sClient.Create(ctx, configMap)).To(Succeed())
 
@@ -649,7 +643,7 @@ var _ = Describe("MCPServer Controller - Transient Validation Errors", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		By("Verifying Accepted=True was set")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 		acceptedCondition := meta.FindStatusCondition(mcpServer.Status.Conditions, "Accepted")
 		Expect(acceptedCondition).NotTo(BeNil())
@@ -726,7 +720,7 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 	})
 
 	AfterEach(func() {
-		res := &mcpv1beta1.MCPServer{}
+		res := &mcpv1.MCPServer{}
 		err := k8sClient.Get(ctx, typeNamespacedName, res)
 		if err == nil {
 			Expect(k8sClient.Delete(ctx, res)).To(Succeed())
@@ -782,7 +776,7 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 		Expect(deployment.Spec.Template.Spec.Containers[0].Resources.Requests).To(HaveKeyWithValue(corev1.ResourceCPU, resource.MustParse("100m")))
 
 		By("Updating resources")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 		mcpServer.Spec.Runtime.Resources = &corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
@@ -835,7 +829,7 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 		Expect(deployment.Spec.Template.Spec.Containers[0].Resources.Requests).To(HaveKeyWithValue(corev1.ResourceCPU, resource.MustParse("100m")))
 
 		By("Removing resources")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 		mcpServer.Spec.Runtime.Resources = nil
 		Expect(k8sClient.Update(ctx, mcpServer)).To(Succeed())
@@ -864,8 +858,8 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 		// Resources is nil by default from newTestMCPServer
 		Expect(k8sClient.Create(ctx, mcpServer)).To(Succeed())
 		defer func() {
-			_ = k8sClient.Delete(ctx, &mcpv1beta1.MCPServer{
-				ObjectMeta: metav1.ObjectMeta{Name: defaultResName, Namespace: "default"},
+			_ = k8sClient.Delete(ctx, &mcpv1.MCPServer{
+				Name: defaultResName, Namespace: "default",
 			})
 		}()
 
@@ -906,7 +900,7 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-only-requests", Namespace: "default"},
+			Name: "test-only-requests", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -944,7 +938,7 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-only-limits", Namespace: "default"},
+			Name: "test-only-limits", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -984,7 +978,7 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-only-cpu", Namespace: "default"},
+			Name: "test-only-cpu", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -1025,7 +1019,7 @@ var _ = Describe("MCPServer Controller - Resource Requirements", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-only-memory", Namespace: "default"},
+			Name: "test-only-memory", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -1054,22 +1048,18 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 
 	BeforeEach(func() {
 		mcpServer := newTestMCPServer(resourceName)
-		mcpServer.Spec.Runtime.Health = mcpv1beta1.HealthConfig{
+		mcpServer.Spec.Runtime.Health = mcpv1.HealthConfig{
 			LivenessProbe: &corev1.Probe{
-				ProbeHandler: corev1.ProbeHandler{
-					HTTPGet: &corev1.HTTPGetAction{
-						Path: "/health",
-						Port: intstr.FromInt(8080),
-					},
+				HTTPGet: &corev1.HTTPGetAction{
+					Path: "/health",
+					Port: intstr.FromInt(8080),
 				},
 				InitialDelaySeconds: 10,
 				PeriodSeconds:       30,
 			},
 			ReadinessProbe: &corev1.Probe{
-				ProbeHandler: corev1.ProbeHandler{
-					TCPSocket: &corev1.TCPSocketAction{
-						Port: intstr.FromInt(8080),
-					},
+				TCPSocket: &corev1.TCPSocketAction{
+					Port: intstr.FromInt(8080),
 				},
 				InitialDelaySeconds: 5,
 				PeriodSeconds:       10,
@@ -1079,7 +1069,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 	})
 
 	AfterEach(func() {
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		err := k8sClient.Get(ctx, typeNamespacedName, mcpServer)
 		if err == nil {
 			Expect(k8sClient.Delete(ctx, mcpServer)).To(Succeed())
@@ -1144,24 +1134,20 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 		Expect(deployment.Spec.Template.Spec.Containers[0].LivenessProbe.InitialDelaySeconds).To(Equal(int32(10)))
 
 		By("Updating probes")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 		mcpServer.Spec.Runtime.Health.LivenessProbe = &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{
-					Path: "/healthz",
-					Port: intstr.FromInt(8080),
-				},
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: "/healthz",
+				Port: intstr.FromInt(8080),
 			},
 			InitialDelaySeconds: 15,
 			PeriodSeconds:       60,
 		}
 		mcpServer.Spec.Runtime.Health.ReadinessProbe = &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{
-					Path: "/ready",
-					Port: intstr.FromInt(8080),
-				},
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: "/ready",
+				Port: intstr.FromInt(8080),
 			},
 			InitialDelaySeconds: 3,
 			PeriodSeconds:       5,
@@ -1214,7 +1200,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 		Expect(deployment.Spec.Template.Spec.Containers[0].LivenessProbe).NotTo(BeNil())
 
 		By("Removing probes")
-		mcpServer := &mcpv1beta1.MCPServer{}
+		mcpServer := &mcpv1.MCPServer{}
 		Expect(k8sClient.Get(ctx, typeNamespacedName, mcpServer)).To(Succeed())
 		mcpServer.Spec.Runtime.Health.LivenessProbe = nil
 		mcpServer.Spec.Runtime.Health.ReadinessProbe = nil
@@ -1241,11 +1227,9 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 	It("should handle only liveness probe (no readiness)", func() {
 		mcpServer := newTestMCPServer("test-only-liveness")
 		mcpServer.Spec.Runtime.Health.LivenessProbe = &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{
-					Path: "/health",
-					Port: intstr.FromInt(8080),
-				},
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: "/health",
+				Port: intstr.FromInt(8080),
 			},
 			InitialDelaySeconds: 10,
 		}
@@ -1264,7 +1248,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-only-liveness", Namespace: "default"},
+			Name: "test-only-liveness", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -1285,10 +1269,8 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 	It("should handle only readiness probe (no liveness)", func() {
 		mcpServer := newTestMCPServer("test-only-readiness")
 		mcpServer.Spec.Runtime.Health.ReadinessProbe = &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				TCPSocket: &corev1.TCPSocketAction{
-					Port: intstr.FromInt(8080),
-				},
+			TCPSocket: &corev1.TCPSocketAction{
+				Port: intstr.FromInt(8080),
 			},
 			InitialDelaySeconds: 5,
 		}
@@ -1307,7 +1289,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-only-readiness", Namespace: "default"},
+			Name: "test-only-readiness", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -1339,7 +1321,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-default-probe", Namespace: "default"},
+			Name: "test-default-probe", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -1376,7 +1358,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-default-probe-custom-port", Namespace: "default"},
+			Name: "test-default-probe-custom-port", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -1407,9 +1389,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 
 	It("should fill zero-valued timing fields on user-provided probes", func() {
 		probe := withProbeDefaults(&corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt(8080)},
-			},
+			HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt(8080)},
 		})
 		Expect(probe.FailureThreshold).NotTo(BeZero())
 		Expect(probe.PeriodSeconds).NotTo(BeZero())
@@ -1420,9 +1400,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 
 	It("should preserve user-set timing fields on probes", func() {
 		probe := withProbeDefaults(&corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(8080)},
-			},
+			TCPSocket:           &corev1.TCPSocketAction{Port: intstr.FromInt(8080)},
 			PeriodSeconds:       30,
 			FailureThreshold:    5,
 			InitialDelaySeconds: 10,
@@ -1444,10 +1422,8 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 	It("should not inject default readiness probe when custom readiness probe is specified", func() {
 		mcpServer := newTestMCPServer("test-custom-overrides-default")
 		mcpServer.Spec.Runtime.Health.ReadinessProbe = &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{
-				TCPSocket: &corev1.TCPSocketAction{
-					Port: intstr.FromInt(3000),
-				},
+			TCPSocket: &corev1.TCPSocketAction{
+				Port: intstr.FromInt(3000),
 			},
 			InitialDelaySeconds: 15,
 			PeriodSeconds:       20,
@@ -1467,7 +1443,7 @@ var _ = Describe("MCPServer Controller - Health Probes", func() {
 		}
 
 		_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "test-custom-overrides-default", Namespace: "default"},
+			Name: "test-custom-overrides-default", Namespace: "default",
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -1672,7 +1648,7 @@ var _ = Describe("MCPServer Controller - Deployment Reconcile Events", func() {
 	})
 
 	AfterEach(func() {
-		resource := &mcpv1beta1.MCPServer{}
+		resource := &mcpv1.MCPServer{}
 		err := k8sClient.Get(ctx, typeNamespacedName, resource)
 		if err == nil {
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
@@ -1703,7 +1679,7 @@ var _ = Describe("MCPServer Controller - Deployment Reconcile Events", func() {
 		var deploymentFailedEvent string
 		Eventually(func(g Gomega) {
 			for _, ev := range drainEvents(fr.Events) {
-				if strings.Contains(ev, corev1.EventTypeWarning) && strings.Contains(ev, ReasonDeploymentUnavailable) {
+				if strings.Contains(ev, corev1.EventTypeWarning) && strings.Contains(ev, ReasonWorkloadUnavailable) {
 					deploymentFailedEvent = ev
 					break
 				}
@@ -1737,7 +1713,7 @@ var _ = Describe("MCPServer Controller - Deployment Reconcile Events", func() {
 		var secondDeploymentFailedEvent string
 		Eventually(func(g Gomega) {
 			for _, ev := range drainEvents(fr.Events) {
-				if strings.Contains(ev, corev1.EventTypeWarning) && strings.Contains(ev, ReasonDeploymentUnavailable) {
+				if strings.Contains(ev, corev1.EventTypeWarning) && strings.Contains(ev, ReasonWorkloadUnavailable) {
 					secondDeploymentFailedEvent = ev
 					break
 				}

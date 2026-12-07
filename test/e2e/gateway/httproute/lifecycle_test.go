@@ -1,3 +1,5 @@
+//go:build e2e
+
 /*
 Copyright 2026 The Kubernetes Authors
 
@@ -14,14 +16,20 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package v1beta1
+package httproute
 
 import (
-	ctrl "sigs.k8s.io/controller-runtime"
+	f "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework/labels/scope"
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework/labels/speed"
 )
 
-// SetupWebhookWithManager registers the conversion webhook with the manager.
-func (r *MCPServer) SetupWebhookWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewWebhookManagedBy(mgr, r).
-		Complete()
+func init() {
+	f.RegisterPackage("httproute", f.PackageRegistration{
+		Labels: map[string][]string{
+			scope.Label: {scope.HTTPRoute},
+			speed.Label: {speed.Slow},
+		},
+	})
+	f.RegisterPackageLifecycle(f.DefaultTier, "httproute", &envoyGatewayLifecycle{})
 }

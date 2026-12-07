@@ -19,6 +19,7 @@ limitations under the License.
 package v1beta1
 
 import (
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +27,39 @@ import (
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
+
+// WorkloadKind defines the type of workload resource for BYO workloads.
+// +kubebuilder:validation:Enum=Deployment;DaemonSet;StatefulSet
+type WorkloadKind string
+
+const (
+	// WorkloadKindDeployment indicates a Deployment workload.
+	WorkloadKindDeployment WorkloadKind = "Deployment"
+	// WorkloadKindDaemonSet indicates a DaemonSet workload.
+	WorkloadKindDaemonSet WorkloadKind = "DaemonSet"
+	// WorkloadKindStatefulSet indicates a StatefulSet workload.
+	WorkloadKindStatefulSet WorkloadKind = "StatefulSet"
+)
+
+// WorkloadReference references an external workload resource in the same namespace.
+type WorkloadReference struct {
+	// Name of the workload resource.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Kind of the workload resource.
+	// +kubebuilder:validation:Required
+	Kind WorkloadKind `json:"kind"`
+}
+
+// ServiceReference references an external Service in the same namespace.
+type ServiceReference struct {
+	// Name of the Service resource.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+}
 
 // SourceType defines the type of source for the MCP server.
 // +kubebuilder:validation:Enum=ContainerImage
@@ -179,11 +213,14 @@ type StorageMount struct {
 
 // ServerConfig defines how the MCP server should be configured when it runs.
 type ServerConfig struct {
-	// Port is a required field that specifies the port number on which the MCP server listens for connections.
+	// Port specifies the port number on which the MCP server listens for connections.
 	// Must be between 1 and 65535.
-	// This should match the port that the MCP server container exposes and will be used for
-	// configuring the Kubernetes Service.
-	// +kubebuilder:validation:Required
+	// For operator-managed workloads, this is the container port; a referenced
+	// Service may expose a different port, which is resolved from that Service.
+	// Required for operator-managed workloads or when serviceRef is not set.
+	// When both workloadRef and serviceRef are set and port is omitted,
+	// the port is resolved from the referenced Service.
+	// +optional
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	Port int32 `json:"port,omitempty"`
@@ -304,6 +341,18 @@ type HealthConfig struct {
 // See individual field documentation for specific defaults.
 // +kubebuilder:validation:MinProperties=1
 type RuntimeConfig struct {
+	// Strategy controls rollout of the operator-managed Deployment.
+	// When omitted or removed, defaults to RollingUpdate with maxSurge and
+	// maxUnavailable both set to 25%. This does not provide session-aware draining.
+	// With workloadRef, configure the strategy on the referenced workload instead.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type in ['', 'RollingUpdate', 'Recreate']",message="strategy.type must be RollingUpdate or Recreate"
+	// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Recreate' || !has(self.rollingUpdate)",message="rollingUpdate must not be set for Recreate"
+	// +kubebuilder:validation:XValidation:rule="!has(self.rollingUpdate) || !has(self.rollingUpdate.maxSurge) || (type(self.rollingUpdate.maxSurge) == int ? self.rollingUpdate.maxSurge >= 0 : self.rollingUpdate.maxSurge.matches('^[0-9]+%$'))",message="maxSurge must be a non-negative integer or percentage"
+	// +kubebuilder:validation:XValidation:rule="!has(self.rollingUpdate) || !has(self.rollingUpdate.maxUnavailable) || (type(self.rollingUpdate.maxUnavailable) == int ? self.rollingUpdate.maxUnavailable >= 0 : self.rollingUpdate.maxUnavailable.matches('^(100|[0-9]{1,2})%$'))",message="maxUnavailable must be a non-negative integer or percentage between 0% and 100%"
+	// +kubebuilder:validation:XValidation:rule="!has(self.rollingUpdate) || !has(self.rollingUpdate.maxSurge) || !has(self.rollingUpdate.maxUnavailable) || (type(self.rollingUpdate.maxSurge) == int ? self.rollingUpdate.maxSurge != 0 : !self.rollingUpdate.maxSurge.matches('^0+%$')) || (type(self.rollingUpdate.maxUnavailable) == int ? self.rollingUpdate.maxUnavailable != 0 : !self.rollingUpdate.maxUnavailable.matches('^0+%$'))",message="maxSurge and maxUnavailable must not both be zero"
+	Strategy *appsv1.DeploymentStrategy `json:"strategy,omitempty"`
+
 	// Replicas is the number of MCP server pod replicas to run.
 	// Defaults to 1 if not specified.
 	// Set to 0 to scale down the deployment.
@@ -350,7 +399,16 @@ type NetworkConfig struct {
 	// IngressFrom restricts which sources can reach the MCP server port.
 	// Uses standard Kubernetes NetworkPolicyPeer selectors (podSelector,
 	// namespaceSelector, ipBlock).
-	// When empty, any pod in the cluster can reach the MCP server (default).
+	// When empty, the source is governed by the operator's default NetworkPolicy
+	// posture: under the "open" posture (the default) any pod in the cluster can
+	// reach the MCP server, while under the "restricted" posture the
+	// operator-generated policy denies ingress by default. That deny only takes
+	// effect where a NetworkPolicy-enforcing network plugin is installed, and it is
+	// unioned with any other NetworkPolicy selecting the same pod, so another policy
+	// may still admit traffic. Under "restricted" this field must include peers
+	// matching the operator pods and each required gateway source; otherwise, where
+	// the policy is enforced, the operator handshake cannot reach the server, so it
+	// never becomes Verified and its address is not published.
 	// +optional
 	IngressFrom []networkingv1.NetworkPolicyPeer `json:"ingressFrom,omitempty"`
 
@@ -383,6 +441,23 @@ type NetworkConfig struct {
 }
 
 // MCPServerSpec defines the desired state of MCPServer.
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.source)",message="source must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="has(self.workloadRef) || has(self.source)",message="either source or workloadRef must be set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.config) || !has(self.config.storage)",message="config.storage must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.config) || !has(self.config.env)",message="config.env must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.config) || !has(self.config.envFrom)",message="config.envFrom must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.config) || !has(self.config.arguments)",message="config.arguments must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.runtime) || !has(self.runtime.replicas)",message="runtime.replicas must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.runtime) || !has(self.runtime.strategy)",message="runtime.strategy must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.runtime) || !has(self.runtime.resources)",message="runtime.resources must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.runtime) || !has(self.runtime.security)",message="runtime.security must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.runtime) || !has(self.runtime.health)",message="runtime.health must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.workloadRef) || !has(self.network)",message="network must not be set when workloadRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.serviceRef) || !has(self.mcp) || !has(self.mcp.stateless)",message="mcp.stateless must not be set when serviceRef is set"
+// +kubebuilder:validation:XValidation:rule="(has(self.workloadRef) && has(self.serviceRef)) || (has(self.config) && has(self.config.port))",message="config.port is required for operator-managed workloads or when serviceRef is not set"
+// +kubebuilder:validation:XValidation:rule="!(has(self.workloadRef) && has(self.serviceRef)) || !has(self.extraLabels)",message="extraLabels must not be set when both workloadRef and serviceRef are set"
+// +kubebuilder:validation:XValidation:rule="!(has(self.workloadRef) && has(self.serviceRef)) || !has(self.extraAnnotations)",message="extraAnnotations must not be set when both workloadRef and serviceRef are set"
+// +kubebuilder:validation:XValidation:rule="has(self.workloadRef) == has(oldSelf.workloadRef)",message="workloadRef cannot be added or removed after creation"
 type MCPServerSpec struct {
 	// ExtraLabels are applied to the Deployment metadata, PodTemplate metadata, and Service metadata.
 	// The operator-managed keys "app" and "mcp-server" cannot be overridden.
@@ -391,16 +466,33 @@ type MCPServerSpec struct {
 	// ExtraAnnotations are applied to the Deployment metadata, PodTemplate metadata, and Service metadata.
 	// +optional
 	ExtraAnnotations map[string]string `json:"extraAnnotations,omitempty"`
-	// Source is a required field that defines where the MCP server should be sourced from.
+
+	// WorkloadRef references an external Deployment, DaemonSet, or StatefulSet
+	// in the same namespace. When set, the operator monitors the referenced
+	// workload read-only and never creates its own Deployment.
+	// Mutually exclusive with source and operator-managed workload fields.
+	// Cannot be added or removed after creation; create a new MCPServer to switch
+	// between managed and BYO workloads. The referenced name and kind may change.
+	// +optional
+	WorkloadRef *WorkloadReference `json:"workloadRef,omitempty"`
+
+	// ServiceRef references an external Service in the same namespace.
+	// When set, the operator skips Service creation and uses the referenced
+	// Service for the MCP endpoint URL.
+	// +optional
+	ServiceRef *ServiceReference `json:"serviceRef,omitempty"`
+
+	// Source defines where the MCP server should be sourced from.
 	// Currently supports container images, with potential for additional source types in the future.
-	// This configuration determines how the MCP server will be deployed and run.
-	// +kubebuilder:validation:Required
+	// Required when workloadRef is not set.
+	// +optional
 	Source Source `json:"source,omitzero"`
 
-	// Config is a required field that defines how the MCP server should be configured when it runs.
+	// Config defines how the MCP server should be configured when it runs.
 	// This includes runtime settings such as the server port, command-line arguments,
 	// environment variables, and storage mounts.
-	// +kubebuilder:validation:Required
+	// May be omitted in BYO mode when workloadRef and serviceRef are set.
+	// +optional
 	Config ServerConfig `json:"config,omitzero"`
 
 	// Runtime defines runtime management configuration.
@@ -506,7 +598,7 @@ type MCPConfig struct {
 type MCPServerAddress struct {
 	// URL is the address of the MCP server.
 	// When no gateway is configured, this is the cluster-internal service address
-	// (e.g. <scheme>://<servicename>.<namespace>.svc.cluster.local:<port>/<path>).
+	// (e.g. <scheme>://<servicename>.<namespace>.svc.<cluster-domain>:<port>/<path>).
 	// The scheme is "https" when TLS is enabled, "http" otherwise.
 	// When a gateway provider is active, this is the external gateway address.
 	// +optional
@@ -573,9 +665,22 @@ type MCPServerStatus struct {
 	// +optional
 	DeploymentName string `json:"deploymentName,omitempty"`
 
-	// ServiceName is the name of the Service created for this MCPServer.
+	// ServiceName is the name of the Service backing this MCPServer.
+	// For operator-managed mode this is the created Service; for BYO this
+	// is the serviceRef name, or the MCPServer name when serviceRef is unset.
 	// +optional
 	ServiceName string `json:"serviceName,omitempty"`
+
+	// WorkloadName identifies the workload backing this MCPServer.
+	// For BYO: "{Kind}/{Name}" (e.g. "DaemonSet/my-ds").
+	// Empty for operator-managed workloads (use DeploymentName instead).
+	// +optional
+	WorkloadName string `json:"workloadName,omitempty"`
+
+	// WorkloadSummary is a human-readable summary for the print column.
+	// For BYO: "BYO:{Kind}/{Name}". For operator-managed: the container image ref.
+	// +optional
+	WorkloadSummary string `json:"workloadSummary,omitempty"`
 
 	// GatewayBinding contains the status of the MCPGatewayBinding created for
 	// this MCPServer, when spec.gateway is configured.
@@ -586,17 +691,27 @@ type MCPServerStatus struct {
 	// +optional
 	Address *MCPServerAddress `json:"address,omitempty"`
 
+	// VerifiedEndpointURL is the internal Service URL for which Verified=True
+	// was established. Unlike Address, it is not replaced by a gateway URL.
+	// A changed or missing value requires endpoint verification again.
+	// +optional
+	VerifiedEndpointURL string `json:"verifiedEndpointURL,omitempty"`
+
 	// ServerInfo contains identity and capability information reported by the
 	// MCP server during the protocol handshake (initialize or server/discover).
 	// This field is populated only after a successful handshake.
 	// +optional
 	ServerInfo *MCPServerInfo `json:"serverInfo,omitempty"`
 
-	// Replicas is the total number of desired pods targeted by the owned Deployment.
+	// Replicas is the total number of desired instances for this MCPServer.
+	// For operator-managed mode this reflects the owned Deployment; for BYO
+	// this reflects the referenced workload (Deployment, DaemonSet, or StatefulSet).
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// ReadyReplicas is the number of pods targeted by the owned Deployment with a Ready condition.
+	// ReadyReplicas is the number of healthy instances for this MCPServer.
+	// For operator-managed mode this reflects the owned Deployment; for BYO
+	// this reflects the referenced workload.
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
 
@@ -636,22 +751,23 @@ type GatewayBindingStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:ac:generate=true
-// +kubebuilder:storageversion
 // +kubebuilder:resource:scope=Namespaced
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Accepted",type=string,JSONPath=`.status.conditions[?(@.type=="Accepted")].status`
 // +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
 // +kubebuilder:printcolumn:name="Verified",type=string,JSONPath=`.status.conditions[?(@.type=="Verified")].status`
-// +kubebuilder:printcolumn:name="Image",type=string,JSONPath=`.spec.source.containerImage.ref`
+// +kubebuilder:printcolumn:name="Workload",type=string,JSONPath=`.status.workloadSummary`
 // +kubebuilder:printcolumn:name="Port",type=integer,JSONPath=`.spec.config.port`
 // +kubebuilder:printcolumn:name="Address",type=string,JSONPath=`.status.address.url`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // MCPServer runs a Model Context Protocol (MCP) server in Kubernetes.
 //
-// MCPServer creates and manages a Deployment, Service, and NetworkPolicy to run an MCP server from a
-// container image. The MCP server exposes tools, resources, and prompts that AI applications
-// can use via the Model Context Protocol.
+// By default, MCPServer creates and manages a Deployment, Service, and NetworkPolicy
+// to run an MCP server from a container image. WorkloadRef and ServiceRef can
+// instead reference existing resources managed outside the operator. The MCP
+// server exposes tools, resources, and prompts that AI applications can use via
+// the Model Context Protocol.
 //
 // Example:
 //
@@ -667,11 +783,12 @@ type GatewayBindingStatus struct {
 //	  config:
 //	    port: 8080
 //
-// The controller manages Deployment, Service, and NetworkPolicy resources with the same name as the MCPServer,
+// In managed mode, the controller manages Deployment, Service, and NetworkPolicy resources with the same name as the MCPServer,
 // using ownerReferences to establish ownership. The controller will reject updates to resources
 // owned by other controllers or resources with no controller owner (to prevent silent overwrites
 // of manually-created resources), but will adopt orphaned resources from a deleted MCPServer
-// with the same name to enable seamless recreation.
+// with the same name to enable seamless recreation. Referenced workloads and
+// Services remain under their existing management and are not adopted or deleted.
 type MCPServer struct {
 	metav1.TypeMeta `json:",inline"`
 

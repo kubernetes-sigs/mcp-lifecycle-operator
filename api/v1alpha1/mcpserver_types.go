@@ -20,6 +20,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -305,6 +306,17 @@ type HealthConfig struct {
 // See individual field documentation for specific defaults.
 // +kubebuilder:validation:MinProperties=1
 type RuntimeConfig struct {
+	// Strategy controls rollout of the operator-managed Deployment.
+	// When omitted or removed, defaults to RollingUpdate with maxSurge and
+	// maxUnavailable both set to 25%. This does not provide session-aware draining.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type in ['', 'RollingUpdate', 'Recreate']",message="strategy.type must be RollingUpdate or Recreate"
+	// +kubebuilder:validation:XValidation:rule="!has(self.type) || self.type != 'Recreate' || !has(self.rollingUpdate)",message="rollingUpdate must not be set for Recreate"
+	// +kubebuilder:validation:XValidation:rule="!has(self.rollingUpdate) || !has(self.rollingUpdate.maxSurge) || (type(self.rollingUpdate.maxSurge) == int ? self.rollingUpdate.maxSurge >= 0 : self.rollingUpdate.maxSurge.matches('^[0-9]+%$'))",message="maxSurge must be a non-negative integer or percentage"
+	// +kubebuilder:validation:XValidation:rule="!has(self.rollingUpdate) || !has(self.rollingUpdate.maxUnavailable) || (type(self.rollingUpdate.maxUnavailable) == int ? self.rollingUpdate.maxUnavailable >= 0 : self.rollingUpdate.maxUnavailable.matches('^(100|[0-9]{1,2})%$'))",message="maxUnavailable must be a non-negative integer or percentage between 0% and 100%"
+	// +kubebuilder:validation:XValidation:rule="!has(self.rollingUpdate) || !has(self.rollingUpdate.maxSurge) || !has(self.rollingUpdate.maxUnavailable) || (type(self.rollingUpdate.maxSurge) == int ? self.rollingUpdate.maxSurge != 0 : !self.rollingUpdate.maxSurge.matches('^0+%$')) || (type(self.rollingUpdate.maxUnavailable) == int ? self.rollingUpdate.maxUnavailable != 0 : !self.rollingUpdate.maxUnavailable.matches('^0+%$'))",message="maxSurge and maxUnavailable must not both be zero"
+	Strategy *appsv1.DeploymentStrategy `json:"strategy,omitempty"`
+
 	// Replicas is the number of MCP server pod replicas to run.
 	// Defaults to 1 if not specified.
 	// Set to 0 to scale down the deployment.
@@ -351,7 +363,16 @@ type NetworkConfig struct {
 	// IngressFrom restricts which sources can reach the MCP server port.
 	// Uses standard Kubernetes NetworkPolicyPeer selectors (podSelector,
 	// namespaceSelector, ipBlock).
-	// When empty, any pod in the cluster can reach the MCP server (default).
+	// When empty, the source is governed by the operator's default NetworkPolicy
+	// posture: under the "open" posture (the default) any pod in the cluster can
+	// reach the MCP server, while under the "restricted" posture the
+	// operator-generated policy denies ingress by default. That deny only takes
+	// effect where a NetworkPolicy-enforcing network plugin is installed, and it is
+	// unioned with any other NetworkPolicy selecting the same pod, so another policy
+	// may still admit traffic. Under "restricted" this field must include peers
+	// matching the operator pods and each required gateway source; otherwise, where
+	// the policy is enforced, the operator handshake cannot reach the server, so it
+	// never becomes Verified and its address is not published.
 	// +optional
 	IngressFrom []networkingv1.NetworkPolicyPeer `json:"ingressFrom,omitempty"`
 
@@ -481,7 +502,7 @@ type MCPConfig struct {
 // MCPServerAddress contains the address information for the MCPServer.
 type MCPServerAddress struct {
 	// URL is the cluster-internal address of the MCP server service.
-	// Format: <scheme>://<servicename>.<namespace>.svc.cluster.local:<port>/<path>
+	// Format: <scheme>://<servicename>.<namespace>.svc.<cluster-domain>:<port>/<path>
 	// The scheme is "https" when TLS is enabled, "http" otherwise.
 	// +optional
 	URL string `json:"url,omitempty"`
@@ -596,6 +617,7 @@ type MCPServerStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:ac:generate=true
+// +kubebuilder:unservedversion
 // +kubebuilder:deprecatedversion:warning="mcp.x-k8s.io/v1alpha1 MCPServer is deprecated; use mcp.x-k8s.io/v1beta1"
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`

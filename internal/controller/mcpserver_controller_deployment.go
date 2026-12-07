@@ -32,14 +32,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 )
 
 // reconcileDeployment creates or updates the Deployment for the MCPServer
 // and returns the current state of the deployment.
 func (r *MCPServerReconciler) reconcileDeployment(
 	ctx context.Context,
-	mcpServer *mcpv1beta1.MCPServer,
+	mcpServer *mcpv1.MCPServer,
 ) (*appsv1.Deployment, error) {
 	logger := log.FromContext(ctx)
 
@@ -112,6 +112,7 @@ func (r *MCPServerReconciler) reconcileDeployment(
 	if needsUpdate {
 		logger.Info("Updating Deployment", keyName, existingDeployment.Name)
 		existingDeployment.Spec.Replicas = deployment.Spec.Replicas
+		existingDeployment.Spec.Strategy = deployment.Spec.Strategy
 		existingDeployment.Spec.Template.Labels = deployment.Spec.Template.Labels
 		existingDeployment.Spec.Template.Annotations = deployment.Spec.Template.Annotations
 		existingDeployment.Spec.Template.Spec = deployment.Spec.Template.Spec
@@ -136,7 +137,7 @@ func (r *MCPServerReconciler) reconcileDeployment(
 	return existingDeployment, nil
 }
 
-func deploymentNeedsUpdate(mcpServer *mcpv1beta1.MCPServer, existing, desired *appsv1.Deployment, ownershipChanged bool) bool {
+func deploymentNeedsUpdate(mcpServer *mcpv1.MCPServer, existing, desired *appsv1.Deployment, ownershipChanged bool) bool {
 	oldPodSpec := existing.Spec.Template.Spec
 	newPodSpec := desired.Spec.Template.Spec
 
@@ -167,6 +168,7 @@ func deploymentNeedsUpdate(mcpServer *mcpv1beta1.MCPServer, existing, desired *a
 		!equality.Semantic.DeepEqual(oldPodSpec.Containers[0].ReadinessProbe, newPodSpec.Containers[0].ReadinessProbe) ||
 		oldPodSpec.ServiceAccountName != newPodSpec.ServiceAccountName ||
 		!equality.Semantic.DeepEqual(existing.Spec.Replicas, desired.Spec.Replicas) ||
+		!equality.Semantic.DeepEqual(defaultDeploymentStrategy(&existing.Spec.Strategy), defaultDeploymentStrategy(&desired.Spec.Strategy)) ||
 		!equality.Semantic.DeepEqual(existing.Spec.Template.Labels, desired.Spec.Template.Labels) ||
 		!equality.Semantic.DeepEqual(existing.Spec.Template.Annotations, desired.Spec.Template.Annotations) ||
 		deploymentAnnotationsChanged(mcpServer, existing) ||
@@ -234,11 +236,11 @@ func managedWorkloadSelector(mcpServerName string) map[string]string {
 }
 
 // createDeployment creates a Deployment for the MCPServer
-func (r *MCPServerReconciler) createDeployment(mcpServer *mcpv1beta1.MCPServer) (*appsv1.Deployment, error) {
+func (r *MCPServerReconciler) createDeployment(mcpServer *mcpv1.MCPServer) (*appsv1.Deployment, error) {
 	// Validate source type and extract image reference
 	var imageRef string
 	switch mcpServer.Spec.Source.Type {
-	case mcpv1beta1.SourceTypeContainerImage:
+	case mcpv1.SourceTypeContainerImage:
 		if mcpServer.Spec.Source.ContainerImage == nil {
 			return nil, fmt.Errorf("containerImage must be set when source type is ContainerImage")
 		}
@@ -260,7 +262,7 @@ func (r *MCPServerReconciler) createDeployment(mcpServer *mcpv1beta1.MCPServer) 
 		ImagePullPolicy: mcpServer.Spec.Source.ContainerImage.PullPolicy,
 		Ports: []corev1.ContainerPort{
 			{
-				Name:          "mcp",
+				Name:          mcpPortName,
 				ContainerPort: mcpServer.Spec.Config.Port,
 				Protocol:      corev1.ProtocolTCP,
 			},
@@ -322,13 +324,12 @@ func (r *MCPServerReconciler) createDeployment(mcpServer *mcpv1beta1.MCPServer) 
 	container.VolumeMounts = volumeMounts
 
 	deployment := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      mcpServer.Name,
-			Namespace: mcpServer.Namespace,
-			Labels:    labels,
-		},
+		Name:      mcpServer.Name,
+		Namespace: mcpServer.Namespace,
+		Labels:    labels,
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
+			Strategy: defaultDeploymentStrategy(mcpServer.Spec.Runtime.Strategy),
 			Selector: &metav1.LabelSelector{
 				MatchLabels: managedWorkloadSelector(mcpServer.Name),
 			},
@@ -365,7 +366,7 @@ func (r *MCPServerReconciler) createDeployment(mcpServer *mcpv1beta1.MCPServer) 
 // processStorageMounts builds volumes and volume mounts from the MCPServer storage configuration.
 // Validation of referenced ConfigMaps and Secrets is done in validateConfig.
 func (r *MCPServerReconciler) processStorageMounts(
-	mcpServer *mcpv1beta1.MCPServer,
+	mcpServer *mcpv1.MCPServer,
 ) ([]corev1.Volume, []corev1.VolumeMount) {
 	volumes := make([]corev1.Volume, 0, len(mcpServer.Spec.Config.Storage))
 	volumeMounts := make([]corev1.VolumeMount, 0, len(mcpServer.Spec.Config.Storage))
@@ -381,15 +382,15 @@ func (r *MCPServerReconciler) processStorageMounts(
 		// Default to ReadOnly if not specified
 		permissions := storage.Permissions
 		if permissions == "" {
-			permissions = mcpv1beta1.MountPermissionsReadOnly
+			permissions = mcpv1.MountPermissionsReadOnly
 		}
 
 		switch permissions {
-		case mcpv1beta1.MountPermissionsReadOnly:
+		case mcpv1.MountPermissionsReadOnly:
 			volumeMount.ReadOnly = true
-		case mcpv1beta1.MountPermissionsReadWrite:
+		case mcpv1.MountPermissionsReadWrite:
 			volumeMount.ReadOnly = false
-		case mcpv1beta1.MountPermissionsRecursiveReadOnly:
+		case mcpv1.MountPermissionsRecursiveReadOnly:
 			volumeMount.ReadOnly = true
 			volumeMount.RecursiveReadOnly = new(corev1.RecursiveReadOnlyEnabled)
 		}
@@ -401,13 +402,13 @@ func (r *MCPServerReconciler) processStorageMounts(
 		}
 
 		switch storage.Source.Type {
-		case mcpv1beta1.StorageTypeConfigMap:
+		case mcpv1.StorageTypeConfigMap:
 			// Validation already done in validateConfig
 			volume.ConfigMap = storage.Source.ConfigMap
-		case mcpv1beta1.StorageTypeSecret:
+		case mcpv1.StorageTypeSecret:
 			// Validation already done in validateConfig
 			volume.Secret = storage.Source.Secret
-		case mcpv1beta1.StorageTypeEmptyDir:
+		case mcpv1.StorageTypeEmptyDir:
 			// No validation needed - EmptyDir is created by Kubernetes
 			volume.EmptyDir = storage.Source.EmptyDir
 		}
@@ -454,10 +455,8 @@ func defaultContainerResources() corev1.ResourceRequirements {
 // The controller-level MCP handshake provides the semantic protocol validation.
 func defaultMCPReadinessProbe(port int32) *corev1.Probe {
 	return withProbeDefaults(&corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			TCPSocket: &corev1.TCPSocketAction{
-				Port: intstr.FromInt32(port),
-			},
+		TCPSocket: &corev1.TCPSocketAction{
+			Port: intstr.FromInt32(port),
 		},
 	})
 }
@@ -481,4 +480,31 @@ func withProbeDefaults(probe *corev1.Probe) *corev1.Probe {
 		out.TimeoutSeconds = 1
 	}
 	return &out
+}
+
+// defaultDeploymentStrategy applies Kubernetes Deployment strategy defaults to
+// a copy. Comparing fully defaulted values detects removals as well as changes,
+// without repeatedly updating fields filled in by the API server.
+func defaultDeploymentStrategy(strategy *appsv1.DeploymentStrategy) appsv1.DeploymentStrategy {
+	result := appsv1.DeploymentStrategy{}
+	if strategy != nil {
+		result = *strategy.DeepCopy()
+	}
+	if result.Type == "" {
+		result.Type = appsv1.RollingUpdateDeploymentStrategyType
+	}
+	if result.Type == appsv1.RollingUpdateDeploymentStrategyType {
+		if result.RollingUpdate == nil {
+			result.RollingUpdate = &appsv1.RollingUpdateDeployment{}
+		}
+		if result.RollingUpdate.MaxSurge == nil {
+			value := intstr.FromString("25%")
+			result.RollingUpdate.MaxSurge = &value
+		}
+		if result.RollingUpdate.MaxUnavailable == nil {
+			value := intstr.FromString("25%")
+			result.RollingUpdate.MaxUnavailable = &value
+		}
+	}
+	return result
 }

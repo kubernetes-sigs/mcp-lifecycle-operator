@@ -18,7 +18,9 @@ package httproute
 
 import (
 	"context"
-	"fmt"
+	"slices"
+	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -26,18 +28,23 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	controllerconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	mcpcontroller "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller"
-	providertesting "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller/providers/testing"
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller/providers"
 )
 
 const (
@@ -46,20 +53,191 @@ const (
 	testGatewayNS   = "gateway-ns"
 )
 
-func newTestMCPServer(name string) *mcpv1beta1.MCPServer {
-	return &mcpv1beta1.MCPServer{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: testNamespace,
-		},
-		Spec: mcpv1beta1.MCPServerSpec{
-			Source: mcpv1beta1.Source{
-				Type: mcpv1beta1.SourceTypeContainerImage,
-				ContainerImage: &mcpv1beta1.ContainerImageSource{
+func TestParseAllowedGatewayNamespaces(t *testing.T) {
+	cases := []struct {
+		name     string
+		flag     string
+		flagSet  bool
+		env      string
+		expected []string
+	}{
+		{"empty flag and env is disabled", "", false, "", nil},
+		{"flag parsed, trimmed, blanks dropped", " a , b ,, c ", true, "", []string{"a", "b", "c"}},
+		{"env fallback when flag not provided", "", false, "x, y", []string{"x", "y"}},
+		{"non-empty flag wins over env", "flagns", true, "envns", []string{"flagns"}},
+		{"explicitly empty flag overrides env (disables)", "", true, "envns", nil},
+		{"flag unset falls back to env even if flagValue blank", "", false, "envns", []string{"envns"}},
+		{"only blanks yields nil", " , , ", true, "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envAllowedGatewayNamespaces, tc.env)
+			got := ParseAllowedGatewayNamespaces(tc.flag, tc.flagSet)
+			if !slices.Equal(got, tc.expected) {
+				t.Errorf("ParseAllowedGatewayNamespaces(%q, %v) with env %q = %v, want %v",
+					tc.flag, tc.flagSet, tc.env, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestResolveAllowedGatewayNamespaces(t *testing.T) {
+	cases := []struct {
+		name        string
+		flag        string
+		flagSet     bool
+		env         string
+		wantAllowed []string
+		wantInvalid []string
+		wantErr     bool
+	}{
+		{"empty is disabled, no error", "", false, "", nil, nil, false},
+		{"all valid entries pass through", "a,b", true, "", []string{"a", "b"}, nil, false},
+		{"mixed keeps valid and reports invalid", "good,Bad_NS", true, "", []string{"good"}, []string{"Bad_NS"}, false},
+		{"non-empty but all invalid fails closed", "Bad_NS,ALSO_BAD", true, "", nil, []string{"Bad_NS", "ALSO_BAD"}, true},
+		{"env fallback all invalid fails closed", "", false, "Bad_NS", nil, []string{"Bad_NS"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(envAllowedGatewayNamespaces, tc.env)
+			allowed, invalid, err := ResolveAllowedGatewayNamespaces(tc.flag, tc.flagSet)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ResolveAllowedGatewayNamespaces(%q, %v) err = %v, wantErr %v",
+					tc.flag, tc.flagSet, err, tc.wantErr)
+			}
+			if !slices.Equal(allowed, tc.wantAllowed) {
+				t.Errorf("allowed = %v, want %v", allowed, tc.wantAllowed)
+			}
+			if !slices.Equal(invalid, tc.wantInvalid) {
+				t.Errorf("invalid = %v, want %v", invalid, tc.wantInvalid)
+			}
+		})
+	}
+}
+
+func TestApplyHTTPRoute(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := gatewayv1.Install(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := mcpv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+
+	newBinding := func() *mcpv1alpha1.MCPGatewayBinding {
+		return &mcpv1alpha1.MCPGatewayBinding{
+			Name: "b", Namespace: testNamespace, UID: "binding-uid",
+		}
+	}
+	newRoute := func() *gatewayv1.HTTPRoute {
+		return &gatewayv1.HTTPRoute{
+			Name: "route", Namespace: testNamespace,
+			Spec: gatewayv1.HTTPRouteSpec{
+				Hostnames: []gatewayv1.Hostname{"mcp.example.com"},
+			},
+		}
+	}
+
+	t.Run("creates HTTPRoute when absent", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).Build()
+		r := &Reconciler{Client: c, Scheme: scheme}
+		if err := r.applyHTTPRoute(context.Background(), newBinding(), newRoute()); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got := &gatewayv1.HTTPRoute{}
+		if err := c.Get(context.Background(), types.NamespacedName{Name: "route", Namespace: testNamespace}, got); err != nil {
+			t.Fatalf("expected HTTPRoute to be created: %v", err)
+		}
+		if len(got.OwnerReferences) != 1 {
+			t.Errorf("expected owner reference set, got %d", len(got.OwnerReferences))
+		}
+	})
+
+	t.Run("updates HTTPRoute when spec drifts", func(t *testing.T) {
+		existing := newRoute()
+		existing.Spec.Hostnames = []gatewayv1.Hostname{"stale.example.com"}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+		r := &Reconciler{Client: c, Scheme: scheme}
+		if err := r.applyHTTPRoute(context.Background(), newBinding(), newRoute()); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		got := &gatewayv1.HTTPRoute{}
+		if err := c.Get(context.Background(), types.NamespacedName{Name: "route", Namespace: testNamespace}, got); err != nil {
+			t.Fatalf("get after update: %v", err)
+		}
+		if len(got.Spec.Hostnames) != 1 || got.Spec.Hostnames[0] != "mcp.example.com" {
+			t.Errorf("spec not updated: %v", got.Spec.Hostnames)
+		}
+	})
+
+	t.Run("returns error on transient Get failure", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+				if _, ok := obj.(*gatewayv1.HTTPRoute); ok {
+					return apierrors.NewInternalError(context.DeadlineExceeded)
+				}
+				return nil
+			},
+		}).Build()
+		r := &Reconciler{Client: c, Scheme: scheme}
+		if err := r.applyHTTPRoute(context.Background(), newBinding(), newRoute()); err == nil {
+			t.Fatal("expected error on transient Get failure, got nil")
+		}
+	})
+
+	t.Run("returns error when Create fails", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+				return apierrors.NewInternalError(context.DeadlineExceeded)
+			},
+		}).Build()
+		r := &Reconciler{Client: c, Scheme: scheme}
+		if err := r.applyHTTPRoute(context.Background(), newBinding(), newRoute()); err == nil {
+			t.Fatal("expected error when Create fails, got nil")
+		}
+	})
+
+	t.Run("returns error when Update fails", func(t *testing.T) {
+		existing := newRoute()
+		existing.Spec.Hostnames = []gatewayv1.Hostname{"stale.example.com"}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.UpdateOption) error {
+				return apierrors.NewInternalError(context.DeadlineExceeded)
+			},
+		}).Build()
+		r := &Reconciler{Client: c, Scheme: scheme}
+		if err := r.applyHTTPRoute(context.Background(), newBinding(), newRoute()); err == nil {
+			t.Fatal("expected error when Update fails, got nil")
+		}
+	})
+}
+
+// failReader is a client.Reader whose Get fails the test. The Gateway watch
+// mapper must select bindings from the cached binding list via the stamped
+// gateway-ref annotation and must never fall back to an uncached ConfigMap read,
+// so wiring it as the Reconciler's APIReader proves no ConfigMap read happens.
+type failReader struct {
+	client.Reader
+}
+
+func (failReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	defer GinkgoRecover()
+	Fail("mapper unexpectedly performed an uncached APIReader.Get (ConfigMap read)")
+	return nil
+}
+
+func newTestMCPServer(name string) *mcpv1.MCPServer {
+	return &mcpv1.MCPServer{
+		Name:      name,
+		Namespace: testNamespace,
+		Spec: mcpv1.MCPServerSpec{
+			Source: mcpv1.Source{
+				Type: mcpv1.SourceTypeContainerImage,
+				ContainerImage: &mcpv1.ContainerImageSource{
 					Ref: "docker.io/library/test-image:latest",
 				},
 			},
-			Config: mcpv1beta1.ServerConfig{
+			Config: mcpv1.ServerConfig{
 				Port: 8080,
 			},
 		},
@@ -69,26 +247,24 @@ func newTestMCPServer(name string) *mcpv1beta1.MCPServer {
 func setHTTPRouteAccepted(ctx context.Context, route *gatewayv1.HTTPRoute) {
 	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(route), route)).To(Succeed())
 	route.Status = gatewayv1.HTTPRouteStatus{
-		RouteStatus: gatewayv1.RouteStatus{
-			Parents: []gatewayv1.RouteParentStatus{
-				{
-					ParentRef:      route.Spec.ParentRefs[0],
-					ControllerName: "gateway.example.com/controller",
-					Conditions: []metav1.Condition{
-						{
-							Type:               string(gatewayv1.RouteConditionAccepted),
-							Status:             metav1.ConditionTrue,
-							Reason:             "Accepted",
-							LastTransitionTime: metav1.Now(),
-							ObservedGeneration: route.Generation,
-						},
-						{
-							Type:               string(gatewayv1.RouteConditionResolvedRefs),
-							Status:             metav1.ConditionTrue,
-							Reason:             "ResolvedRefs",
-							LastTransitionTime: metav1.Now(),
-							ObservedGeneration: route.Generation,
-						},
+		Parents: []gatewayv1.RouteParentStatus{
+			{
+				ParentRef:      route.Spec.ParentRefs[0],
+				ControllerName: "gateway.example.com/controller",
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(gatewayv1.RouteConditionAccepted),
+						Status:             metav1.ConditionTrue,
+						Reason:             "Accepted",
+						LastTransitionTime: metav1.Now(),
+						ObservedGeneration: route.Generation,
+					},
+					{
+						Type:               string(gatewayv1.RouteConditionResolvedRefs),
+						Status:             metav1.ConditionTrue,
+						Reason:             "ResolvedRefs",
+						LastTransitionTime: metav1.Now(),
+						ObservedGeneration: route.Generation,
 					},
 				},
 			},
@@ -108,8 +284,9 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 	newReconciler := func() *Reconciler {
 		return &Reconciler{
-			Client: k8sClient,
-			Scheme: k8sClient.Scheme(),
+			Client:    k8sClient,
+			APIReader: k8sClient,
+			Scheme:    k8sClient.Scheme(),
 		}
 	}
 
@@ -121,21 +298,17 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 	createConfigMap := func(data map[string]string) {
 		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      configMapName,
-				Namespace: testNamespace,
-			},
-			Data: data,
+			Name:      configMapName,
+			Namespace: testNamespace,
+			Data:      data,
 		}
 		Expect(k8sClient.Create(ctx, cm)).To(Succeed())
 	}
 
 	createBinding := func(provider string) {
 		binding := &mcpv1alpha1.MCPGatewayBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      bindingName,
-				Namespace: testNamespace,
-			},
+			Name:      bindingName,
+			Namespace: testNamespace,
 			Spec: mcpv1alpha1.MCPGatewayBindingSpec{
 				MCPServerRef: mcpServerName,
 				Provider:     provider,
@@ -147,14 +320,137 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 	AfterEach(func() {
 		for _, obj := range []client.Object{
-			&gatewayv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: bindingName, Namespace: testNamespace}},
-			&mcpv1alpha1.MCPGatewayBinding{ObjectMeta: metav1.ObjectMeta{Name: bindingName, Namespace: testNamespace}},
-			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: configMapName, Namespace: testNamespace}},
-			&mcpv1beta1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: mcpServerName, Namespace: testNamespace}},
+			&gatewayv1.HTTPRoute{Name: bindingName, Namespace: testNamespace},
+			&mcpv1alpha1.MCPGatewayBinding{Name: bindingName, Namespace: testNamespace},
+			&corev1.ConfigMap{Name: configMapName, Namespace: testNamespace},
+			&mcpv1.MCPServer{Name: mcpServerName, Namespace: testNamespace},
 		} {
 			_ = k8sClient.Delete(ctx, obj)
 		}
 	})
+
+	It("should update the backend on a Service event without an MCPServer spec change", func() {
+		server := newTestMCPServer("service-watch-mcp")
+		server.Spec.ServiceRef = &mcpv1.ServiceReference{Name: "watched-backend"}
+		Expect(k8sClient.Create(ctx, server)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, server)).To(Succeed()) })
+		generation := server.Generation
+		svc := &corev1.Service{
+			Name: "watched-backend", Namespace: testNamespace,
+			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "http", Port: 8080}}},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, svc)).To(Succeed()) })
+
+		createConfigMap(map[string]string{
+			configKeyGatewayName:      testGatewayName,
+			configKeyGatewayNamespace: testGatewayNS,
+			configKeyPublicHostname:   "watch.example.com",
+		})
+		createBinding(ProviderName)
+
+		key := client.ObjectKey{Name: bindingName, Namespace: testNamespace}
+		binding := &mcpv1alpha1.MCPGatewayBinding{}
+		Expect(k8sClient.Get(ctx, key, binding)).To(Succeed())
+		binding.Spec.MCPServerRef = server.Name
+		Expect(k8sClient.Update(ctx, binding)).To(Succeed())
+
+		mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+			Scheme:     k8sClient.Scheme(),
+			Metrics:    metricsserver.Options{BindAddress: "0"},
+			Controller: controllerconfig.Controller{SkipNameValidation: new(true)},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		r := &Reconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme()}
+		Expect(r.SetupWithManager(mgr)).To(Succeed())
+		managerCtx, stop := context.WithCancel(ctx)
+		done := make(chan error, 1)
+		go func() { done <- mgr.Start(managerCtx) }()
+		defer func() {
+			stop()
+			Eventually(done, 10*time.Second).Should(Receive(Succeed()))
+		}()
+
+		route := &gatewayv1.HTTPRoute{}
+		backendPort := func() (int32, error) {
+			if err := k8sClient.Get(ctx, key, route); err != nil {
+				return 0, err
+			}
+			return *route.Spec.Rules[0].BackendRefs[0].Port, nil
+		}
+		Eventually(backendPort, 5*time.Second, 20*time.Millisecond).Should(Equal(int32(8080)))
+		setHTTPRouteAccepted(ctx, route)
+
+		Eventually(func() bool {
+			binding := &mcpv1alpha1.MCPGatewayBinding{}
+			if err := k8sClient.Get(ctx, key, binding); err != nil {
+				return false
+			}
+			condition := meta.FindStatusCondition(binding.Status.Conditions, mcpcontroller.ConditionTypeRegistered)
+			return condition != nil && condition.Status == metav1.ConditionTrue
+		}, 5*time.Second, 20*time.Millisecond).Should(BeTrue())
+		// Let startup events settle so an unrelated queued reconcile cannot hide
+		// a missing Service watch. Pending registration requeues only after 10s.
+		Expect(k8sClient.Get(ctx, key, route)).To(Succeed())
+		resourceVersion := route.ResourceVersion
+		Consistently(func() (string, error) {
+			err := k8sClient.Get(ctx, key, route)
+			return route.ResourceVersion, err
+		}, 300*time.Millisecond, 20*time.Millisecond).Should(Equal(resourceVersion))
+
+		// Retain the old port: the existing route stays valid, so a Gateway's
+		// route-status update is not needed to trigger backend reconciliation.
+		svc.Spec.Ports = append(svc.Spec.Ports, corev1.ServicePort{Name: "mcp", Port: 9090})
+		Expect(k8sClient.Update(ctx, svc)).To(Succeed())
+		Eventually(backendPort, 3*time.Second, 20*time.Millisecond).Should(Equal(int32(9090)))
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(server), server)).To(Succeed())
+		Expect(server.Generation).To(Equal(generation))
+	})
+
+	DescribeTable("BYO Service route backend", func(mode string) {
+		server := newTestMCPServer(mcpServerName)
+		server.Spec.ServiceRef = &mcpv1.ServiceReference{Name: "external-mcp"}
+		expectedPort := int32(9090)
+		if mode != "managed" {
+			server.Spec.Source = mcpv1.Source{}
+			server.Spec.WorkloadRef = &mcpv1.WorkloadReference{Name: "external-workload", Kind: mcpv1.WorkloadKindDeployment}
+			if mode == "inferred" {
+				server.Spec.Config.Port = 0
+			} else {
+				expectedPort = 8080
+			}
+		}
+		Expect(k8sClient.Create(ctx, server)).To(Succeed())
+		svc := &corev1.Service{
+			Name: "external-mcp", Namespace: testNamespace,
+			Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{
+				{Name: "metrics", Port: 2112},
+				{Name: "mcp", Port: 9090, TargetPort: intstr.FromInt32(8080)},
+				{Name: "alternate", Port: 8080},
+			}},
+		}
+		Expect(k8sClient.Create(ctx, svc)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, svc)).To(Succeed()) })
+
+		createConfigMap(map[string]string{
+			configKeyGatewayName:      testGatewayName,
+			configKeyGatewayNamespace: testGatewayNS,
+		})
+		createBinding(ProviderName)
+
+		r := newReconciler()
+		_, err := r.Reconcile(ctx, reconcile.Request{Name: bindingName, Namespace: testNamespace})
+		Expect(err).NotTo(HaveOccurred())
+		route := &gatewayv1.HTTPRoute{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, route)).To(Succeed())
+		backend := route.Spec.Rules[0].BackendRefs[0]
+		Expect(string(backend.Name)).To(Equal(svc.Name))
+		Expect(*backend.Port).To(Equal(expectedPort))
+	},
+		Entry("managed container port differs from Service port", "managed"),
+		Entry("BYO workload with inferred mcp port", "inferred"),
+		Entry("BYO workload with explicit Service port", "explicit"),
+	)
 
 	It("should create an HTTPRoute from a binding with httproute provider", func() {
 		createMCPServer()
@@ -166,7 +462,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		result, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -201,7 +497,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		setHTTPRouteAccepted(ctx, route)
 
 		result, err = r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
@@ -213,10 +509,38 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(registered.Reason).To(Equal(mcpcontroller.ReasonPublicAddressPending))
 	})
 
+	It("should stamp the gateway-ref annotation so Gateway events need no ConfigMap read", func() {
+		createMCPServer()
+		createConfigMap(map[string]string{
+			configKeyGatewayName:      testGatewayName,
+			configKeyGatewayNamespace: testGatewayNS,
+		})
+		createBinding(ProviderName)
+
+		r := newReconciler()
+		_, err := r.Reconcile(ctx, reconcile.Request{
+			Name: bindingName, Namespace: testNamespace,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		binding := &mcpv1alpha1.MCPGatewayBinding{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, binding)).To(Succeed())
+		Expect(binding.Annotations).To(HaveKeyWithValue(
+			providers.AnnotationGatewayRef, providers.RefKey(testGatewayNS, testGatewayName)))
+
+		By("matching that binding from a Gateway event without any ConfigMap read")
+		mapper := &Reconciler{Client: k8sClient, APIReader: failReader{}, Scheme: k8sClient.Scheme()}
+		requests := mapper.findBindingsForGateway(ctx, &gatewayv1.Gateway{
+			Name: testGatewayName, Namespace: testGatewayNS,
+		})
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].Name).To(Equal(bindingName))
+	})
+
 	It("should return early when binding not found", func() {
 		r := newReconciler()
 		result, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: "nonexistent-binding", Namespace: testNamespace},
+			Name: "nonexistent-binding", Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(reconcile.Result{}))
@@ -229,10 +553,8 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		})
 
 		binding := &mcpv1alpha1.MCPGatewayBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      bindingName,
-				Namespace: testNamespace,
-			},
+			Name:      bindingName,
+			Namespace: testNamespace,
 			Spec: mcpv1alpha1.MCPGatewayBindingSpec{
 				MCPServerRef: "nonexistent",
 				Provider:     ProviderName,
@@ -243,7 +565,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		result, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result).To(Equal(reconcile.Result{}))
@@ -259,7 +581,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -278,7 +600,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -302,7 +624,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -314,7 +636,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		setHTTPRouteAccepted(ctx, route)
 
 		_, err = r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -322,6 +644,40 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, binding)).To(Succeed())
 		Expect(binding.Status.URL).To(Equal("http://mcp.example.com/mcp"))
 	})
+
+	DescribeTable("should reject an invalid route-hostname without creating an HTTPRoute",
+		func(badHostname string) {
+			createMCPServer()
+			createConfigMap(map[string]string{
+				configKeyGatewayName:      testGatewayName,
+				configKeyGatewayNamespace: testGatewayNS,
+				configKeyRouteHostname:    badHostname,
+			})
+			createBinding(ProviderName)
+
+			r := newReconciler()
+			_, err := r.Reconcile(ctx, reconcile.Request{
+				Name: bindingName, Namespace: testNamespace,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			route := &gatewayv1.HTTPRoute{}
+			getErr := k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, route)
+			Expect(apierrors.IsNotFound(getErr)).To(BeTrue(), "no HTTPRoute should be created for an invalid hostname")
+
+			binding := &mcpv1alpha1.MCPGatewayBinding{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, binding)).To(Succeed())
+			registered := meta.FindStatusCondition(binding.Status.Conditions, mcpcontroller.ConditionTypeRegistered)
+			Expect(registered).NotTo(BeNil())
+			Expect(registered.Status).To(Equal(metav1.ConditionFalse))
+			Expect(registered.Message).To(ContainSubstring(configKeyRouteHostname))
+		},
+		Entry("with port", "mcp.example.com:8080"),
+		Entry("with scheme", "https://mcp.example.com"),
+		Entry("with path", "mcp.example.com/mcp"),
+		Entry("uppercase", "MCP.example.com"),
+		Entry("IP address", "10.0.0.1"),
+	)
 
 	It("should set PublicAddressPending when no public-hostname and no Gateway status address", func() {
 		createMCPServer()
@@ -333,7 +689,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -342,7 +698,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		setHTTPRouteAccepted(ctx, route)
 
 		result, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
@@ -366,7 +722,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -375,7 +731,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		setHTTPRouteAccepted(ctx, route)
 
 		_, err = r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -400,7 +756,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -419,7 +775,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -433,7 +789,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(k8sClient.Update(ctx, cm)).To(Succeed())
 
 		_, err = r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -451,7 +807,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -466,7 +822,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(metav1.GetControllerOf(route)).To(BeNil())
 
 		_, err = r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -487,7 +843,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -505,7 +861,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -519,7 +875,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		createConfigMap(map[string]string{"some-key": "some-value"})
 
 		_, err = r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -535,10 +891,8 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		createMCPServer()
 
 		binding := &mcpv1alpha1.MCPGatewayBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      bindingName,
-				Namespace: testNamespace,
-			},
+			Name:      bindingName,
+			Namespace: testNamespace,
 			Spec: mcpv1alpha1.MCPGatewayBindingSpec{
 				MCPServerRef: mcpServerName,
 				Provider:     ProviderName,
@@ -548,7 +902,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -569,7 +923,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -578,18 +932,16 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		By("setting only Accepted=True without ResolvedRefs")
 		route.Status = gatewayv1.HTTPRouteStatus{
-			RouteStatus: gatewayv1.RouteStatus{
-				Parents: []gatewayv1.RouteParentStatus{
-					{
-						ParentRef:      route.Spec.ParentRefs[0],
-						ControllerName: "gateway.example.com/controller",
-						Conditions: []metav1.Condition{
-							{
-								Type:               string(gatewayv1.RouteConditionAccepted),
-								Status:             metav1.ConditionTrue,
-								Reason:             "Accepted",
-								LastTransitionTime: metav1.Now(),
-							},
+			Parents: []gatewayv1.RouteParentStatus{
+				{
+					ParentRef:      route.Spec.ParentRefs[0],
+					ControllerName: "gateway.example.com/controller",
+					Conditions: []metav1.Condition{
+						{
+							Type:               string(gatewayv1.RouteConditionAccepted),
+							Status:             metav1.ConditionTrue,
+							Reason:             "Accepted",
+							LastTransitionTime: metav1.Now(),
 						},
 					},
 				},
@@ -598,7 +950,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(k8sClient.Status().Update(ctx, route)).To(Succeed())
 
 		result, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
@@ -621,7 +973,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -634,7 +986,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(k8sClient.Delete(ctx, cm)).To(Succeed())
 
 		_, err = r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -643,18 +995,64 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "stale HTTPRoute should be deleted")
 	})
 
+	It("should not delete stale HTTPRoute owned by a different controller", func() {
+		createMCPServer()
+		createBinding(ProviderName)
+
+		foreignRoute := &gatewayv1.HTTPRoute{
+			Name:      bindingName,
+			Namespace: testNamespace,
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "v1",
+					Kind:       "ConfigMap",
+					Name:       "foreign-owner",
+					UID:        "foreign-uid",
+					Controller: ptr.To(true), //nolint:modernize // new(bool) yields false, not true
+				},
+			},
+			Spec: gatewayv1.HTTPRouteSpec{},
+		}
+		Expect(k8sClient.Create(ctx, foreignRoute)).To(Succeed())
+
+		By("reconciling without a ConfigMap to trigger setNotRegistered")
+		r := newReconciler()
+		_, err := r.Reconcile(ctx, reconcile.Request{
+			Name: bindingName, Namespace: testNamespace,
+		})
+		Expect(err).NotTo(HaveOccurred())
+
+		By("verifying the foreign-owned HTTPRoute was NOT deleted")
+		route := &gatewayv1.HTTPRoute{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, route)).To(Succeed())
+		Expect(metav1.GetControllerOf(route).Name).To(Equal("foreign-owner"))
+	})
+
 	Describe("findBindingsForConfigMap", func() {
 		It("should return requests for bindings referencing the ConfigMap", func() {
 			createBinding(ProviderName)
 
 			r := newReconciler()
 			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      configMapName,
-					Namespace: testNamespace,
-				},
+				Name:      configMapName,
+				Namespace: testNamespace,
 			}
 			requests := r.findBindingsForConfigMap(ctx, cm)
+			Expect(requests).To(HaveLen(1))
+			Expect(requests[0].Name).To(Equal(bindingName))
+		})
+
+		It("should map from PartialObjectMetadata (what the metadata-only watch delivers)", func() {
+			createBinding(ProviderName)
+
+			r := newReconciler()
+			// WatchesMetadata delivers a *metav1.PartialObjectMetadata, not a full
+			// ConfigMap. The handler must map using only name/namespace.
+			partial := &metav1.PartialObjectMetadata{
+				Name:      configMapName,
+				Namespace: testNamespace,
+			}
+			requests := r.findBindingsForConfigMap(ctx, partial)
 			Expect(requests).To(HaveLen(1))
 			Expect(requests[0].Name).To(Equal(bindingName))
 		})
@@ -664,10 +1062,8 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 			r := newReconciler()
 			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "unrelated-cm",
-					Namespace: testNamespace,
-				},
+				Name:      "unrelated-cm",
+				Namespace: testNamespace,
 			}
 			requests := r.findBindingsForConfigMap(ctx, cm)
 			Expect(requests).To(BeEmpty())
@@ -678,10 +1074,8 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 			r := newReconciler()
 			cm := &corev1.ConfigMap{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      configMapName,
-					Namespace: testNamespace,
-				},
+				Name:      configMapName,
+				Namespace: testNamespace,
 			}
 			requests := r.findBindingsForConfigMap(ctx, cm)
 			Expect(requests).To(BeEmpty())
@@ -689,19 +1083,41 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 	})
 
 	Describe("findBindingsForGateway", func() {
-		It("should return requests for bindings whose ConfigMap references the Gateway", func() {
-			createConfigMap(map[string]string{
-				configKeyGatewayName:      testGatewayName,
-				configKeyGatewayNamespace: testGatewayNS,
-			})
-			createBinding(ProviderName)
-
-			r := newReconciler()
-			gw := &gatewayv1.Gateway{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testGatewayName,
-					Namespace: testGatewayNS,
+		// createAnnotatedBinding creates a binding carrying the gateway-ref
+		// annotation that Reconcile stamps, without creating any ConfigMap.
+		createAnnotatedBinding := func(provider, gatewayRef string) {
+			binding := &mcpv1alpha1.MCPGatewayBinding{
+				Name:      bindingName,
+				Namespace: testNamespace,
+				Annotations: map[string]string{
+					providers.AnnotationGatewayRef: gatewayRef,
 				},
+				Spec: mcpv1alpha1.MCPGatewayBindingSpec{
+					MCPServerRef: mcpServerName,
+					Provider:     provider,
+					ConfigRef:    configMapName,
+				},
+			}
+			Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+		}
+
+		// mapperReconciler wires a failing APIReader to prove the mapper never
+		// reads a ConfigMap; it selects bindings purely from the cached list.
+		mapperReconciler := func() *Reconciler {
+			return &Reconciler{
+				Client:    k8sClient,
+				APIReader: failReader{},
+				Scheme:    k8sClient.Scheme(),
+			}
+		}
+
+		It("should return requests for bindings annotated with the Gateway without reading a ConfigMap", func() {
+			createAnnotatedBinding(ProviderName, providers.RefKey(testGatewayNS, testGatewayName))
+
+			r := mapperReconciler()
+			gw := &gatewayv1.Gateway{
+				Name:      testGatewayName,
+				Namespace: testGatewayNS,
 			}
 			requests := r.findBindingsForGateway(ctx, gw)
 			Expect(requests).To(HaveLen(1))
@@ -709,68 +1125,55 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		})
 
 		It("should not return bindings for a different Gateway name", func() {
-			createConfigMap(map[string]string{
-				configKeyGatewayName:      testGatewayName,
-				configKeyGatewayNamespace: testGatewayNS,
-			})
-			createBinding(ProviderName)
+			createAnnotatedBinding(ProviderName, providers.RefKey(testGatewayNS, testGatewayName))
 
-			r := newReconciler()
+			r := mapperReconciler()
 			gw := &gatewayv1.Gateway{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "other-gateway",
-					Namespace: testGatewayNS,
-				},
+				Name:      "other-gateway",
+				Namespace: testGatewayNS,
 			}
 			requests := r.findBindingsForGateway(ctx, gw)
 			Expect(requests).To(BeEmpty())
 		})
 
 		It("should not return bindings for a different Gateway namespace", func() {
-			createConfigMap(map[string]string{
-				configKeyGatewayName:      testGatewayName,
-				configKeyGatewayNamespace: testGatewayNS,
-			})
-			createBinding(ProviderName)
+			createAnnotatedBinding(ProviderName, providers.RefKey(testGatewayNS, testGatewayName))
 
-			r := newReconciler()
+			r := mapperReconciler()
 			gw := &gatewayv1.Gateway{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testGatewayName,
-					Namespace: "other-ns",
-				},
+				Name:      testGatewayName,
+				Namespace: "other-ns",
 			}
 			requests := r.findBindingsForGateway(ctx, gw)
 			Expect(requests).To(BeEmpty())
 		})
 
 		It("should not return bindings with non-httproute provider", func() {
-			createConfigMap(map[string]string{
-				configKeyGatewayName:      testGatewayName,
-				configKeyGatewayNamespace: testGatewayNS,
-			})
-			createBinding("custom-vendor")
+			createAnnotatedBinding("custom-vendor", providers.RefKey(testGatewayNS, testGatewayName))
 
-			r := newReconciler()
+			r := mapperReconciler()
 			gw := &gatewayv1.Gateway{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testGatewayName,
-					Namespace: testGatewayNS,
-				},
+				Name:      testGatewayName,
+				Namespace: testGatewayNS,
 			}
 			requests := r.findBindingsForGateway(ctx, gw)
 			Expect(requests).To(BeEmpty())
 		})
 
-		It("should skip binding when referenced ConfigMap does not exist", func() {
+		It("should not enqueue a binding whose ConfigMap references the Gateway but which has no annotation yet", func() {
+			// The mapper no longer reads ConfigMaps: a binding not yet stamped by
+			// Reconcile must not match, even though its ConfigMap points at the
+			// Gateway. The binding's own create/update event still reconciles it.
+			createConfigMap(map[string]string{
+				configKeyGatewayName:      testGatewayName,
+				configKeyGatewayNamespace: testGatewayNS,
+			})
 			createBinding(ProviderName)
 
 			r := newReconciler()
 			gw := &gatewayv1.Gateway{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testGatewayName,
-					Namespace: testGatewayNS,
-				},
+				Name:      testGatewayName,
+				Namespace: testGatewayNS,
 			}
 			requests := r.findBindingsForGateway(ctx, gw)
 			Expect(requests).To(BeEmpty())
@@ -782,11 +1185,9 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 			createBinding(ProviderName)
 
 			r := newReconciler()
-			server := &mcpv1beta1.MCPServer{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      mcpServerName,
-					Namespace: testNamespace,
-				},
+			server := &mcpv1.MCPServer{
+				Name:      mcpServerName,
+				Namespace: testNamespace,
 			}
 			requests := r.findBindingsForMCPServer(ctx, server)
 			Expect(requests).To(HaveLen(1))
@@ -797,11 +1198,9 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 			createBinding(ProviderName)
 
 			r := newReconciler()
-			server := &mcpv1beta1.MCPServer{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "other-server",
-					Namespace: testNamespace,
-				},
+			server := &mcpv1.MCPServer{
+				Name:      "other-server",
+				Namespace: testNamespace,
 			}
 			requests := r.findBindingsForMCPServer(ctx, server)
 			Expect(requests).To(BeEmpty())
@@ -811,24 +1210,20 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 			createBinding("custom-vendor")
 
 			r := newReconciler()
-			server := &mcpv1beta1.MCPServer{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      mcpServerName,
-					Namespace: testNamespace,
-				},
+			server := &mcpv1.MCPServer{
+				Name:      mcpServerName,
+				Namespace: testNamespace,
 			}
 			requests := r.findBindingsForMCPServer(ctx, server)
 			Expect(requests).To(BeEmpty())
 		})
 	})
 
-	Describe("findBindingsForGateway (empty configRef)", func() {
-		It("should skip bindings with empty configRef", func() {
+	Describe("findBindingsForGateway (unstamped binding)", func() {
+		It("should skip bindings with no gateway-ref annotation", func() {
 			binding := &mcpv1alpha1.MCPGatewayBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      bindingName,
-					Namespace: testNamespace,
-				},
+				Name:      bindingName,
+				Namespace: testNamespace,
 				Spec: mcpv1alpha1.MCPGatewayBindingSpec{
 					MCPServerRef: mcpServerName,
 					Provider:     ProviderName,
@@ -839,10 +1234,8 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 			r := newReconciler()
 			gw := &gatewayv1.Gateway{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      testGatewayName,
-					Namespace: testGatewayNS,
-				},
+				Name:      testGatewayName,
+				Namespace: testGatewayNS,
 			}
 			requests := r.findBindingsForGateway(ctx, gw)
 			Expect(requests).To(BeEmpty())
@@ -860,47 +1253,6 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 			Expect(Setup(mgr)).To(Succeed())
 		})
 
-		It("should skip when HTTPRoute CRD is not found", func() {
-			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-				Scheme: k8sClient.Scheme(),
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			wrappedMgr := &providertesting.CRDMissingManager{
-				Manager: mgr,
-				MissingGVKs: map[schema.GroupVersionKind]bool{
-					{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"}: true,
-				},
-			}
-
-			r := &Reconciler{
-				Client: mgr.GetClient(),
-				Scheme: mgr.GetScheme(),
-			}
-			Expect(r.SetupWithManager(wrappedMgr)).To(Succeed())
-		})
-
-		It("should return error when HTTPRoute CRD check fails with non-NoMatch error", func() {
-			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-				Scheme: k8sClient.Scheme(),
-			})
-			Expect(err).NotTo(HaveOccurred())
-
-			wrappedMgr := &providertesting.CRDMissingManager{
-				Manager: mgr,
-				ErrorGVKs: map[schema.GroupVersionKind]error{
-					{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"}: fmt.Errorf("connection refused"),
-				},
-			}
-
-			r := &Reconciler{
-				Client: mgr.GetClient(),
-				Scheme: mgr.GetScheme(),
-			}
-			err = r.SetupWithManager(wrappedMgr)
-			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring("checking for HTTPRoute CRD"))
-		})
 	})
 
 	It("should set Registered=False when gateway-name present but gateway-namespace key missing", func() {
@@ -912,7 +1264,7 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 
 		r := newReconciler()
 		_, err := r.Reconcile(ctx, reconcile.Request{
-			NamespacedName: types.NamespacedName{Name: bindingName, Namespace: testNamespace},
+			Name: bindingName, Namespace: testNamespace,
 		})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -922,5 +1274,104 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(registered).NotTo(BeNil())
 		Expect(registered.Status).To(Equal(metav1.ConditionFalse))
 		Expect(registered.Message).To(ContainSubstring(configKeyGatewayNamespace))
+	})
+
+	Describe("gateway-namespace trust gate", func() {
+		validConfigData := func() map[string]string {
+			return map[string]string{
+				configKeyGatewayName:      testGatewayName,
+				configKeyGatewayNamespace: testGatewayNS,
+			}
+		}
+
+		reconcileWithAllowlist := func(allowlist ...string) (reconcile.Result, error) {
+			r := &Reconciler{
+				Client:                   k8sClient,
+				APIReader:                k8sClient,
+				Scheme:                   k8sClient.Scheme(),
+				AllowedGatewayNamespaces: allowlist,
+			}
+			return r.Reconcile(ctx, reconcile.Request{
+				Name: bindingName, Namespace: testNamespace,
+			})
+		}
+
+		expectRejected := func(substrings ...string) {
+			By("not creating an HTTPRoute for the rejected binding")
+			route := &gatewayv1.HTTPRoute{}
+			getErr := k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, route)
+			Expect(apierrors.IsNotFound(getErr)).To(BeTrue())
+
+			binding := &mcpv1alpha1.MCPGatewayBinding{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, binding)).To(Succeed())
+			registered := meta.FindStatusCondition(binding.Status.Conditions, mcpcontroller.ConditionTypeRegistered)
+			Expect(registered).NotTo(BeNil())
+			Expect(registered.Status).To(Equal(metav1.ConditionFalse))
+			Expect(registered.Reason).To(Equal(mcpcontroller.ReasonGatewayNotRegistered))
+			for _, s := range substrings {
+				Expect(registered.Message).To(ContainSubstring(s))
+			}
+		}
+
+		It("allows any valid gateway-namespace when the allowlist is unset", func() {
+			createMCPServer()
+			createConfigMap(validConfigData())
+			createBinding(ProviderName)
+
+			_, err := reconcileWithAllowlist()
+			Expect(err).NotTo(HaveOccurred())
+
+			route := &gatewayv1.HTTPRoute{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, route)).To(Succeed())
+		})
+
+		It("allows an in-allowlist gateway-namespace", func() {
+			createMCPServer()
+			createConfigMap(validConfigData())
+			createBinding(ProviderName)
+
+			_, err := reconcileWithAllowlist("other-trusted", testGatewayNS)
+			Expect(err).NotTo(HaveOccurred())
+
+			route := &gatewayv1.HTTPRoute{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, route)).To(Succeed())
+		})
+
+		It("rejects an out-of-allowlist gateway-namespace without building the route", func() {
+			createMCPServer()
+			createConfigMap(validConfigData())
+			createBinding(ProviderName)
+
+			_, err := reconcileWithAllowlist("trusted-ns")
+			Expect(err).NotTo(HaveOccurred())
+
+			expectRejected(testGatewayNS, "allowlist")
+		})
+
+		It("rejects a syntactically invalid gateway-namespace even when the allowlist is unset", func() {
+			createMCPServer()
+			data := validConfigData()
+			data[configKeyGatewayNamespace] = "Invalid_NS"
+			createConfigMap(data)
+			createBinding(ProviderName)
+
+			_, err := reconcileWithAllowlist()
+			Expect(err).NotTo(HaveOccurred())
+
+			expectRejected(configKeyGatewayNamespace, "Invalid_NS")
+		})
+
+		It("rejects a syntactically invalid gateway-name even when the allowlist is unset", func() {
+			createMCPServer()
+			data := validConfigData()
+			data[configKeyGatewayName] = "Invalid_Name"
+			createConfigMap(data)
+			createBinding(ProviderName)
+
+			_, err := reconcileWithAllowlist()
+			Expect(err).NotTo(HaveOccurred())
+
+			expectRejected(configKeyGatewayName, "Invalid_Name")
+		})
 	})
 })
