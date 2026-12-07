@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 
 	"sigs.k8s.io/e2e-framework/klient/k8s"
@@ -86,21 +87,29 @@ func FindPodByLabel(ctx context.Context, t *testing.T, cfg *envconf.Config,
 	return nil
 }
 
-// PodLogs returns the log output of a pod's first container.
+// PodLogs returns logs using the API server's default container selection.
 func PodLogs(ctx context.Context, t *testing.T, cfg *envconf.Config,
 	podName, namespace string) string {
 	t.Helper()
-	cs := Clientset(t, cfg)
-	stream, err := cs.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{}).Stream(ctx)
+	pods := Clientset(t, cfg).CoreV1().Pods(namespace)
+	logs, err := readPodLogs(ctx, pods, podName, &corev1.PodLogOptions{})
 	if err != nil {
 		t.Fatalf("failed to get logs for pod %s/%s: %v", namespace, podName, err)
+	}
+	return logs
+}
+
+func readPodLogs(ctx context.Context, pods corev1client.PodInterface, podName string, opts *corev1.PodLogOptions) (string, error) {
+	stream, err := pods.GetLogs(podName, opts).Stream(ctx)
+	if err != nil {
+		return "", err
 	}
 	defer func() { _ = stream.Close() }()
 	data, err := io.ReadAll(stream)
 	if err != nil {
-		t.Fatalf("failed to read logs for pod %s/%s: %v", namespace, podName, err)
+		return "", fmt.Errorf("read log stream: %w", err)
 	}
-	return string(data)
+	return string(data), nil
 }
 
 // WaitForPodPhase waits until a pod reaches the given phase.
