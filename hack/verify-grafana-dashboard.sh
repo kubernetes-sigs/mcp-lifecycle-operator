@@ -21,7 +21,9 @@ print(f"OK: {path} ({len(d['panels'])} top-level panels, uid={d['uid']})")
 PY
 
 echo "==> Running Go dashboard unit tests"
-(cd "${ROOT}/config/grafana" && go test -v ./...)
+# Prefer the Makefile-configured binary so LOCALBIN outside the checkout still works.
+KUSTOMIZE_BIN="${KUSTOMIZE:-${ROOT}/bin/kustomize}"
+(cd "${ROOT}/config/grafana" && KUSTOMIZE="${KUSTOMIZE_BIN}" go test -v ./...)
 
 if [[ -n "${PROMETHEUS_URL:-}" ]]; then
   echo "==> Querying live Prometheus at ${PROMETHEUS_URL}"

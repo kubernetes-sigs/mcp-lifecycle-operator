@@ -89,8 +89,9 @@
           },
           "editorMode": "code",
           "expr": "count(mcpserver_condition_info{type=\"Available\", namespace=~\"$mcpserver_namespace\"})",
-          "range": true,
-          "refId": "A"
+          "range": false,
+          "refId": "A",
+          "instant": true
         }
       ],
       "title": "MCPServers",
@@ -565,9 +566,10 @@
           },
           "editorMode": "code",
           "expr": "sum by (status) (mcpserver_condition_info{type=\"Accepted\", namespace=~\"$mcpserver_namespace\"})",
-          "range": true,
+          "range": false,
           "refId": "A",
-          "legendFormat": "{{status}}"
+          "legendFormat": "{{status}}",
+          "instant": true
         }
       ],
       "title": "MCPServers by Accepted status",
@@ -614,9 +616,10 @@
           },
           "editorMode": "code",
           "expr": "sum by (status) (mcpserver_condition_info{type=\"Available\", namespace=~\"$mcpserver_namespace\"})",
-          "range": true,
+          "range": false,
           "refId": "A",
-          "legendFormat": "{{status}}"
+          "legendFormat": "{{status}}",
+          "instant": true
         }
       ],
       "title": "MCPServers by Available status",

@@ -191,7 +191,10 @@ func TestDashboardQueriesReferenceKnownMetrics(t *testing.T) {
 }
 
 func TestDashboardKustomizationBuilds(t *testing.T) {
-	kustomize := filepath.Join("..", "..", "bin", "kustomize")
+	kustomize := os.Getenv("KUSTOMIZE")
+	if kustomize == "" {
+		kustomize = filepath.Join("..", "..", "bin", "kustomize")
+	}
 	if _, err := os.Stat(kustomize); err != nil {
 		t.Fatalf("kustomize binary missing at %s: %v", kustomize, err)
 	}

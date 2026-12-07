@@ -217,7 +217,7 @@ To allow Prometheus pods to reach the metrics port when the controller NetworkPo
 ### Import via Grafana UI
 
 1. Open your Grafana instance and go to **Dashboards → New → Import**.
-2. Upload [`config/grafana/mcp-lifecycle-operator.json`](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/blob/main/config/grafana/mcp-lifecycle-operator.json), or paste the [raw GitHub URL](https://raw.githubusercontent.com/kubernetes-sigs/mcp-lifecycle-operator/main/config/grafana/mcp-lifecycle-operator.json).
+2. Upload [`config/grafana/mcp-lifecycle-operator.json`](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/blob/main/config/grafana/mcp-lifecycle-operator.json), or open that file and paste its JSON contents into Grafana’s JSON input. Grafana’s URL field accepts Grafana.com dashboard IDs/URLs, not a raw GitHub file URL.
 3. Select your Prometheus data source when prompted (the dashboard uses a **Datasource** template variable).
 4. Save the dashboard.
 
