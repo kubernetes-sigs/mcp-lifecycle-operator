@@ -7,6 +7,8 @@
 resources:
 - bases/mcp.x-k8s.io_mcpgatewaybindings.yaml
 - bases/mcp.x-k8s.io_mcpservers.yaml
+- bases/mcp.x-k8s.io_mcpskillcollections.yaml
+- bases/mcp.x-k8s.io_mcpskillservers.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:
