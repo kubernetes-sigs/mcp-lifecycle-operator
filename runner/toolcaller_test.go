@@ -1,0 +1,363 @@
+/*
+Copyright 2026 The Kubernetes Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/codemode"
+)
+
+type pingOut struct {
+	Pong bool `json:"pong"`
+}
+
+// newTestMCPServer starts an in-process MCP server over HTTP exposing a "ping"
+// tool (structured success), a "boom" tool (tool-level error), and a "slow" tool
+// that blocks until the test ends. It records the Authorization header of the
+// most recent request so bearer-token propagation can be asserted.
+func newTestMCPServer(t *testing.T) (url string, lastAuth func() string) {
+	t.Helper()
+
+	release := make(chan struct{})
+	handler := newTestMCPHandler(release)
+
+	var mu sync.Mutex
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		auth = r.Header.Get("Authorization")
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	// Cleanups run last-in first-out, so blocked "slow" calls return before
+	// srv.Close waits for active connections.
+	t.Cleanup(func() { close(release) })
+
+	return srv.URL, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return auth
+	}
+}
+
+// newTestMCPHandler returns a fresh streamable HTTP handler with its own session
+// table, so swapping it in simulates a backend restart. The "slow" tool blocks
+// until release is closed.
+func newTestMCPHandler(release <-chan struct{}) http.Handler {
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		s := mcp.NewServer(&mcp.Implementation{Name: "test-backend", Version: "v0"}, nil)
+		mcp.AddTool(s, &mcp.Tool{Name: "ping"},
+			func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, pingOut, error) {
+				return nil, pingOut{Pong: true}, nil
+			})
+		mcp.AddTool(s, &mcp.Tool{Name: "boom"},
+			func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+				return &mcp.CallToolResult{
+					IsError: true,
+					Content: []mcp.Content{&mcp.TextContent{Text: "backend says no"}},
+				}, nil, nil
+			})
+		mcp.AddTool(s, &mcp.Tool{Name: "slow"},
+			func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+				<-release
+				return nil, nil, nil
+			})
+		return s
+	}, nil)
+}
+
+func TestMCPToolCallerCallSuccess(t *testing.T) {
+	url, lastAuth := newTestMCPServer(t)
+
+	caller := newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: url}})
+	defer caller.closeAll()
+
+	res, err := caller.Call(context.Background(), "backend", "ping", map[string]any{})
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	out, ok := res.(map[string]any)
+	if !ok {
+		t.Fatalf("result type = %T; want structured object", res)
+	}
+	if out["pong"] != true {
+		t.Errorf("result = %v; want pong=true", out)
+	}
+	if got := lastAuth(); got != "" {
+		t.Errorf("Authorization = %q; want no header from the runner", got)
+	}
+}
+
+func TestMCPToolCallerToolErrorIsScriptError(t *testing.T) {
+	url, _ := newTestMCPServer(t)
+
+	caller := newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: url}})
+	defer caller.closeAll()
+
+	_, err := caller.Call(context.Background(), "backend", "boom", map[string]any{})
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeScript {
+		t.Fatalf("err = %v; want ScriptError", err)
+	}
+}
+
+func TestMCPToolCallerUnknownServerIsBackendError(t *testing.T) {
+	caller := newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: "http://unused"}})
+	defer caller.closeAll()
+
+	_, err := caller.Call(context.Background(), "not-in-allow-list", "ping", map[string]any{})
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeBackend {
+		t.Fatalf("err = %v; want BackendError", err)
+	}
+}
+
+func TestMCPToolCallerCloseAllIdempotent(t *testing.T) {
+	url, _ := newTestMCPServer(t)
+	caller := newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: url}})
+
+	if _, err := caller.Call(context.Background(), "backend", "ping", map[string]any{}); err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	caller.closeAll()
+	caller.closeAll() // second call must not panic on an already-closed session set
+}
+
+// newSlowToolCaller returns a caller for a test server whose "slow" tool blocks
+// until the test ends. The server keeps a session busy while a "slow" call is
+// blocked, so the caller closes its sessions only after the server has shut down.
+func newSlowToolCaller(t *testing.T) *mcpToolCaller {
+	t.Helper()
+	var caller *mcpToolCaller
+	// Registered first, so it runs after the server cleanups.
+	t.Cleanup(func() { caller.closeAll() })
+	url, _ := newTestMCPServer(t)
+	caller = newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: url}})
+	return caller
+}
+
+// A deadline that expires during a tool call must surface as TimeoutError. A
+// ToolUnavailable would let the script catch it and return a result that races
+// the timeout.
+func TestMCPToolCallerDeadlineIsTimeoutError(t *testing.T) {
+	caller := newSlowToolCaller(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	_, err := caller.Call(ctx, "backend", "slow", map[string]any{})
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeTimeout {
+		t.Fatalf("err = %v; want TimeoutError", err)
+	}
+}
+
+func TestMCPToolCallerCancelIsBackendError(t *testing.T) {
+	caller := newSlowToolCaller(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	_, err := caller.Call(ctx, "backend", "slow", map[string]any{})
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeBackend {
+		t.Fatalf("err = %v; want BackendError", err)
+	}
+}
+
+// A script that catches a cancellation during a tool call must not turn it into
+// a successful result.
+func TestEngineCancelDuringToolCallIsFatal(t *testing.T) {
+	caller := newSlowToolCaller(t)
+
+	e, err := newEngine(caller, []string{"backend"})
+	if err != nil {
+		t.Fatalf("newEngine: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	res, err := e.Run(ctx, `try { tools.backend.slow(); } catch (e) { return 'caught'; }`)
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeBackend {
+		t.Fatalf("Run = (%v, %v); want BackendError", res, err)
+	}
+}
+
+func TestEngineDeadlineDuringToolCallIsTimeoutError(t *testing.T) {
+	caller := newSlowToolCaller(t)
+
+	res, err := runEngine(t, caller, []string{"backend"},
+		`try { tools.backend.slow(); } catch (e) { return e.name; }`, 200*time.Millisecond)
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeTimeout {
+		t.Fatalf("Run = (%v, %v); want TimeoutError", res, err)
+	}
+}
+
+// After a backend restart the cached session is gone on the server. The failed
+// call must drop the cached session so that a retry reconnects and succeeds.
+func TestMCPToolCallerRetryAfterSessionLossReconnects(t *testing.T) {
+	var handler atomic.Pointer[http.Handler]
+	h := newTestMCPHandler(nil)
+	handler.Store(&h)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		(*handler.Load()).ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	caller := newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: srv.URL}})
+	defer caller.closeAll()
+
+	if _, err := caller.Call(context.Background(), "backend", "ping", map[string]any{}); err != nil {
+		t.Fatalf("first Call: %v", err)
+	}
+
+	restarted := newTestMCPHandler(nil)
+	handler.Store(&restarted)
+
+	_, err := caller.Call(context.Background(), "backend", "ping", map[string]any{})
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeToolUnavailable {
+		t.Fatalf("Call after restart: err = %v; want ToolUnavailable", err)
+	}
+
+	res, err := caller.Call(context.Background(), "backend", "ping", map[string]any{})
+	if err != nil {
+		t.Fatalf("retry Call: %v", err)
+	}
+	if out, ok := res.(map[string]any); !ok || out["pong"] != true {
+		t.Errorf("retry result = %v; want pong=true", res)
+	}
+}
+
+// Dropping a session after a transport failure must not make the failed call
+// wait for the SDK's session DELETE, which has its own timeout of several
+// seconds.
+func TestMCPToolCallerDropSessionDoesNotBlock(t *testing.T) {
+	handler := newTestMCPHandler(nil)
+	var failPost atomic.Bool
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case failPost.Load() && r.Method == http.MethodPost:
+			// Drop the connection so the call fails with a transport error.
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		case failPost.Load() && r.Method == http.MethodDelete:
+			<-release
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	// Cleanups run last-in first-out, so the blocked DELETE returns before
+	// srv.Close waits for active connections.
+	t.Cleanup(func() { close(release) })
+
+	caller := newMCPToolCaller([]codemode.Endpoint{{Server: "backend", URL: srv.URL}})
+	defer caller.closeAll()
+
+	if _, err := caller.Call(context.Background(), "backend", "ping", map[string]any{}); err != nil {
+		t.Fatalf("first Call: %v", err)
+	}
+
+	failPost.Store(true)
+	start := time.Now()
+	_, err := caller.Call(context.Background(), "backend", "ping", map[string]any{})
+	elapsed := time.Since(start)
+	var re *RunnerError
+	if !errors.As(err, &re) || re.Type != ErrorTypeToolUnavailable {
+		t.Fatalf("err = %v; want ToolUnavailable", err)
+	}
+	if elapsed > time.Second {
+		t.Errorf("failed Call took %v; want it to return without waiting for the session DELETE", elapsed)
+	}
+}
+
+func TestDecodeResult(t *testing.T) {
+	cases := []struct {
+		name string
+		res  *mcp.CallToolResult
+		want any
+	}{
+		{
+			name: "structured content preferred",
+			res:  &mcp.CallToolResult{StructuredContent: map[string]any{"a": float64(1)}},
+			want: map[string]any{"a": float64(1)},
+		},
+		{
+			name: "json text is parsed",
+			res:  &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"b":2}`}}},
+			want: map[string]any{"b": float64(2)},
+		},
+		{
+			name: "non-json text returned raw",
+			res:  &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "hello"}}},
+			want: "hello",
+		},
+		{
+			name: "empty content is nil",
+			res:  &mcp.CallToolResult{},
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decodeResult(tc.res)
+			if m, ok := tc.want.(map[string]any); ok {
+				gm, ok := got.(map[string]any)
+				if !ok {
+					t.Fatalf("got %T; want map", got)
+				}
+				for k, v := range m {
+					if gm[k] != v {
+						t.Errorf("key %q = %v; want %v", k, gm[k], v)
+					}
+				}
+				return
+			}
+			if got != tc.want {
+				t.Errorf("decodeResult = %v; want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestContentText(t *testing.T) {
+	content := []mcp.Content{
+		&mcp.TextContent{Text: "foo"},
+		&mcp.ImageContent{Data: []byte("ignored")},
+		&mcp.TextContent{Text: "bar"},
+	}
+	if got := contentText(content); got != "foobar" {
+		t.Errorf("contentText = %q; want %q", got, "foobar")
+	}
+	if got := contentText(nil); got != "" {
+		t.Errorf("contentText(nil) = %q; want empty", got)
+	}
+}
