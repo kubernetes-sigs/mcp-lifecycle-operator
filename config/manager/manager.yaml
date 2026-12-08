@@ -65,7 +65,10 @@ spec:
           # - --zap-devel
         image: controller:latest
         name: manager
-        ports: []
+        ports:
+        - containerPort: 8081
+          name: health
+          protocol: TCP
         env:
         - name: POD_NAMESPACE
           valueFrom:
