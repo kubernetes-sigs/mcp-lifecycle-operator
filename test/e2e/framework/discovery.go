@@ -122,13 +122,18 @@ func (r *Registry) DiscoverOperator(ctx context.Context, cfg *envconf.Config) (O
 // result, and calls t.Fatalf if discovery fails.
 func (r *Registry) MustDiscoverOperatorOnce(ctx context.Context, cfg *envconf.Config, t testing.TB) OperatorRef {
 	t.Helper()
+	ref, err := r.discoverOperatorOnce(ctx, cfg)
+	if err != nil {
+		t.Fatalf("operator discovery failed: %v", err)
+	}
+	return ref
+}
+
+func (r *Registry) discoverOperatorOnce(ctx context.Context, cfg *envconf.Config) (OperatorRef, error) {
 	r.discoverOnce.Do(func() {
 		r.cached, r.cachedErr = r.DiscoverOperator(ctx, cfg)
 	})
-	if r.cachedErr != nil {
-		t.Fatalf("operator discovery failed: %v", r.cachedErr)
-	}
-	return r.cached
+	return r.cached, r.cachedErr
 }
 
 func (o *OperatorRef) merge(other OperatorRef) {
