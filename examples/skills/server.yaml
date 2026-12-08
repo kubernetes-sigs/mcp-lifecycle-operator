@@ -1,0 +1,17 @@
+apiVersion: mcp.x-k8s.io/v1alpha1
+kind: MCPSkillServer
+metadata:
+  name: incident-skills
+  namespace: skills-example
+spec:
+  collections:
+    - name: operations
+      include:
+        - diagnose-pods
+  mcp:
+    name: incident-skills
+    version: "1.0.0"
+    instructions: >-
+      Help on-call responders investigate unhealthy Kubernetes workloads.
+      Ground findings in observed pod status, events, and logs, and clearly
+      distinguish confirmed causes from hypotheses.

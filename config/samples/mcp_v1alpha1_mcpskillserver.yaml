@@ -1,0 +1,23 @@
+apiVersion: mcp.x-k8s.io/v1alpha1
+kind: MCPSkillServer
+metadata:
+  labels:
+    app.kubernetes.io/name: mcp-lifecycle-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: mcpskillserver-sample
+spec:
+  mcp:
+    name: sre-skills
+    version: preview
+    instructions: Discover and use the SRE skills published by this server.
+  collections:
+    - name: mcpskillcollection-sample
+      # Omit include to publish all skills in the collection.
+      include:
+        - diagnose-pods
+        - troubleshoot-dns
+  runtime:
+    replicas: 2
+  # Explicitly enable gateway integration when a provider is configured.
+  # gateway:
+  #   provider: httproute

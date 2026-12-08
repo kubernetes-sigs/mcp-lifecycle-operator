@@ -1,0 +1,22 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../../config/default
+
+images:
+  - name: controller
+    newName: quay.io/example/mcp-lifecycle-operator
+    newTag: dev
+
+patches:
+  - target:
+      kind: Deployment
+      labelSelector: control-plane=controller-manager
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --skills-server-image=quay.io/example/mcp-skills:dev
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --skills-indexer-image=quay.io/example/mcp-skills-indexer:dev
