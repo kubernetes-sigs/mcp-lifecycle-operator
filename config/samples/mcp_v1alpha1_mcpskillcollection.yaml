@@ -1,0 +1,13 @@
+apiVersion: mcp.x-k8s.io/v1alpha1
+kind: MCPSkillCollection
+metadata:
+  labels:
+    app.kubernetes.io/name: mcp-lifecycle-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: mcpskillcollection-sample
+spec:
+  source:
+    type: OCIImage
+    ociImage:
+      ref: quay.io/example/kubernetes-skills:v1
+  path: skills
