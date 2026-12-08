@@ -100,6 +100,8 @@ func main() {
 	var httprouteAllowedGatewayNamespaces string
 	var kuadrantAllowedExtensionNamespaces string
 	var clusterDomain string
+	var skillsServerImage string
+	var skillsIndexerImage string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -167,6 +169,10 @@ func main() {
 			"Empty means no restriction (any namespace named in a binding's ConfigMap is trusted).")
 	flag.StringVar(&clusterDomain, "cluster-domain", controller.DefaultClusterDomain,
 		"Kubernetes DNS cluster domain used for MCP Service handshakes and status addresses; must be a DNS subdomain.")
+	flag.StringVar(&skillsServerImage, "skills-server-image", os.Getenv("SKILLS_SERVER_IMAGE"),
+		"Container image used for MCPSkillServer workloads. Defaults to SKILLS_SERVER_IMAGE.")
+	flag.StringVar(&skillsIndexerImage, "skills-indexer-image", os.Getenv("SKILLS_INDEXER_IMAGE"),
+		"Container image used for skill collection inspection Jobs. Defaults to SKILLS_INDEXER_IMAGE.")
 
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
@@ -413,6 +419,24 @@ func main() {
 	}
 	if err := (&mcpv1.MCPServer{}).SetupWebhookWithManager(mgr, v1Validator); err != nil {
 		setupLog.Error(err, "unable to create webhook", "webhook", "MCPServer")
+		os.Exit(1)
+	}
+	if err := (&controller.MCPSkillCollectionReconciler{
+		Client:       mgr.GetClient(),
+		APIReader:    mgr.GetAPIReader(),
+		IndexerImage: skillsIndexerImage,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "MCPSkillCollection")
+		os.Exit(1)
+	}
+	if err := (&controller.MCPSkillServerReconciler{
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		APIReader: mgr.GetAPIReader(),
+		Image:     skillsServerImage,
+		Workloads: reconciler,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "MCPSkillServer")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

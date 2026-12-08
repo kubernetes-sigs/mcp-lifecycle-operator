@@ -18,12 +18,19 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - pods/log
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - services
   verbs:
   - create
   - delete
   - get
   - list
+  - patch
   - update
   - watch
 - apiGroups:
@@ -57,10 +64,28 @@ rules:
   - deployments
   verbs:
   - create
+  - delete
   - get
   - list
+  - patch
   - update
   - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs/finalizers
+  verbs:
+  - update
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
@@ -103,6 +128,8 @@ rules:
   - mcp.x-k8s.io
   resources:
   - mcpgatewaybindings
+  - mcpservers
+  - mcpskillservers
   verbs:
   - create
   - delete
@@ -116,6 +143,8 @@ rules:
   resources:
   - mcpgatewaybindings/finalizers
   - mcpservers/finalizers
+  - mcpskillcollections/finalizers
+  - mcpskillservers/finalizers
   verbs:
   - update
 - apiGroups:
@@ -123,6 +152,8 @@ rules:
   resources:
   - mcpgatewaybindings/status
   - mcpservers/status
+  - mcpskillcollections/status
+  - mcpskillservers/status
   verbs:
   - get
   - patch
@@ -130,12 +161,10 @@ rules:
 - apiGroups:
   - mcp.x-k8s.io
   resources:
-  - mcpservers
+  - mcpskillcollections
   verbs:
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - networking.k8s.io
@@ -143,7 +172,9 @@ rules:
   - networkpolicies
   verbs:
   - create
+  - delete
   - get
   - list
+  - patch
   - update
   - watch
