@@ -1,0 +1,86 @@
+# Fail pull requests that contain commits GitHub does not mark as Verified.
+# This uses GitHub's own signature verification status (GPG/SSH/GitHub UI signing),
+# which is what the UI green "Verified" badge reflects.
+
+name: Verify Signed Commits
+
+on:
+  pull_request:
+    branches: ['main']
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify-signed-commits:
+    name: Verify signed commits
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure every PR commit is GitHub-verified
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const pull_number = context.issue.number;
+
+            const commits = await github.paginate(github.rest.pulls.listCommits, {
+              owner,
+              repo,
+              pull_number,
+              per_page: 100,
+            });
+
+            if (commits.length === 0) {
+              core.setFailed(`Pull request #${pull_number} has no commits to verify.`);
+              return;
+            }
+
+            const unverified = [];
+            for (const item of commits) {
+              // Prefer the nested commit.verification object from the pulls API.
+              // Fall back to a dedicated commit lookup if verification is absent.
+              let verification = item.commit && item.commit.verification;
+              if (!verification) {
+                const { data } = await github.rest.repos.getCommit({
+                  owner,
+                  repo,
+                  ref: item.sha,
+                });
+                verification = data.commit.verification;
+              }
+
+              const verified = verification && verification.verified === true;
+              if (!verified) {
+                const reason = (verification && verification.reason) || 'unknown';
+                const message = (item.commit && item.commit.message || '').split('\n')[0];
+                unverified.push({
+                  sha: item.sha.slice(0, 7),
+                  fullSha: item.sha,
+                  reason,
+                  message,
+                  author: (item.commit && item.commit.author && item.commit.author.name) || 'unknown',
+                });
+              }
+            }
+
+            core.info(`Checked ${commits.length} commit(s) on PR #${pull_number}.`);
+
+            if (unverified.length === 0) {
+              core.info('All commits are GitHub-verified.');
+              return;
+            }
+
+            const lines = [
+              `Found ${unverified.length} unverified commit(s) on PR #${pull_number}:`,
+              '',
+              ...unverified.map((c) =>
+                `- ${c.sha} (${c.reason}) ${c.author}: ${c.message}`
+              ),
+              '',
+              'Every commit must show as Verified on GitHub (GPG/SSH signed, or signed via the GitHub UI).',
+              'Unsigned, invalid, or unverifiable signatures will fail this check.',
+            ];
+            core.setFailed(lines.join('\n'));
