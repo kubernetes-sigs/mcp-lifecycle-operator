@@ -22,6 +22,7 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"os"
 	"strings"
 
@@ -32,6 +33,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -100,6 +102,11 @@ func main() {
 	var httprouteAllowedGatewayNamespaces string
 	var kuadrantAllowedExtensionNamespaces string
 	var clusterDomain string
+	var dispatcherImage string
+	var runnerImage string
+	var codeModeNamespace string
+	var openShellConfigSecret string
+	var openShellSandboxNamespace string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -167,6 +174,23 @@ func main() {
 			"Empty means no restriction (any namespace named in a binding's ConfigMap is trusted).")
 	flag.StringVar(&clusterDomain, "cluster-domain", controller.DefaultClusterDomain,
 		"Kubernetes DNS cluster domain used for MCP Service handshakes and status addresses; must be a DNS subdomain.")
+	flag.StringVar(&dispatcherImage, "dispatcher-image", os.Getenv("DISPATCHER_IMAGE"),
+		"Image for the code-mode execute_code dispatcher the MCPToolset controller deploys. "+
+			"Falls back to the DISPATCHER_IMAGE env var. Required to reconcile MCPToolsets.")
+	flag.StringVar(&runnerImage, "runner-image", os.Getenv("RUNNER_IMAGE"),
+		"Image for the code-mode runner that OpenShell starts for each execution (make docker-build-runner). "+
+			"Falls back to the RUNNER_IMAGE env var.")
+	flag.StringVar(&codeModeNamespace, "code-mode-namespace", os.Getenv("CODE_MODE_NAMESPACE"),
+		"Namespace the code-mode dispatchers of all MCPToolsets run in. Tenants must not have access to it, "+
+			"because the dispatchers mount the OpenShell gateway identity there. Falls back to the "+
+			"CODE_MODE_NAMESPACE env var, then to the operator pod namespace.")
+	flag.StringVar(&openShellConfigSecret, "openshell-config-secret", os.Getenv("OPENSHELL_CONFIG_SECRET"),
+		"Name of the Secret in the code-mode namespace with the OpenShell gateway settings (keys address, "+
+			"ca.crt, tls.crt, tls.key, and optional workspace). Falls back to the OPENSHELL_CONFIG_SECRET env var. "+
+			"MCPToolsets report Ready=False with reason OpenShellConfigMissing while it is unset or missing.")
+	flag.StringVar(&openShellSandboxNamespace, "openshell-sandbox-namespace", controller.DefaultOpenShellSandboxNamespace,
+		"Namespace the OpenShell Kubernetes driver creates sandbox pods in. Under the restricted NetworkPolicy "+
+			"posture, MCPServers referenced by an MCPToolset admit ingress from this namespace.")
 
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
@@ -188,6 +212,18 @@ func main() {
 		os.Exit(1)
 	}
 	setupLog.Info("NetworkPolicy default posture configured", "posture", defaultPosture)
+	if codeModeNamespace == "" {
+		codeModeNamespace = detectOperatorNamespace()
+	}
+	for flagName, value := range map[string]string{
+		"code-mode-namespace":         codeModeNamespace,
+		"openshell-sandbox-namespace": openShellSandboxNamespace,
+	} {
+		if errs := validation.IsDNS1123Label(value); value != "" && len(errs) > 0 {
+			setupLog.Error(fmt.Errorf("%s", strings.Join(errs, "; ")), "invalid --"+flagName+" value")
+			os.Exit(1)
+		}
+	}
 	// logr exposes no Warn level, so this open-posture security advisory is
 	// logged at Info with a "WARNING:" prefix so it stands out in the log,
 	// making the historical open default visible at startup instead of silent.
@@ -341,6 +377,11 @@ func main() {
 		},
 		WebhookEnabled:        enableWebhook,
 		AdmissionPolicyActive: enableWebhook && admissionPolicy.HasActiveRules(),
+		CodeMode: controller.CodeModeNetworkConfig{
+			Enabled:                   openShellConfigSecret != "" && codeModeNamespace != "",
+			DispatcherNamespace:       codeModeNamespace,
+			OpenShellSandboxNamespace: openShellSandboxNamespace,
+		},
 	}
 	if defaultPosture == controller.PostureRestricted && reconciler.OperatorNamespace == "" {
 		setupLog.Info("Restricted NetworkPolicy posture is set but the operator namespace could not be " +
@@ -381,6 +422,17 @@ func main() {
 	}
 	if err := providers.SetupAll(mgr); err != nil {
 		setupLog.Error(err, "unable to set up gateway providers")
+		os.Exit(1)
+	}
+	if err := (&controller.MCPToolsetReconciler{
+		Client:                mgr.GetClient(),
+		Scheme:                mgr.GetScheme(),
+		DispatcherImage:       dispatcherImage,
+		RunnerImage:           runnerImage,
+		DispatcherNamespace:   codeModeNamespace,
+		OpenShellConfigSecret: openShellConfigSecret,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "MCPToolset")
 		os.Exit(1)
 	}
 	var v1Validator *mcpv1.MCPServerCustomValidator

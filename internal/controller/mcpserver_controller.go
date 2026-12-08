@@ -255,6 +255,11 @@ type MCPServerReconciler struct {
 	// tracked separately from WebhookEnabled: PolicyEnforced is only True when the
 	// webhook is enabled AND rules are actually active.
 	AdmissionPolicyActive bool
+
+	// CodeMode locates the Code Mode dispatchers and OpenShell sandboxes, so
+	// the restricted NetworkPolicy posture can admit them to the MCPServers
+	// that an MCPToolset lists.
+	CodeMode CodeModeNetworkConfig
 }
 
 type handshakeRetryState struct {
@@ -950,6 +955,11 @@ func (r *MCPServerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&networkingv1.NetworkPolicy{}).
 		Owns(&mcpv1alpha1.MCPGatewayBinding{}).
+		Watches(
+			&mcpv1alpha1.MCPToolset{},
+			handler.EnqueueRequestsFromMapFunc(r.findMCPServersForToolset),
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, deletionStartedPredicate())),
+		).
 		Watches(
 			&corev1.Pod{},
 			handler.EnqueueRequestsFromMapFunc(r.findMCPServersForPod),

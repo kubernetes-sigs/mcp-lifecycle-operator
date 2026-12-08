@@ -63,6 +63,9 @@ spec:
           - --logging-configmap-key=log-level
           # Uncomment to enable development-style logging (human-readable, debug level):
           # - --zap-devel
+          # Uncomment to enable Code Mode. The Secret holds the OpenShell gateway
+          # settings and lives in this namespace (or in --code-mode-namespace):
+          # - --openshell-config-secret=openshell-gateway
         image: controller:latest
         name: manager
         ports: []

@@ -186,6 +186,58 @@ For more examples, see the [examples/](./examples/) directory:
 - **[everything-mcp-server](./examples/everything-mcp-server/)** - Deploy the Everything MCP Server
 - **[gateway-integration](./examples/gateway-integration/)** - Expose an MCP server through a gateway
 
+## Code Mode (experimental)
+
+Code mode lets an agent submit a script that composes many MCP tool calls at
+once. The script runs in an isolated sandbox and only the final result is
+returned, instead of the agent round-tripping every individual tool call.
+
+An `MCPToolset` binds a set of `MCPServer` resources and, once reconciled,
+publishes a `status.executeEndpoint`. Kubernetes stays the control plane for
+the MCP servers, and [OpenShell](https://github.com/ai-openshell/openshell) is
+the control plane for code execution. The operator reconciles only the
+long-lived dispatcher. The dispatcher calls the OpenShell gateway API for each
+execution, so the operator is never on the per-execution path.
+
+**Prerequisites:** run an OpenShell gateway that the dispatcher can reach.
+Configure the operator with `--dispatcher-image` and `--runner-image` pointing
+to the images built by `make docker-build-dispatcher` and
+`make docker-build-runner`, respectively. Create a Secret with the gateway
+settings in the code-mode namespace and pass its name in
+`--openshell-config-secret`. The code-mode namespace is the operator namespace
+unless you set `--code-mode-namespace`. See the
+[OpenShell executor notes](./internal/codemode/openshell/README.md) for the
+Secret keys and the sandbox policy.
+
+```bash
+kubectl -n mcp-lifecycle-operator-system create secret generic openshell-gateway \
+  --from-file=address --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
+```
+
+The dispatchers of all toolsets run in the code-mode namespace, because the
+gateway identity in that Secret can create sandboxes with any policy and run
+commands in every sandbox of its OpenShell workspace. Do not grant tenants
+access to that namespace. Toolsets report `Ready=False` with reason
+`OpenShellConfigMissing` while the Secret is not configured or missing. Under
+`--network-policy-default-posture=restricted`, the operator lets the dispatcher
+of a toolset and the OpenShell supervisor pods in the sandbox namespace
+(`--openshell-sandbox-namespace`, default `openshell`) reach the MCP servers that
+the toolset lists.
+
+```bash
+kubectl apply -f examples/mcptoolset-ops.yaml
+kubectl -n codemode wait --for=condition=Ready mcptoolset/ops-toolset
+kubectl -n codemode get mcptoolset ops-toolset -o jsonpath='{.status.executeEndpoint}'
+```
+
+- Example: **[mcptoolset-ops.yaml](./examples/mcptoolset-ops.yaml)**
+
+Use this experimental feature in a trusted cluster environment. The dispatcher
+accepts requests from clients that can reach its Service. Use backends that
+accept unauthenticated MCP requests from the dispatcher and runner. OpenShell
+runs each execution in a fresh sandbox with a default-deny network policy that
+allows only the toolset's MCP servers.
+
 ## Development
 
 ### Prerequisites
