@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -256,6 +257,132 @@ func TestObservedDescriptions(t *testing.T) {
 	}
 	if got := plain.Steps()[0].(observedStep).Description(); got != "" {
 		t.Errorf("undescribed step description = %q", got)
+	}
+}
+
+type delayedAfterFuncContext struct {
+	context.Context
+	parent     context.Context
+	cancelFunc context.CancelFunc
+	release    chan struct{}
+	releaseOne sync.Once
+	callbacks  sync.WaitGroup
+}
+
+func newDelayedAfterFuncContext(parent context.Context) *delayedAfterFuncContext {
+	ctx, cancel := context.WithCancel(parent)
+	return &delayedAfterFuncContext{
+		Context:    ctx,
+		parent:     parent,
+		cancelFunc: cancel,
+		release:    make(chan struct{}),
+	}
+}
+
+// Value hides the embedded cancel context's private key so AfterFunc uses this
+// wrapper, while retaining the parent's values.
+func (c *delayedAfterFuncContext) Value(key any) any {
+	return context.WithoutCancel(c.parent).Value(key)
+}
+
+// AfterFunc delays source callbacks until releaseAndWait. Register callbacks
+// before releaseAndWait; releaseAndWait must follow cancellation.
+func (c *delayedAfterFuncContext) AfterFunc(fn func()) func() bool {
+	c.callbacks.Add(1)
+	stop := context.AfterFunc(c.Context, func() {
+		defer c.callbacks.Done()
+		<-c.release
+		fn()
+	})
+	return func() bool {
+		if stop() {
+			c.callbacks.Done()
+			return true
+		}
+		return false
+	}
+}
+
+func (c *delayedAfterFuncContext) cancel() { c.cancelFunc() }
+
+func (c *delayedAfterFuncContext) releaseAndWait() {
+	c.releaseOne.Do(func() { close(c.release) })
+	c.callbacks.Wait()
+}
+
+func TestDelayedAfterFuncContextContract(t *testing.T) {
+	deadline := time.Now().Add(time.Minute)
+	parent, cancelParent := context.WithDeadline(context.WithValue(context.Background(), testContextKey("parent"), "preserved"), deadline)
+	defer cancelParent()
+	ctx := newDelayedAfterFuncContext(parent)
+	t.Cleanup(func() {
+		ctx.cancel()
+		ctx.releaseAndWait()
+	})
+	gotDeadline, ok := ctx.Deadline()
+	if !ok || !gotDeadline.Equal(deadline) || ctx.Value(testContextKey("parent")) != "preserved" {
+		t.Fatalf("delayed context did not preserve parent deadline/value: %v, %v", gotDeadline, ctx.Value(testContextKey("parent")))
+	}
+	called := make(chan struct{}, 2)
+	stopQueued := ctx.AfterFunc(func() { called <- struct{}{} })
+	if !stopQueued() || stopQueued() {
+		t.Fatal("AfterFunc stop did not report its one-time removal status")
+	}
+	ctx.AfterFunc(func() { called <- struct{}{} })
+	ctx.cancel()
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("Done was not closed synchronously on cancellation")
+	}
+	firstErr, secondErr := ctx.Err(), ctx.Err()
+	if firstErr != context.Canceled || secondErr != firstErr {
+		t.Fatalf("Err after cancellation = %v then %v, want stable context.Canceled", firstErr, secondErr)
+	}
+	select {
+	case <-called:
+		t.Fatal("callback ran before release")
+	default:
+	}
+	ctx.releaseAndWait()
+	select {
+	case <-called:
+	default:
+		t.Fatal("released callback was not run")
+	}
+	select {
+	case <-called:
+		t.Fatal("stopped callback was run")
+	default:
+	}
+
+	parent, cancelParent = context.WithCancel(context.Background())
+	parentCanceled := newDelayedAfterFuncContext(parent)
+	cancelParent()
+	select {
+	case <-parentCanceled.Done():
+	case <-time.After(time.Second):
+		t.Fatal("delayed context did not follow parent cancellation")
+	}
+	if parentCanceled.Err() != context.Canceled {
+		t.Fatalf("parent cancellation Err() = %v, want context.Canceled", parentCanceled.Err())
+	}
+	parentCanceled.releaseAndWait()
+
+	timedOut, cancelTimeout := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelTimeout()
+	expired := newDelayedAfterFuncContext(timedOut)
+	if expired.Err() != context.DeadlineExceeded {
+		t.Fatalf("expired context Err() = %v, want %v", expired.Err(), context.DeadlineExceeded)
+	}
+	expired.releaseAndWait()
+}
+
+func TestContextErrIncludesDetachedSourceCancellation(t *testing.T) {
+	source, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := contextErr(source, context.Background()); err != context.Canceled {
+		t.Fatalf("contextErr() = %v, want %v", err, context.Canceled)
 	}
 }
 

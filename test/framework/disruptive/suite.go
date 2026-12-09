@@ -244,20 +244,12 @@ func runContinualCheck(child *testing.T, ctx context.Context, cfg *envconf.Confi
 		stopCheck()
 		cancelRequests()
 	}()
-	err := ctx.Err()
-	if err == nil {
-		err = requestCtx.Err()
-	}
-	if err != nil {
+	if err := contextErr(ctx, requestCtx); err != nil {
 		child.Errorf("continual setup %q context canceled before initial sample: %v", check.Name, err)
 		return
 	}
 	initialSamplePassed := sample(child, requestCtx, check, cfg)
-	err = ctx.Err()
-	if err == nil {
-		err = requestCtx.Err()
-	}
-	if err != nil {
+	if err := contextErr(ctx, requestCtx); err != nil {
 		child.Errorf("continual setup %q context canceled during initial sample: %v", check.Name, err)
 		return
 	}
@@ -269,7 +261,7 @@ func runContinualCheck(child *testing.T, ctx context.Context, cfg *envconf.Confi
 	ticker := time.NewTicker(check.Interval)
 	defer ticker.Stop()
 	finish := func() {
-		if err := requestCtx.Err(); err != nil {
+		if err := contextErr(ctx, requestCtx); err != nil {
 			child.Errorf("continual sampling context canceled: %v", err)
 		}
 		finalSample(child, setupCtx, check, cfg, budget)
@@ -553,6 +545,13 @@ func sample(t *testing.T, ctx context.Context, check ContinualCheck, cfg *envcon
 	reporter := &sampleT{t: t}
 	callCheck(checkCtx, reporter, check, cfg)
 	return !reporter.failed
+}
+
+func contextErr(ctx, requestCtx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return requestCtx.Err()
 }
 
 func finalSample(t *testing.T, ctx context.Context, check ContinualCheck, cfg *envconf.Config, budget runBudget) {

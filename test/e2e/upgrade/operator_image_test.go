@@ -140,10 +140,6 @@ func TestObserveOperatorImagePublicDiscoveryAndConcurrency(t *testing.T) {
 	cfg := envconf.New().WithClient(client).WithNamespace("config-ns")
 	resources := cfg.Client().Resources("caller-ns")
 	const want = "example.com/operator:v2"
-	got, err := ObserveOperatorImage(context.Background(), cfg)
-	if err != nil || got != want {
-		t.Fatalf("ObserveOperatorImage() = %q, %v; want %q, nil", got, err, want)
-	}
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 4)
@@ -166,6 +162,45 @@ func TestObserveOperatorImagePublicDiscoveryAndConcurrency(t *testing.T) {
 	}
 	if got := server.callerNamespaceRequests.Load(); got != 1 {
 		t.Fatalf("original Resources namespace requests = %d, want 1", got)
+	}
+}
+
+func TestOperatorImageHTTPFixtureShutdown(t *testing.T) {
+	result := make(chan error, 1)
+	started := false
+	t.Run("blocked request", func(t *testing.T) {
+		server := newOperatorImageHTTPFixture(t, "deployments")
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, server.URL+"/apis/apps/v1/namespaces/operator-system/deployments", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+			if err == nil {
+				status := resp.StatusCode
+				if err = resp.Body.Close(); err == nil && status != http.StatusServiceUnavailable {
+					err = fmt.Errorf("status = %d; want %d", status, http.StatusServiceUnavailable)
+				}
+			}
+			result <- err
+		}()
+		select {
+		case <-server.blocked:
+			started = true
+		case <-time.After(time.Second):
+			t.Error("request did not reach blocked handler")
+		}
+	})
+	if !started {
+		t.Fatal("fixture request was not started")
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("request after fixture cleanup: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("fixture cleanup did not release blocked request")
 	}
 }
 
@@ -229,12 +264,16 @@ func operatorImagePod(name string, podLabels map[string]string, uid string, rsUI
 type operatorImageHTTPFixture struct {
 	URL                     string
 	blocked                 chan struct{}
+	shutdown                chan struct{}
 	callerNamespaceRequests atomic.Int32
 }
 
 func newOperatorImageHTTPFixture(t *testing.T, block string) *operatorImageHTTPFixture {
 	t.Helper()
-	serverFixture := &operatorImageHTTPFixture{blocked: make(chan struct{}, 1)}
+	for _, key := range []string{"MCPLO_NAMESPACE", "MCPLO_SA_NAME", "MCPLO_METRICS_SERVICE"} {
+		t.Setenv(key, "")
+	}
+	serverFixture := &operatorImageHTTPFixture{blocked: make(chan struct{}, 1), shutdown: make(chan struct{})}
 	dep, replicasets, pods := operatorImageFixture()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -245,7 +284,11 @@ func newOperatorImageHTTPFixture(t *testing.T, block string) *operatorImageHTTPF
 		}
 		if block != "" && strings.HasSuffix(r.URL.Path, "/"+block) {
 			serverFixture.blocked <- struct{}{}
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-serverFixture.shutdown:
+				http.Error(w, "fixture shutting down", http.StatusServiceUnavailable)
+			}
 			return
 		}
 		switch r.URL.Path {
@@ -279,7 +322,10 @@ func newOperatorImageHTTPFixture(t *testing.T, block string) *operatorImageHTTPF
 		}
 	}))
 	serverFixture.URL = server.URL
-	t.Cleanup(server.Close)
+	t.Cleanup(func() {
+		close(serverFixture.shutdown)
+		server.Close()
+	})
 	return serverFixture
 }
 

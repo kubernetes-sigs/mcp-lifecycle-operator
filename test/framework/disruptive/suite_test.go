@@ -283,7 +283,8 @@ func TestSuiteFaultsAndCancellationSubprocesses(t *testing.T) {
 		{name: "assessment panic joins in-flight sample", mode: "flow-panic", want: []string{"panic in feature step"}, wantOrder: []string{"periodic-finished-marker", "queued-final-marker", "NAMESPACE_DELETE_MARKER"}},
 		{name: "failed disruption still runs both post features", mode: "post-after-failure", want: []string{"disrupt failed", "post-one-ran", "post-two-ran"}},
 		{name: "periodic failure does not suppress flow", mode: "periodic-error", want: []string{"periodic failed", "disrupt-ran", "post-one-ran", "post-two-ran"}},
-		{name: "setup cancellation ends sampling while flow remains active", mode: "setup-cancel-active", want: []string{"continual sampling context canceled", "flow-active-after-setup-cancel", "fresh final sample", "NAMESPACE_DELETE_MARKER"}, countText: "continual sampling context canceled", wantCount: 1},
+		{name: "setup cancellation ends sampling while flow remains active", mode: "setup-cancel-active", want: []string{"continual sampling context canceled", "flow-active-after-setup-cancel", "fresh final sample", "NAMESPACE_DELETE_MARKER"}, omit: []string{"setup-cancel-final-timeout"}, countText: "continual sampling context canceled", wantCount: 1},
+		{name: "detached source cancellation at terminal boundary", mode: "source-cancel-terminal", want: []string{"continual sampling context canceled", "terminal-fresh-final-sample", "TERMINAL_FINAL_SAMPLES=1 NAMESPACE_DELETES=1", "NAMESPACE_DELETE_MARKER"}, omit: []string{"terminal-cancellation-false-green"}, countText: "continual sampling context canceled", wantCount: 1},
 		{name: "Go fail-fast rejected before namespace creation", mode: "parallel", args: []string{"-test.failfast=true"}, want: []string{"does not support -test.failfast"}, omit: []string{"NAMESPACE_CREATE_MARKER"}},
 		{name: "parallel budget checked before namespace creation", mode: "parallel", args: []string{"-test.parallel=1"}, want: []string{"needs at least 2 Go parallel slots"}, omit: []string{"NAMESPACE_CREATE_MARKER"}},
 		{name: "short test deadline fails gracefully", mode: "deadline", args: []string{"-test.timeout=45s"}, want: []string{"periodic request canceled", "final request exhausted its budget", "cleanup-budget-exhausted-marker"}, wantOrder: []string{"final-budget-exhausted-marker", "cleanup-budget-exhausted-marker", "NAMESPACE_DELETE_MARKER"}, omit: []string{"panic: test timed out", "periodic request exceeded work deadline"}},
@@ -335,6 +336,7 @@ func TestSuiteScenarioHelper(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	var namespaceDeletes atomic.Int32
 	crClient := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if _, ok := obj.(*corev1.Namespace); ok {
@@ -346,6 +348,7 @@ func TestSuiteScenarioHelper(t *testing.T) {
 			return c.Create(ctx, obj, opts...)
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			namespaceDeletes.Add(1)
 			if mode == "deadline" {
 				<-ctx.Done()
 				if _, err := fmt.Fprintln(os.Stdout, "cleanup-budget-exhausted-marker"); err != nil {
@@ -556,7 +559,7 @@ func TestSuiteScenarioHelper(t *testing.T) {
 		}.Run(t, testenv)
 	case "setup-cancel-active":
 		var cancel context.CancelFunc
-		started := make(chan struct{})
+		started, finalDone := make(chan struct{}), make(chan struct{})
 		continual := check("cancellation", func(ctx context.Context, _ *testing.T) context.Context {
 			setupCtx, stop := context.WithCancel(ctx)
 			cancel = stop
@@ -567,21 +570,71 @@ func TestSuiteScenarioHelper(t *testing.T) {
 				<-ctx.Done()
 			} else if calls > 2 {
 				reporter.Logf("fresh final sample")
+				close(finalDone)
 			}
 		})
 		Suite{
-			Installations: Installations{Disrupt: []Operation{feature("cancel sample", func(_ context.Context, step *testing.T) {
+			Installations: Installations{Disrupt: []Operation{feature("cancel sample", func(_ context.Context, _ *testing.T) {
 				select {
 				case <-started:
 				case <-time.After(5 * time.Second):
-					step.Error("periodic sample did not start")
+					return
 				}
 				cancel()
-				time.Sleep(20 * time.Millisecond)
-				mark("flow-active-after-setup-cancel")
+				select {
+				case <-finalDone:
+					mark("flow-active-after-setup-cancel")
+				case <-time.After(time.Second):
+					mark("setup-cancel-final-timeout")
+				}
 			})}},
 			Tests: Tests{Continual: []ContinualCheck{continual}},
 		}.Run(t, testenv)
+	case "source-cancel-terminal":
+		var source *delayedAfterFuncContext
+		var finalSamples atomic.Int32
+		var calls atomic.Int32
+		passed := t.Run("terminal", func(trial *testing.T) {
+			Suite{
+				Installations: Installations{Disrupt: []Operation{feature("cancel source", func(_ context.Context, _ *testing.T) {
+					source.cancel()
+				})}},
+				Tests: Tests{
+					PreDisrupt: []Operation{func(string) features.Feature {
+						return features.New("derive source").Assess("run", func(ctx context.Context, _ *testing.T, _ *envconf.Config) context.Context {
+							source = newDelayedAfterFuncContext(ctx)
+							return source
+						}).Feature()
+					}},
+					Continual: []ContinualCheck{{Name: "detached", Interval: time.Hour,
+						Setup: func(context.Context, *testing.T, *envconf.Config) context.Context {
+							return context.WithValue(context.Background(), testContextKey("terminal"), "retained")
+						},
+						Check: func(ctx context.Context, reporter T, _ *envconf.Config) {
+							if calls.Add(1) != 2 {
+								return
+							}
+							finalSamples.Add(1)
+							if ctx.Err() != nil {
+								reporter.Errorf("terminal final sample context canceled: %v", ctx.Err())
+							}
+							if ctx.Value(testContextKey("terminal")) != "retained" {
+								reporter.Errorf("terminal final sample lost setup value")
+							}
+							if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) <= 0 || time.Until(deadline) > sampleTimeout {
+								reporter.Errorf("terminal final sample has no bounded deadline")
+							}
+							mark("terminal-fresh-final-sample")
+							source.releaseAndWait()
+						},
+					}},
+				},
+			}.Run(trial, testenv)
+		})
+		if passed {
+			mark("terminal-cancellation-false-green")
+		}
+		fmt.Printf("TERMINAL_FINAL_SAMPLES=%d NAMESPACE_DELETES=%d\n", finalSamples.Load(), namespaceDeletes.Load())
 	case "cancel":
 		var cancel context.CancelFunc
 		started := make(chan struct{})

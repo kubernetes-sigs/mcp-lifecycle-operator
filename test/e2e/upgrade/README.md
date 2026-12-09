@@ -34,13 +34,15 @@ The complete scenario is selected by `make test-upgrade`. For direct invocation,
 
 ```sh
 go test -tags=e2e ./test/e2e/upgrade -profile=pre-upgrade
-# Upgrade the operator on the same cluster.
+# Complete the operator upgrade on the same cluster, including its rollout.
 go test -tags=e2e ./test/e2e/upgrade -profile=post-upgrade
 ```
 
 Both invocations must use the same cluster and run ID. Run only one upgrade lifecycle per cluster at a time. No run-ID environment variable or platform-specific parameter is required: the default is exactly `-0xDEEDBEEF`. Set `UPGRADE_TEST_RUN_ID` to override it, or register a custom `RunIDResolver` from an imported package's `init` function. An empty resolver result selects the default; a resolver error fails the hook.
 
 The test creates a run-specific namespace named `mcp-upgrade-<run-hash>` and stores `mcp-upgrade-test-state` in that namespace. It records the observed pre-upgrade operator image reference; post-upgrade must observe a different reference before changing workloads. A pre hook removes a leftover namespace only when its namespace name, run ID, hash label, and nonempty create token prove test ownership. Foreign or ambiguous namespaces are never adopted or deleted. Successful pre retains both workloads and state. Post fails if the namespace, state, image evidence, or baseline is missing or invalid. It does not recreate workloads, capture a new baseline, or turn cleanup into a passing test. Namespace cleanup removes the co-located state through Kubernetes garbage collection; if post never runs, remove the retained owned namespace or delete the disposable cluster.
+
+Run post only after the externally managed upgrade and operator rollout have completed; the hook does not wait for an ongoing rollout. Once the baseline and namespace ownership are validated, cleanup runs after both successful and failed post checks. If cleanup removes the retained namespace and state, start a fresh lifecycle with pre instead of retrying post. Early validation failures do not delete unverified fixtures, and cleanup failures can leave owned leftovers for a later pre hook.
 
 ## Reuse in platform integration tests
 
@@ -73,4 +75,4 @@ Choose the integration point that matches who owns the test lifecycle:
 
    Execute `prepare`, then `baseline`, then the platform upgrade, and finally `post`. Stop before the upgrade if preparation or the baseline transition fails. The caller owns namespace creation and cleanup. Use an environment whose filters do not skip these required features; profile mode labels select the complete hooks, not these individual builders.
 
-   The builders share a `*upgrade.State`, populated when features execute rather than when they are constructed. Separate-process tests can persist the completed baseline with `SaveState` and restore it with `LoadState`; set `State.OperatorImage` to the observed pre-upgrade reference before saving. `SaveState` writes into `State.Namespace`; `LoadState` derives the run namespace from the expected run ID, so separate-process callers must use that deterministic namespace. For through-upgrade sampling, add `StableAvailabilityCheck(state)` to `disruptive.Suite.Tests.Continual`. A custom `disruptive.Suite` can combine these operations with other checks and owns its namespace lifecycle and native subtest scheduling.
+   This example shares a `*upgrade.State` in memory within one process, populated when features execute rather than when they are constructed. For separate-process execution, use the pre/post-upgrade hooks above; they resolve the run ID, manage the deterministic namespace, observe the operator image, and save/load the baseline. The arbitrary-namespace example does not configure persisted State. For through-upgrade sampling, add `StableAvailabilityCheck(state)` to `disruptive.Suite.Tests.Continual`. A custom `disruptive.Suite` can combine these operations with other checks and owns its namespace lifecycle and native subtest scheduling.

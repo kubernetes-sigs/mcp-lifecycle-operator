@@ -53,7 +53,8 @@ const (
 
 var tierOrder = []Tier{Explicit, Platform, Fallback}
 
-// Registry holds tier-keyed locators and caches the discovery result.
+// Registry holds tier-keyed locators and caches the discovery result. Register
+// locators during initialization; do not register concurrently with discovery.
 type Registry struct {
 	tiers        map[Tier]LocateFunc
 	discoverOnce sync.Once
@@ -63,7 +64,8 @@ type Registry struct {
 
 var defaultRegistry Registry
 
-// Register adds a locator to the default registry at the given tier.
+// Register adds a locator to the default registry at the given tier. Register
+// during initialization, before concurrent discovery begins.
 func Register(tier Tier, fn LocateFunc) {
 	defaultRegistry.Register(tier, fn)
 }
@@ -78,6 +80,7 @@ func MustDiscoverOperatorOnce(ctx context.Context, cfg *envconf.Config, t testin
 }
 
 // Register adds a locator at the given tier, replacing any existing one.
+// Register during initialization, before concurrent discovery begins.
 func (r *Registry) Register(tier Tier, fn LocateFunc) {
 	if r.tiers == nil {
 		r.tiers = make(map[Tier]LocateFunc)
@@ -86,11 +89,13 @@ func (r *Registry) Register(tier Tier, fn LocateFunc) {
 }
 
 func (r *Registry) DiscoverOperator(ctx context.Context, cfg *envconf.Config) (OperatorRef, error) {
-	r.ensureDefaults()
 	var result OperatorRef
 	matched := false
 	for _, tier := range tierOrder {
 		fn, ok := r.tiers[tier]
+		if !ok {
+			fn, ok = defaultLocator(tier)
+		}
 		if !ok {
 			continue
 		}
