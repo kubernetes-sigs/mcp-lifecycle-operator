@@ -100,6 +100,11 @@ kuadrant-test-crds: kustomize ## Download Kuadrant CRDs for unit tests.
 	$(KUSTOMIZE) build 'https://github.com/Kuadrant/mcp-gateway/config/crd?ref=$(MCP_GATEWAY_VERSION)' \
 		-o $(KUADRANT_TEST_CRD_DIR)/
 
+.PHONY: verify-grafana-dashboard
+verify-grafana-dashboard: kustomize ## Validate Grafana dashboard JSON and PromQL references.
+	# Absolutize so relative LOCALBIN paths survive the script's cd into config/grafana.
+	KUSTOMIZE="$(abspath $(KUSTOMIZE))" ./hack/verify-grafana-dashboard.sh
+
 .PHONY: test
 # The main run is untagged, so it exercises the production build - including the
 # cmd/coverage_noop.go stub that actually ships. A second run, tag-scoped and
@@ -107,7 +112,7 @@ kuadrant-test-crds: kustomize ## Download Kuadrant CRDs for unit tests.
 # coverage-flushing logic, compiled only under the e2ecoverage tag) without
 # re-running the untagged ./cmd tests (loglevel, tlsconfig, envtest, ...) that
 # the first run already covered; both profiles are uploaded to Codecov. See #177.
-test: manifests generate fmt vet setup-envtest kuadrant-test-crds ## Run tests.
+test: manifests generate fmt vet setup-envtest kuadrant-test-crds verify-grafana-dashboard ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" \
 		go test $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...) -coverprofile $(COVER_PROFILE)
 	go test -tags e2ecoverage -run 'Coverage|Flusher' ./cmd/... -coverprofile $(COVER_PROFILE_E2ECOVERAGE)
