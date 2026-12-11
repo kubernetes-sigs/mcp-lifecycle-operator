@@ -85,6 +85,61 @@ func TestCommandOutputHelper(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestResolveContainerTool(t *testing.T) {
+	for _, tc := range []struct {
+		name, configured string
+		available        []string
+		want             string
+		wantErr          bool
+	}{
+		{name: "docker preferred", available: []string{"docker", "podman"}, want: "docker"},
+		{name: "podman fallback", available: []string{"podman"}, want: "podman"},
+		{name: "nerdctl fallback", available: []string{"nerdctl"}, want: "nerdctl"},
+		{name: "none available", wantErr: true},
+		{name: "configured executable path", configured: "/custom/bin/container-tool", want: "/custom/bin/container-tool"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, tool := range tc.available {
+				if err := os.WriteFile(filepath.Join(dir, tool), nil, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", dir)
+			t.Setenv("CONTAINER_TOOL", tc.configured)
+			got, err := resolveContainerTool()
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "install Docker, Podman, or nerdctl") || !strings.Contains(err.Error(), "set CONTAINER_TOOL") {
+					t.Fatalf("resolveContainerTool() error = %v, want install/set guidance", err)
+				}
+				return
+			}
+			if err != nil || filepath.Base(got) != filepath.Base(tc.want) {
+				t.Fatalf("resolveContainerTool() = %q, %v; want %q", got, err, tc.want)
+			}
+			if tc.configured != "" && got != tc.configured {
+				t.Fatalf("configured tool changed from %q to %q", tc.configured, got)
+			}
+		})
+	}
+}
+
+func TestBuildAndLoadOperatorImageDoesNotFallbackFromConfiguredTool(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "docker-called")
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nprintf called > "+marker+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CONTAINER_TOOL", "missing-container-tool")
+	if err := buildAndLoadOperatorImage(t.Context(), "test-cluster", "example.com/operator:upgrade", "/repo"); err == nil {
+		t.Fatal("buildAndLoadOperatorImage succeeded with missing configured tool")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("fell back to Docker despite configured tool failure: %v", err)
+	}
+}
+
 func TestBuildAndLoadOperatorImageUsesContainerToolArchive(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

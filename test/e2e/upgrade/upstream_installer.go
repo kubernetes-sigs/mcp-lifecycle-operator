@@ -344,9 +344,9 @@ func runInputCluster(ctx context.Context, cfg *envconf.Config, cluster string, i
 }
 
 func buildAndLoadOperatorImage(ctx context.Context, cluster, image, repoRoot string) error {
-	tool := os.Getenv("CONTAINER_TOOL")
-	if tool == "" {
-		tool = "docker"
+	tool, err := resolveContainerTool()
+	if err != nil {
+		return err
 	}
 	if _, err := run(ctx, tool, "build", "--target", "production", "-t", image, repoRoot); err != nil {
 		return fmt.Errorf("build image: %w", err)
@@ -365,6 +365,18 @@ func buildAndLoadOperatorImage(ctx context.Context, cluster, image, repoRoot str
 		return fmt.Errorf("load image archive into Kind: %w", err)
 	}
 	return nil
+}
+
+func resolveContainerTool() (string, error) {
+	if tool := os.Getenv("CONTAINER_TOOL"); tool != "" {
+		return tool, nil
+	}
+	for _, tool := range []string{"docker", "podman", "nerdctl"} {
+		if path, err := exec.LookPath(tool); err == nil {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("no container build tool found; install Docker, Podman, or nerdctl, or set CONTAINER_TOOL")
 }
 
 func run(ctx context.Context, name string, args ...string) ([]byte, error) {
