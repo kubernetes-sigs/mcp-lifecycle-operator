@@ -240,7 +240,7 @@ test-e2e: ## Run the e2e tests (requires operator already deployed, see deploy-t
 	go test -tags=e2e ./test/e2e/ -count=1 -timeout 1h
 
 .PHONY: setup-test-upgrade
-setup-test-upgrade test-upgrade: export KIND_EXPERIMENTAL_PROVIDER := $(or $(KIND_EXPERIMENTAL_PROVIDER),$(filter docker podman nerdctl,$(CONTAINER_TOOL)))
+setup-test-upgrade test-upgrade: export KIND_EXPERIMENTAL_PROVIDER := $(or $(KIND_EXPERIMENTAL_PROVIDER),$(if $(filter environment% command%,$(origin CONTAINER_TOOL)),$(filter docker podman nerdctl,$(CONTAINER_TOOL))))
 setup-test-upgrade: ## Create a fresh dedicated Kind cluster with an isolated kubeconfig for upgrade tests.
 	@command -v $(KIND) >/dev/null 2>&1 || { echo "Kind is not installed."; exit 1; }
 	@clusters="$$($(KIND) get clusters)"; \

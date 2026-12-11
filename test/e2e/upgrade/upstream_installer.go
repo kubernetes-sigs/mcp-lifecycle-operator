@@ -127,11 +127,8 @@ func (i *upstreamInstaller) prepareUpgrade(ctx context.Context, cfg *envconf.Con
 		return fmt.Errorf("locate current working tree: %w", err)
 	}
 	repoRoot := strings.TrimSpace(string(root))
-	if err := buildOperatorImage(ctx, i.upgradeImage, repoRoot); err != nil {
-		return fmt.Errorf("build current operator image: %w", err)
-	}
-	if _, err := run(ctx, "kind", "load", "docker-image", i.upgradeImage, "--name", i.cluster); err != nil {
-		return fmt.Errorf("load current operator image into Kind: %w", err)
+	if err := buildAndLoadOperatorImage(ctx, i.cluster, i.upgradeImage, repoRoot); err != nil {
+		return fmt.Errorf("prepare current operator image: %w", err)
 	}
 	manifests, err := runCluster(ctx, cfg, i.cluster, "kustomize", filepath.Join(repoRoot, "config/default"))
 	if err != nil {
@@ -346,13 +343,28 @@ func runInputCluster(ctx context.Context, cfg *envconf.Config, cluster string, i
 	return runInput(ctx, input, "kubectl", append(kubectlArgs, args...)...)
 }
 
-func buildOperatorImage(ctx context.Context, image, repoRoot string) error {
+func buildAndLoadOperatorImage(ctx context.Context, cluster, image, repoRoot string) error {
 	tool := os.Getenv("CONTAINER_TOOL")
 	if tool == "" {
 		tool = "docker"
 	}
-	_, err := run(ctx, tool, "build", "--target", "production", "-t", image, repoRoot)
-	return err
+	if _, err := run(ctx, tool, "build", "--target", "production", "-t", image, repoRoot); err != nil {
+		return fmt.Errorf("build image: %w", err)
+	}
+
+	archiveDir, err := os.MkdirTemp("", "mcp-lifecycle-operator-image-")
+	if err != nil {
+		return fmt.Errorf("create image archive directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(archiveDir) }()
+	archive := filepath.Join(archiveDir, "image.tar")
+	if _, err := run(ctx, tool, "save", "--output", archive, image); err != nil {
+		return fmt.Errorf("export image: %w", err)
+	}
+	if _, err := run(ctx, "kind", "load", "image-archive", archive, "--name", cluster); err != nil {
+		return fmt.Errorf("load image archive into Kind: %w", err)
+	}
+	return nil
 }
 
 func run(ctx context.Context, name string, args ...string) ([]byte, error) {

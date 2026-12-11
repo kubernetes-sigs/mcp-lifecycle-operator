@@ -85,42 +85,108 @@ func TestCommandOutputHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func TestBuildOperatorImageUsesConfiguredContainerTool(t *testing.T) {
+func TestBuildAndLoadOperatorImageUsesContainerToolArchive(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
+		tool        string
 		defaultTool bool
+		failStage   string
 	}{
-		{name: "configured tool"},
 		{name: "default docker", defaultTool: true},
+		{name: "configured podman", tool: "podman"},
+		{name: "build failure", defaultTool: true, failStage: "build"},
+		{name: "save failure", tool: "podman", failStage: "save"},
+		{name: "kind load failure", defaultTool: true, failStage: "load"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			tool := filepath.Join(dir, "fake-container")
+			tool := tc.tool
 			if tc.defaultTool {
-				tool = filepath.Join(dir, "docker")
+				tool = "docker"
 				t.Setenv("CONTAINER_TOOL", "")
-				t.Setenv("PATH", dir)
 			} else {
 				t.Setenv("CONTAINER_TOOL", tool)
 			}
-			argsFile := filepath.Join(dir, "args")
-			t.Setenv("CONTAINER_TOOL_ARGS", argsFile)
-			script := []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CONTAINER_TOOL_ARGS\"\n")
-			if err := os.WriteFile(tool, script, 0o700); err != nil {
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("FAIL_STAGE", tc.failStage)
+			t.Setenv("BUILD_ARGS", filepath.Join(dir, "build-args"))
+			t.Setenv("SAVE_ARGS", filepath.Join(dir, "save-args"))
+			t.Setenv("KIND_ARGS", filepath.Join(dir, "kind-args"))
+			t.Setenv("ARCHIVE_PATH", filepath.Join(dir, "archive-path"))
+
+			containerScript := `#!/bin/sh
+case "$1" in
+build)
+  printf '%s\n' "$@" > "$BUILD_ARGS"
+  [ "$FAIL_STAGE" != build ] || exit 7
+  ;;
+save)
+  printf '%s\n' "$@" > "$SAVE_ARGS"
+  printf '%s\n' "$3" > "$ARCHIVE_PATH"
+  [ "$FAIL_STAGE" != save ] || exit 7
+  printf 'archive-content' > "$3"
+  ;;
+*) exit 8 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(dir, tool), []byte(containerScript), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := buildOperatorImage(t.Context(), "example.com/operator:upgrade", "/repo root"); err != nil {
+			// A configured Podman run must not accidentally invoke Docker.
+			if !tc.defaultTool {
+				if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nexit 9\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			kindScript := `#!/bin/sh
+printf '%s\n' "$@" > "$KIND_ARGS"
+[ "$1" = load ] && [ "$2" = image-archive ] || exit 8
+[ -f "$3" ] || exit 9
+[ "$(cat "$3")" = archive-content ] || exit 10
+[ "$FAIL_STAGE" != load ] || exit 7
+printf '%s\n' "$3" > "$ARCHIVE_PATH"
+`
+			if err := os.WriteFile(filepath.Join(dir, "kind"), []byte(kindScript), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			got, err := os.ReadFile(argsFile)
-			if err != nil {
-				t.Fatal(err)
+
+			err := buildAndLoadOperatorImage(t.Context(), "test-cluster", "example.com/operator:upgrade", "/repo root")
+			if tc.failStage == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertFileContents(t, os.Getenv("BUILD_ARGS"), "build\n--target\nproduction\n-t\nexample.com/operator:upgrade\n/repo root\n")
+				archivePath, err := os.ReadFile(os.Getenv("ARCHIVE_PATH"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				archive := strings.TrimSpace(string(archivePath))
+				assertFileContents(t, os.Getenv("SAVE_ARGS"), "save\n--output\n"+archive+"\nexample.com/operator:upgrade\n")
+				assertFileContents(t, os.Getenv("KIND_ARGS"), "load\nimage-archive\n"+archive+"\n--name\ntest-cluster\n")
+			} else {
+				if err == nil || !strings.Contains(err.Error(), tc.failStage) {
+					t.Fatalf("error = %v, want %q failure", err, tc.failStage)
+				}
 			}
-			want := "build\n--target\nproduction\n-t\nexample.com/operator:upgrade\n/repo root\n"
-			if string(got) != want {
-				t.Fatalf("container build args = %q, want %q", got, want)
+			if archivePath, readErr := os.ReadFile(os.Getenv("ARCHIVE_PATH")); readErr == nil {
+				if _, statErr := os.Stat(strings.TrimSpace(string(archivePath))); !os.IsNotExist(statErr) {
+					t.Errorf("image archive was not removed: %v", statErr)
+				}
+			} else if tc.failStage == "load" {
+				t.Fatalf("Kind did not record archive path: %v", readErr)
 			}
 		})
+	}
+}
+
+func assertFileContents(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatalf("%s contents = %q, want %q", path, got, want)
 	}
 }
 
