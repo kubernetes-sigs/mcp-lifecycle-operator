@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
@@ -116,6 +117,65 @@ func TestRegistry_DiscoverOperator_EmptyRegistryReturnsDefaults(t *testing.T) {
 	}
 	if ref != want {
 		t.Errorf("expected defaults %+v, got %+v", want, ref)
+	}
+}
+
+func TestRegistry_DiscoverOperator_ConcurrentColdStart(t *testing.T) {
+	t.Setenv("MCPLO_NAMESPACE", "")
+	t.Setenv("MCPLO_SA_NAME", "")
+	t.Setenv("MCPLO_METRICS_SERVICE", "")
+
+	const (
+		iterations = 5
+		workers    = 8
+	)
+	defaults := OperatorRef{
+		Namespace:          DefaultNamespace,
+		ServiceAccountName: DefaultServiceAccountName,
+		MetricsServiceName: DefaultMetricsServiceName,
+	}
+	customPlatform := OperatorRef{Namespace: "custom-platform-ns"}
+	for _, tc := range []struct {
+		name             string
+		platform         OperatorRef
+		registerPlatform bool
+		want             OperatorRef
+	}{
+		{name: "defaults", want: defaults},
+		{
+			name:             "custom platform",
+			platform:         customPlatform,
+			registerPlatform: true,
+			want:             OperatorRef{Namespace: customPlatform.Namespace, ServiceAccountName: defaults.ServiceAccountName, MetricsServiceName: defaults.MetricsServiceName},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for iteration := range iterations {
+				r := &Registry{}
+				if tc.registerPlatform {
+					r.Register(Platform, makeLocateFunc(tc.platform))
+				}
+				var wg sync.WaitGroup
+				refs := make([]OperatorRef, workers)
+				errs := make([]error, workers)
+				for i := range refs {
+					wg.Add(1)
+					go func(i int) {
+						defer wg.Done()
+						refs[i], errs[i] = r.DiscoverOperator(context.Background(), nil)
+					}(i)
+				}
+				wg.Wait()
+				for i := range refs {
+					if errs[i] != nil {
+						t.Fatalf("iteration %d: DiscoverOperator() error = %v", iteration, errs[i])
+					}
+					if refs[i] != tc.want {
+						t.Errorf("iteration %d: DiscoverOperator() = %+v, want %+v", iteration, refs[i], tc.want)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -233,7 +293,7 @@ func TestRegistry_MustDiscoverOperatorOnce_CachesResult(t *testing.T) {
 	}
 }
 
-func TestRegistry_Register_OverridesEnsureDefaults(t *testing.T) {
+func TestRegistry_Register_OverridesDefaultOnFirstDiscovery(t *testing.T) {
 	r := &Registry{}
 	custom := func(_ context.Context, _ *envconf.Config) (OperatorRef, error) {
 		return OperatorRef{Namespace: "custom-ns", ServiceAccountName: "custom-sa", MetricsServiceName: "custom-svc"}, nil
@@ -242,6 +302,18 @@ func TestRegistry_Register_OverridesEnsureDefaults(t *testing.T) {
 
 	ref := mustDiscover(t, r)
 	if ref.Namespace != "custom-ns" {
-		t.Errorf("Namespace = %q, want %q (ensureDefaults should not overwrite)", ref.Namespace, "custom-ns")
+		t.Errorf("Namespace = %q, want %q (default should not overwrite)", ref.Namespace, "custom-ns")
+	}
+}
+
+func TestRegistry_Register_AfterDiscoveryOverridesDefault(t *testing.T) {
+	r := &Registry{}
+	mustDiscover(t, r)
+
+	custom := OperatorRef{Namespace: "custom-ns", ServiceAccountName: "custom-sa", MetricsServiceName: "custom-svc"}
+	r.Register(Platform, makeLocateFunc(custom))
+
+	if got := mustDiscover(t, r); got != custom {
+		t.Errorf("DiscoverOperator() = %+v, want %+v", got, custom)
 	}
 }
