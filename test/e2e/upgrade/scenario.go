@@ -29,6 +29,7 @@ import (
 	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/framework/disruptive"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
@@ -91,11 +92,18 @@ func PrepareFeature(ns string, state *State) features.Feature {
 			}
 			stableName := randomScenarioName("upgrade-stable")
 			mutableName := randomScenarioName("upgrade-mutable")
+			policyClient, err := kubernetes.NewForConfig(cfg.Client().RESTConfig())
+			if err != nil {
+				t.Fatal(fmt.Errorf("create probe policy client: %w", err))
+			}
+			if err := createProbeIngressPolicy(ctx, policyClient, ns, stableName, mutableName); err != nil {
+				t.Fatal(err)
+			}
 			for _, item := range []struct {
 				name string
 				dst  *framework.UpgradeResources
 			}{{stableName, &state.Stable}, {mutableName, &state.Mutable}} {
-				server := framework.NewMCPServer(item.name, ns, framework.WithReplicas(1))
+				server := framework.NewMCPServer(item.name, ns, framework.WithPort(probeMCPPort), framework.WithReplicas(1))
 				if err := createMCPServer(ctx, cfg, server); err != nil {
 					t.Fatal(err)
 				}

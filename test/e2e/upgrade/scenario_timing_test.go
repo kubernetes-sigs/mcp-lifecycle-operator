@@ -70,6 +70,9 @@ func TestScenarioFeaturesReadStateWhenExecuted(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
+			if pod.Labels[probePodLabel] != "true" {
+				t.Errorf("created probe pod lacks network-policy label: %v", pod.Labels)
+			}
 			pod.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}
 			pod.UID, pod.ResourceVersion = "probe-uid", "1"
 			pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "probe", Ready: true}}}

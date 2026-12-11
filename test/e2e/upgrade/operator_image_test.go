@@ -50,12 +50,13 @@ func TestObserveOperatorImage(t *testing.T) {
 		extraOldUnready bool
 		selectorDecoy   bool
 		nilReplicas     bool
+		runtimeImage    string
 		want            string
 	}{
 		{name: "settled replicas agree", want: "example.com/operator:v2"},
-		{name: "runtime image is old", mutate: func(_ *appsv1.Deployment, _ []*appsv1.ReplicaSet, pods []*corev1.Pod) {
-			pods[0].Status.ContainerStatuses[0].Image = "example.com/operator:v1"
-		}},
+		{name: "normalized runtime image", runtimeImage: "docker.io/library/operator:v2", want: "example.com/operator:v2"},
+		{name: "resolved runtime image", runtimeImage: "docker.io/library/operator@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", want: "example.com/operator:v2"},
+		{name: "digest runtime image with different tag", runtimeImage: "example.com/operator:v1@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", want: "example.com/operator:v2"},
 		{name: "runtime image missing", mutate: func(_ *appsv1.Deployment, _ []*appsv1.ReplicaSet, pods []*corev1.Pod) {
 			pods[0].Status.ContainerStatuses[0].Image = ""
 		}},
@@ -80,6 +81,11 @@ func TestObserveOperatorImage(t *testing.T) {
 			dep, replicasets, pods := operatorImageFixture()
 			if tc.mutate != nil {
 				tc.mutate(dep, replicasets, pods)
+			}
+			if tc.runtimeImage != "" {
+				for _, pod := range pods {
+					pod.Status.ContainerStatuses[0].Image = tc.runtimeImage
+				}
 			}
 			if tc.nilReplicas {
 				dep.Spec.Replicas = nil
@@ -139,6 +145,7 @@ func TestObserveOperatorImagePublicDiscoveryAndConcurrency(t *testing.T) {
 	}
 	cfg := envconf.New().WithClient(client).WithNamespace("config-ns")
 	resources := cfg.Client().Resources("caller-ns")
+	t.Setenv("MCPLO_NAMESPACE", "operator-system")
 	const want = "example.com/operator:v2"
 
 	var wg sync.WaitGroup

@@ -27,8 +27,10 @@ import (
 
 	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -38,6 +40,12 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
+)
+
+const (
+	probePodLabel      = "upgrade-test.mcp.x-k8s.io/probe"
+	probePodLabelValue = "true"
+	probeMCPPort       = int32(8080)
 )
 
 type mcpProbe struct {
@@ -58,13 +66,39 @@ func deleteProbePod(ctx context.Context, probe *mcpProbe) error {
 	return err
 }
 
+func createProbeIngressPolicy(ctx context.Context, client kubernetes.Interface, namespace, stableName, mutableName string) error {
+	_, err := client.NetworkingV1().NetworkPolicies(namespace).Create(ctx, probeIngressPolicy(namespace, stableName, mutableName), metav1.CreateOptions{})
+	if err != nil {
+		return fmt.Errorf("create in-cluster probe ingress policy: %w", err)
+	}
+	return nil
+}
+
+func probeIngressPolicy(namespace, stableName, mutableName string) *networkingv1.NetworkPolicy {
+	protocol := corev1.ProtocolTCP
+	port := intstr.FromInt32(probeMCPPort)
+	return &networkingv1.NetworkPolicy{
+		Name: "upgrade-probe-ingress", Namespace: namespace,
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "mcp-server", Operator: metav1.LabelSelectorOpIn, Values: []string{stableName, mutableName},
+			}}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From:  []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{probePodLabel: probePodLabelValue}}}},
+				Ports: []networkingv1.NetworkPolicyPort{{Protocol: &protocol, Port: &port}},
+			}},
+		},
+	}
+}
+
 func createProbePod(ctx context.Context, cfg *envconf.Config, namespace, name string) (*mcpProbe, error) {
 	client, err := kubernetes.NewForConfig(cfg.Client().RESTConfig())
 	if err != nil {
 		return nil, fmt.Errorf("create in-cluster probe client: %w", err)
 	}
 	pod := &corev1.Pod{
-		Name: name, Namespace: namespace,
+		Name: name, Namespace: namespace, Labels: map[string]string{probePodLabel: probePodLabelValue},
 		Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{
 			Name: "probe", Image: framework.UpgradeProbeImage, Command: []string{"python", "-c", "import time; time.sleep(3600)"},
 		}}},
@@ -91,7 +125,7 @@ with urllib.request.urlopen(req, timeout=2) as r:
 func probeMCP(ctx context.Context, probe *mcpProbe, namespace, service string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	url := fmt.Sprintf("http://%s.%s.svc:8080/mcp", service, namespace)
+	url := fmt.Sprintf("http://%s.%s.svc:%d/mcp", service, namespace, probeMCPPort)
 	options := &corev1.PodExecOptions{Container: "probe", Command: []string{"python", "-c", pythonMCPProbe, url}, Stdout: true, Stderr: true}
 	req := probe.client.CoreV1().RESTClient().Post().Resource("pods").Name(probe.pod).Namespace(probe.ns).SubResource("exec").
 		VersionedParams(options, scheme.ParameterCodec)

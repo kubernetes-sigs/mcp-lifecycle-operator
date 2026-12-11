@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +83,45 @@ func TestCommandOutputHelper(t *testing.T) {
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+func TestBuildOperatorImageUsesConfiguredContainerTool(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		defaultTool bool
+	}{
+		{name: "configured tool"},
+		{name: "default docker", defaultTool: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tool := filepath.Join(dir, "fake-container")
+			if tc.defaultTool {
+				tool = filepath.Join(dir, "docker")
+				t.Setenv("CONTAINER_TOOL", "")
+				t.Setenv("PATH", dir)
+			} else {
+				t.Setenv("CONTAINER_TOOL", tool)
+			}
+			argsFile := filepath.Join(dir, "args")
+			t.Setenv("CONTAINER_TOOL_ARGS", argsFile)
+			script := []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CONTAINER_TOOL_ARGS\"\n")
+			if err := os.WriteFile(tool, script, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := buildOperatorImage(t.Context(), "example.com/operator:upgrade", "/repo root"); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "build\n--target\nproduction\n-t\nexample.com/operator:upgrade\n/repo root\n"
+			if string(got) != want {
+				t.Fatalf("container build args = %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 func TestValidateImageTransition(t *testing.T) {

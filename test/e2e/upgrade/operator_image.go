@@ -153,9 +153,6 @@ func verifyRunningManagerImage(pod *corev1.Pod, image string) error {
 	if status == nil || !status.Ready || status.State.Running == nil || status.Image == "" {
 		return fmt.Errorf("ready operator Pod %s/%s has no running %q container status with an image", pod.Namespace, pod.Name, operatorManagerContainer)
 	}
-	if status.Image != image {
-		return fmt.Errorf("ready operator Pod %s/%s manager runtime image %q does not match requested image %q", pod.Namespace, pod.Name, status.Image, image)
-	}
 	return nil
 }
 

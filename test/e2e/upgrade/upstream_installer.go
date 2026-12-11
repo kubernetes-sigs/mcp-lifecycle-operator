@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -126,7 +127,7 @@ func (i *upstreamInstaller) prepareUpgrade(ctx context.Context, cfg *envconf.Con
 		return fmt.Errorf("locate current working tree: %w", err)
 	}
 	repoRoot := strings.TrimSpace(string(root))
-	if _, err := run(ctx, "docker", "build", "--target", "production", "-t", i.upgradeImage, repoRoot); err != nil {
+	if err := buildOperatorImage(ctx, i.upgradeImage, repoRoot); err != nil {
 		return fmt.Errorf("build current operator image: %w", err)
 	}
 	if _, err := run(ctx, "kind", "load", "docker-image", i.upgradeImage, "--name", i.cluster); err != nil {
@@ -343,6 +344,15 @@ func runInputCluster(ctx context.Context, cfg *envconf.Config, cluster string, i
 		kubectlArgs = append(kubectlArgs, "--kubeconfig", cfg.KubeconfigFile())
 	}
 	return runInput(ctx, input, "kubectl", append(kubectlArgs, args...)...)
+}
+
+func buildOperatorImage(ctx context.Context, image, repoRoot string) error {
+	tool := os.Getenv("CONTAINER_TOOL")
+	if tool == "" {
+		tool = "docker"
+	}
+	_, err := run(ctx, tool, "build", "--target", "production", "-t", image, repoRoot)
+	return err
 }
 
 func run(ctx context.Context, name string, args ...string) ([]byte, error) {
