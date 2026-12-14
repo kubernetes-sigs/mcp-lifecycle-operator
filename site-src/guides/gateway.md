@@ -126,6 +126,9 @@ The operator includes a reference integration controller for the `httproute` pro
 !!! note
     The operator checks for the HTTPRoute CRD at startup. If Gateway API CRDs are not installed, the `httproute` controller is skipped. Install them and restart the operator to enable it.
 
+!!! warning "Restricted NetworkPolicy posture"
+    Under the operator's restricted NetworkPolicy posture, the `httproute` provider only admits the Gateway namespace to the MCP server, so the gateway's data-plane pods have to run there. This is the default for Istio, but Envoy Gateway runs them in its controller namespace by default: enable its [Gateway Namespace Mode](https://gateway.envoyproxy.io/docs/tasks/operations/gateway-namespace-mode/) or set `spec.network.ingressFrom` on the MCPServer. See [Production readiness](../operating/production.md#network-isolation).
+
 ### ConfigMap Format
 
 The `httproute` provider reads its configuration from a ConfigMap:
