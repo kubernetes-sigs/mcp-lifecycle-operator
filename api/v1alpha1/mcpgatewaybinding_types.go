@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -49,6 +50,15 @@ type MCPGatewayBindingStatus struct {
 	// The MCPServer reconciler reflects this into MCPServer status.
 	// +optional
 	URL string `json:"url,omitempty"`
+
+	// IngressSources are the sources the gateway uses to reach the MCP server
+	// (e.g. the gateway's data-plane pods and, for brokered gateways, the broker),
+	// set by the integration controller. Under the operator's restricted
+	// NetworkPolicy posture they are admitted to the MCP server port unless the
+	// MCPServer sets spec.network.ingressFrom.
+	// +listType=atomic
+	// +optional
+	IngressSources []networkingv1.NetworkPolicyPeer `json:"ingressSources,omitempty"`
 
 	// Conditions represent the latest available observations of the binding's state.
 	//

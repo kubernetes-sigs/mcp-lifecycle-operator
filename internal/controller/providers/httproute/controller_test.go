@@ -493,6 +493,9 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		Expect(registered.Reason).To(Equal(reasonRouteNotAccepted))
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 
+		By("reporting the Gateway namespace as ingress source")
+		Expect(binding.Status.IngressSources).To(Equal(providers.NamespaceIngressSources(testGatewayNS)))
+
 		By("setting PublicAddressPending once the gateway accepts the route but no public hostname is available")
 		setHTTPRouteAccepted(ctx, route)
 
@@ -993,6 +996,11 @@ var _ = Describe("HTTPRoute Provider Controller", func() {
 		By("verifying the HTTPRoute was cleaned up")
 		err = k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, route)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "stale HTTPRoute should be deleted")
+
+		By("verifying the ingress sources were cleared")
+		binding := &mcpv1alpha1.MCPGatewayBinding{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, binding)).To(Succeed())
+		Expect(binding.Status.IngressSources).To(BeEmpty())
 	})
 
 	It("should not delete stale HTTPRoute owned by a different controller", func() {

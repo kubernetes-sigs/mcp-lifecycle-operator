@@ -23,6 +23,8 @@ import (
 	"net/netip"
 	"strings"
 
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -230,11 +232,13 @@ func UpdateBindingStatus(
 	binding *mcpv1alpha1.MCPGatewayBinding,
 	status metav1.ConditionStatus,
 	reason, message, url string,
+	ingressSources []networkingv1.NetworkPolicyPeer,
 ) error {
 	existing := meta.FindStatusCondition(binding.Status.Conditions, mcpcontroller.ConditionTypeRegistered)
 	if existing != nil && existing.Status == status && existing.Reason == reason &&
 		existing.Message == message && binding.Status.URL == url &&
-		existing.ObservedGeneration == binding.Generation {
+		existing.ObservedGeneration == binding.Generation &&
+		equality.Semantic.DeepEqual(binding.Status.IngressSources, ingressSources) {
 		return nil
 	}
 
@@ -247,8 +251,26 @@ func UpdateBindingStatus(
 	}
 	meta.SetStatusCondition(&binding.Status.Conditions, condition)
 	binding.Status.URL = url
+	binding.Status.IngressSources = ingressSources
 
 	return sw.Update(ctx, binding)
+}
+
+// NamespaceIngressSources returns one ingress source per distinct, non-empty
+// namespace, each selecting the whole namespace. Gateway data-plane and broker
+// pods carry implementation-specific labels, so the namespace is the narrowest
+// source a provider can describe portably.
+func NamespaceIngressSources(namespaces ...string) []networkingv1.NetworkPolicyPeer {
+	var peers []networkingv1.NetworkPolicyPeer
+	seen := make(map[string]bool, len(namespaces))
+	for _, ns := range namespaces {
+		if ns == "" || seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		peers = append(peers, mcpcontroller.NamespaceNamePeer(ns))
+	}
+	return peers
 }
 
 // Annotation keys record each binding's resolved Service, Gateway, and Kuadrant

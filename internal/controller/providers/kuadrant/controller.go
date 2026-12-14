@@ -341,6 +341,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		gwNamespace = ext.Namespace
 	}
 
+	// The broker (extension namespace) discovers tools and the Gateway's
+	// data-plane pods forward tool calls; both must reach the MCP server.
+	ingressSources := providers.NamespaceIngressSources(cfg.extensionNamespace, gwNamespace)
+
 	// Record the Gateway (resolved via the extension's targetRef) so
 	// findBindingsForGateway can select this binding on Gateway events without
 	// reading the uncached ConfigMap. Stamp regardless of extension readiness so
@@ -357,7 +361,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			msg = readyCond.Message
 		}
 		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
-			reasonExtensionNotReady, msg, "")
+			reasonExtensionNotReady, msg, "", ingressSources)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
@@ -396,7 +400,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if !providers.IsHTTPRouteAccepted(route, gwName, gwNamespace) {
 		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
-			reasonRouteNotAccepted, "Waiting for gateway to accept HTTPRoute", "")
+			reasonRouteNotAccepted, "Waiting for gateway to accept HTTPRoute", "", ingressSources)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
@@ -411,19 +415,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			msg = readyCond.Message
 		}
 		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
-			reasonRegistrationNotReady, msg, "")
+			reasonRegistrationNotReady, msg, "", ingressSources)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
 	ep, resolveErr := r.resolvePublicEndpoint(ctx, ext)
 	if resolveErr != nil {
 		return ctrl.Result{}, providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
-			mcpcontroller.ReasonGatewayNotRegistered, resolveErr.Error(), "")
+			mcpcontroller.ReasonGatewayNotRegistered, resolveErr.Error(), "", ingressSources)
 	}
 	if ep == nil {
 		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
 			mcpcontroller.ReasonPublicAddressPending,
-			"Waiting for public address: MCPGatewayExtension has no publicHost and no public listener hostname available", "")
+			"Waiting for public address: MCPGatewayExtension has no publicHost and no public listener hostname available", "", ingressSources)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
@@ -435,7 +439,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	return ctrl.Result{}, providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionTrue,
-		mcpcontroller.ReasonGatewayRegistered, statusMsg, statusURL)
+		mcpcontroller.ReasonGatewayRegistered, statusMsg, statusURL, ingressSources)
 }
 
 func isExtensionReady(ext *kuadrantapi.MCPGatewayExtension) bool {
@@ -618,7 +622,7 @@ func (r *Reconciler) setNotRegistered(
 	if err := r.deleteStaleResources(ctx, binding); err != nil {
 		return err
 	}
-	return providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse, mcpcontroller.ReasonGatewayNotRegistered, message, "")
+	return providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse, mcpcontroller.ReasonGatewayNotRegistered, message, "", nil)
 }
 
 func (r *Reconciler) deleteStaleResources(ctx context.Context, binding *mcpv1alpha1.MCPGatewayBinding) error {

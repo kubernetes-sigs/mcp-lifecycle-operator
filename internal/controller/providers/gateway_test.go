@@ -19,10 +19,12 @@ package providers
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -637,7 +639,7 @@ func TestUpdateBindingStatus(t *testing.T) {
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(binding).WithObjects(binding).Build()
 
-		err := UpdateBindingStatus(context.Background(), c.Status(), binding, metav1.ConditionTrue, "Ready", "all good", "http://example.com/mcp")
+		err := UpdateBindingStatus(context.Background(), c.Status(), binding, metav1.ConditionTrue, "Ready", "all good", "http://example.com/mcp", nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -676,7 +678,7 @@ func TestUpdateBindingStatus(t *testing.T) {
 				},
 			}).Build()
 
-		err := UpdateBindingStatus(context.Background(), c.Status(), binding, metav1.ConditionTrue, "Ready", "all good", "http://example.com/mcp")
+		err := UpdateBindingStatus(context.Background(), c.Status(), binding, metav1.ConditionTrue, "Ready", "all good", "http://example.com/mcp", nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -684,6 +686,99 @@ func TestUpdateBindingStatus(t *testing.T) {
 			t.Errorf("expected 0 status updates (no-op), got %d", calls)
 		}
 	})
+
+	registered := func() mcpv1alpha1.MCPGatewayBindingStatus {
+		return mcpv1alpha1.MCPGatewayBindingStatus{
+			URL: "http://example.com/mcp",
+			Conditions: []metav1.Condition{{
+				Type:               "Registered",
+				Status:             metav1.ConditionTrue,
+				Reason:             "Ready",
+				Message:            "all good",
+				ObservedGeneration: 1,
+			}},
+		}
+	}
+
+	t.Run("updates when only the ingress sources change", func(t *testing.T) {
+		binding := &mcpv1alpha1.MCPGatewayBinding{
+			Name: "b", Namespace: "default", Generation: 1,
+			Status: registered(),
+		}
+		calls := 0
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(binding).WithObjects(binding).
+			WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, client client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					calls++
+					return client.Status().Update(ctx, obj, opts...)
+				},
+			}).Build()
+
+		sources := NamespaceIngressSources("mcp-system", "gateway-system")
+		err := UpdateBindingStatus(context.Background(), c.Status(), binding, metav1.ConditionTrue, "Ready", "all good", "http://example.com/mcp", sources)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 1 {
+			t.Errorf("expected 1 status update, got %d", calls)
+		}
+		persisted := &mcpv1alpha1.MCPGatewayBinding{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(binding), persisted); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(persisted.Status.IngressSources, sources) {
+			t.Errorf("persisted ingressSources = %#v, want %#v", persisted.Status.IngressSources, sources)
+		}
+	})
+
+	t.Run("clears the ingress sources", func(t *testing.T) {
+		status := registered()
+		status.IngressSources = NamespaceIngressSources("gateway-system")
+		binding := &mcpv1alpha1.MCPGatewayBinding{
+			Name: "b", Namespace: "default", Generation: 1,
+			Status: status,
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(binding).WithObjects(binding).Build()
+
+		err := UpdateBindingStatus(context.Background(), c.Status(), binding, metav1.ConditionTrue, "Ready", "all good", "http://example.com/mcp", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		persisted := &mcpv1alpha1.MCPGatewayBinding{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(binding), persisted); err != nil {
+			t.Fatal(err)
+		}
+		if len(persisted.Status.IngressSources) != 0 {
+			t.Errorf("persisted ingressSources = %#v, want none", persisted.Status.IngressSources)
+		}
+	})
+}
+
+func TestNamespaceIngressSources(t *testing.T) {
+	peer := func(ns string) networkingv1.NetworkPolicyPeer {
+		return networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"kubernetes.io/metadata.name": ns},
+			},
+		}
+	}
+	tests := []struct {
+		name       string
+		namespaces []string
+		want       []networkingv1.NetworkPolicyPeer
+	}{
+		{name: "one peer per namespace in order", namespaces: []string{"mcp-system", "gateway-system"}, want: []networkingv1.NetworkPolicyPeer{peer("mcp-system"), peer("gateway-system")}},
+		{name: "deduplicates", namespaces: []string{"gateway-system", "gateway-system"}, want: []networkingv1.NetworkPolicyPeer{peer("gateway-system")}},
+		{name: "skips empty namespaces", namespaces: []string{"", "gateway-system"}, want: []networkingv1.NetworkPolicyPeer{peer("gateway-system")}},
+		{name: "no namespaces", namespaces: nil, want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NamespaceIngressSources(tt.namespaces...); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("NamespaceIngressSources() = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
 }
 
 func TestRefKey(t *testing.T) {

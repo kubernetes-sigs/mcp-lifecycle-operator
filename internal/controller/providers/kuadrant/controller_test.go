@@ -516,6 +516,9 @@ var _ = Describe("Kuadrant Provider Controller", func() {
 		Expect(registered.Reason).To(Equal(reasonRouteNotAccepted))
 		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
 
+		By("reporting the shared extension and Gateway namespace once as ingress source")
+		Expect(binding.Status.IngressSources).To(Equal(providers.NamespaceIngressSources("gateway-ns")))
+
 		By("setting Registered=False (RegistrationNotReady) once the route is accepted but registration is not ready")
 		setHTTPRouteAccepted(ctx, route)
 
@@ -540,6 +543,55 @@ var _ = Describe("Kuadrant Provider Controller", func() {
 		Expect(registered).NotTo(BeNil())
 		Expect(registered.Status).To(Equal(metav1.ConditionTrue))
 		Expect(binding.Status.URL).To(Equal("http://myserver.mcp.local/mcp"))
+	})
+
+	It("should report the broker and Gateway namespaces as ingress sources and clear them when unregistered", func() {
+		ensureGatewayNamespace(ctx)
+		createMCPServer()
+		ext := &kuadrantapi.MCPGatewayExtension{
+			Name:      "cross-ns-extension",
+			Namespace: testNamespace,
+			Spec: kuadrantapi.MCPGatewayExtensionSpec{
+				PublicHost: "myserver.mcp.local",
+				TargetRef: kuadrantapi.TargetReference{
+					Group:       "gateway.networking.k8s.io",
+					Kind:        "Gateway",
+					Name:        "my-gateway",
+					Namespace:   "gateway-ns",
+					SectionName: "mcps",
+				},
+			},
+		}
+		ext.SetGroupVersionKind(kuadrantapi.SchemeGroupVersion.WithKind("MCPGatewayExtension"))
+		Expect(k8sClient.Create(ctx, ext)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, ext) }()
+		ext.Status.Conditions = []metav1.Condition{{
+			Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now(),
+		}}
+		Expect(k8sClient.Status().Update(ctx, ext)).To(Succeed())
+
+		data := validConfigData()
+		data[configKeyExtensionName] = "cross-ns-extension"
+		data[configKeyExtensionNamespace] = testNamespace
+		createConfigMap(data)
+		createBinding()
+
+		_, err := doReconcile()
+		Expect(err).NotTo(HaveOccurred())
+
+		binding := &mcpv1alpha1.MCPGatewayBinding{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, binding)).To(Succeed())
+		Expect(binding.Status.IngressSources).To(Equal(providers.NamespaceIngressSources(testNamespace, "gateway-ns")))
+
+		By("clearing the ingress sources once the extension is gone")
+		Expect(k8sClient.Delete(ctx, ext)).To(Succeed())
+		_, err = doReconcile()
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: bindingName, Namespace: testNamespace}, binding)).To(Succeed())
+		Expect(meta.FindStatusCondition(binding.Status.Conditions, mcpcontroller.ConditionTypeRegistered).Reason).
+			To(Equal(mcpcontroller.ReasonGatewayNotRegistered))
+		Expect(binding.Status.IngressSources).To(BeEmpty())
 	})
 
 	It("should not set Registered=True when MCPServerRegistration is not ready", func() {

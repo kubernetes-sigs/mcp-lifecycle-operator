@@ -24,10 +24,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
+	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
 )
 
 var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingress)", func() {
@@ -40,6 +42,25 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 			APIReader:                   k8sClient,
 			NetworkPolicyDefaultPosture: PostureRestricted,
 		}
+	}
+
+	// createReportedBinding creates the MCPServer's binding with the ingress
+	// sources a gateway provider would report in its status.
+	createReportedBinding := func(mcpServer *mcpv1.MCPServer, sources ...networkingv1.NetworkPolicyPeer) *mcpv1alpha1.MCPGatewayBinding {
+		binding := &mcpv1alpha1.MCPGatewayBinding{
+			Name:      gatewayBindingName(mcpServer.Name),
+			Namespace: mcpServer.Namespace,
+			Spec: mcpv1alpha1.MCPGatewayBindingSpec{
+				MCPServerRef: mcpServer.Name,
+				Provider:     mcpServer.Spec.Gateway.Provider,
+				ConfigRef:    mcpServer.Spec.Gateway.ConfigRef,
+			},
+		}
+		Expect(controllerutil.SetControllerReference(mcpServer, binding, k8sClient.Scheme())).To(Succeed())
+		Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+		binding.Status.IngressSources = sources
+		Expect(k8sClient.Status().Update(ctx, binding)).To(Succeed())
+		return binding
 	}
 
 	It("should emit deny-by-default ingress when no IngressFrom is set", func() {
@@ -157,18 +178,13 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 		Expect(netpol.Spec.Ingress[0].From[0].PodSelector).NotTo(BeNil())
 	})
 
-	It("should admit the gateway namespace for a gateway-routed server with no IngressFrom", func() {
-		gwConfig := &corev1.ConfigMap{
-			Name: "gw-cfg-resolvable", Namespace: "default",
-			Data: map[string]string{gatewayConfigKeyNamespace: "gateway-system"},
-		}
-		Expect(k8sClient.Create(ctx, gwConfig)).To(Succeed())
-		defer func() { _ = k8sClient.Delete(ctx, gwConfig) }()
-
+	It("should admit the reported gateway ingress source for a gateway-routed server with no IngressFrom", func() {
 		mcpServer := newTestMCPServer("test-netpol-gw-resolvable")
 		mcpServer.Spec.Gateway = &mcpv1.GatewaySpec{Provider: "httproute", ConfigRef: "gw-cfg-resolvable"}
 		Expect(k8sClient.Create(ctx, mcpServer)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, mcpServer) }()
+		binding := createReportedBinding(mcpServer, NamespaceNamePeer("gateway-system"))
+		defer func() { _ = k8sClient.Delete(ctx, binding) }()
 
 		Expect(restrictedReconciler().reconcileNetworkPolicy(ctx, mcpServer)).To(Succeed())
 
@@ -189,7 +205,7 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 		Expect(netpol.Spec.Ingress[0].Ports[0].Port.IntValue()).To(Equal(8080))
 	})
 
-	It("should stay deny-by-default for a gateway-routed server whose gateway config cannot be resolved", func() {
+	It("should stay deny-by-default for a gateway-routed server before the gateway reports ingress sources", func() {
 		mcpServer := newTestMCPServer("test-netpol-gw-unresolvable")
 		mcpServer.Spec.Gateway = &mcpv1.GatewaySpec{Provider: "httproute", ConfigRef: "gw-cfg-absent"}
 		Expect(k8sClient.Create(ctx, mcpServer)).To(Succeed())
@@ -239,13 +255,6 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 	})
 
 	It("should admit both the operator and the gateway for a gateway-routed server", func() {
-		gwConfig := &corev1.ConfigMap{
-			Name: "gw-cfg-operator", Namespace: "default",
-			Data: map[string]string{gatewayConfigKeyNamespace: "gateway-system"},
-		}
-		Expect(k8sClient.Create(ctx, gwConfig)).To(Succeed())
-		defer func() { _ = k8sClient.Delete(ctx, gwConfig) }()
-
 		reconciler := restrictedReconciler()
 		reconciler.OperatorNamespace = "mcp-operator-system"
 		reconciler.OperatorPodLabels = map[string]string{"control-plane": "controller-manager"}
@@ -254,6 +263,8 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 		mcpServer.Spec.Gateway = &mcpv1.GatewaySpec{Provider: "httproute", ConfigRef: "gw-cfg-operator"}
 		Expect(k8sClient.Create(ctx, mcpServer)).To(Succeed())
 		defer func() { _ = k8sClient.Delete(ctx, mcpServer) }()
+		binding := createReportedBinding(mcpServer, NamespaceNamePeer("gateway-system"))
+		defer func() { _ = k8sClient.Delete(ctx, binding) }()
 
 		Expect(reconciler.reconcileNetworkPolicy(ctx, mcpServer)).To(Succeed())
 

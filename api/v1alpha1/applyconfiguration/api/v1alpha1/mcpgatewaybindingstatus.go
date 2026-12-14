@@ -19,7 +19,8 @@ limitations under the License.
 package v1alpha1
 
 import (
-	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
+	v1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
 // MCPGatewayBindingStatusApplyConfiguration represents a declarative configuration of the MCPGatewayBindingStatus type for use
@@ -30,13 +31,19 @@ type MCPGatewayBindingStatusApplyConfiguration struct {
 	// URL is the gateway endpoint URL, set by the integration controller.
 	// The MCPServer reconciler reflects this into MCPServer status.
 	URL *string `json:"url,omitempty"`
+	// IngressSources are the sources the gateway uses to reach the MCP server
+	// (e.g. the gateway's data-plane pods and, for brokered gateways, the broker),
+	// set by the integration controller. Under the operator's restricted
+	// NetworkPolicy posture they are admitted to the MCP server port unless the
+	// MCPServer sets spec.network.ingressFrom.
+	IngressSources []v1.NetworkPolicyPeer `json:"ingressSources,omitempty"`
 	// Conditions represent the latest available observations of the binding's state.
 	//
 	// Standard condition types:
 	// - "Registered": The integration controller has processed this binding
 	// and created the necessary gateway resources.
 	//
-	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
+	Conditions []metav1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 }
 
 // MCPGatewayBindingStatusApplyConfiguration constructs a declarative configuration of the MCPGatewayBindingStatus type for use with
@@ -53,10 +60,20 @@ func (b *MCPGatewayBindingStatusApplyConfiguration) WithURL(value string) *MCPGa
 	return b
 }
 
+// WithIngressSources adds the given value to the IngressSources field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the IngressSources field.
+func (b *MCPGatewayBindingStatusApplyConfiguration) WithIngressSources(values ...v1.NetworkPolicyPeer) *MCPGatewayBindingStatusApplyConfiguration {
+	for i := range values {
+		b.IngressSources = append(b.IngressSources, values[i])
+	}
+	return b
+}
+
 // WithConditions adds the given value to the Conditions field in the declarative configuration
 // and returns the receiver, so that objects can be build by chaining "With" function invocations.
 // If called multiple times, values provided by each call will be appended to the Conditions field.
-func (b *MCPGatewayBindingStatusApplyConfiguration) WithConditions(values ...*v1.ConditionApplyConfiguration) *MCPGatewayBindingStatusApplyConfiguration {
+func (b *MCPGatewayBindingStatusApplyConfiguration) WithConditions(values ...*metav1.ConditionApplyConfiguration) *MCPGatewayBindingStatusApplyConfiguration {
 	for i := range values {
 		if values[i] == nil {
 			panic("nil value passed to WithConditions")

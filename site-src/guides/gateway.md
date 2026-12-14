@@ -290,6 +290,7 @@ Any provider needs to:
 2. Read configuration from the ConfigMap referenced by `spec.configRef`
 3. Create provider-specific resources owned by the binding (for automatic cleanup)
 4. Update the binding status with a `Registered` condition and optionally set `status.url`
+5. Report in `status.ingressSources` the sources your gateway uses to reach the MCP server (for example the namespace of its data-plane pods), as NetworkPolicy peers. Under the operator's restricted NetworkPolicy posture, only these sources (plus the operator itself) are admitted to the MCP server port, so tool calls through the gateway are blocked if they are missing
 
 The MCPServer controller reflects the binding status automatically - your provider only needs to manage the `MCPGatewayBinding` status, not the MCPServer status directly.
 
