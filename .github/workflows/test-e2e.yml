@@ -58,6 +58,11 @@ jobs:
       fail-fast: false
       matrix:
         provider: [httproute, kuadrant]
+        include:
+          # httproute stays on the open posture until the restricted gateway peer
+          # covers Envoy Gateway's proxy namespace (kubernetes-sigs/mcp-lifecycle-operator#513).
+          - provider: kuadrant
+            posture: restricted
     steps:
       - name: Clone the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,9 +84,13 @@ jobs:
 
       - name: Deploy operator and cloud-provider-kind
         run: make deploy-test-e2e-gateway
+        env:
+          E2E_NETWORK_POLICY_POSTURE: ${{ matrix.posture }}
 
       - name: Run gateway e2e tests
         run: make test-e2e-gateway GATEWAY_PROVIDER=${{ matrix.provider }}
+        env:
+          E2E_NETWORK_POLICY_POSTURE: ${{ matrix.posture }}
 
   e2e-coverage:
     name: E2E code coverage

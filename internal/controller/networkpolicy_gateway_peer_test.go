@@ -25,12 +25,29 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
+	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
 )
+
+// gatewayPeerTestScheme registers the types gatewayIngressPeers reads, matching
+// the manager scheme rather than mutating the shared client-go scheme.
+func gatewayPeerTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := mcpv1alpha1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
 
 func gatewayServer(configRef string, network *mcpv1.NetworkConfig) *mcpv1.MCPServer {
 	s := postureTestServer("gw-server", network)
@@ -241,7 +258,7 @@ func TestGatewayIngressPeers(t *testing.T) {
 	for _, tc := range tt {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(gatewayPeerTestScheme(t)).
 				WithObjects(tc.objects...).
 				Build()
 			r := &MCPServerReconciler{Client: fakeClient, APIReader: fakeClient, NetworkPolicyDefaultPosture: tc.posture}
@@ -254,6 +271,190 @@ func TestGatewayIngressPeers(t *testing.T) {
 				t.Fatalf("gatewayIngressPeers() = %#v, want %#v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestGatewayIngressPeersBoundGatewayNamespace(t *testing.T) {
+	const (
+		gwNamespace  = "gateway-system"
+		extNamespace = "mcp-system"
+		serverUID    = types.UID("server-uid")
+	)
+
+	kuadrantServer := func() *mcpv1.MCPServer {
+		s := kuadrantGatewayServer("gw-config", nil)
+		s.UID = serverUID
+		return s
+	}
+	httprouteServer := func() *mcpv1.MCPServer {
+		s := gatewayServer("gw-config", nil)
+		s.UID = serverUID
+		return s
+	}
+	configMap := func(data map[string]string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{Name: "gw-config", Namespace: "default", Data: data}
+	}
+	extConfig := configMap(map[string]string{kuadrantConfigKeyExtensionNamespace: extNamespace})
+	binding := func(gatewayRef string, ownerUID types.UID) *mcpv1alpha1.MCPGatewayBinding {
+		b := &mcpv1alpha1.MCPGatewayBinding{
+			Name:      gatewayBindingName("gw-server"),
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: mcpv1.GroupVersion.String(),
+				Kind:       mcpv1.MCPServerKind,
+				Name:       "gw-server",
+				UID:        ownerUID,
+				Controller: new(true),
+			}},
+		}
+		if gatewayRef != "" {
+			b.Annotations = map[string]string{gatewayRefAnnotation: gatewayRef}
+		}
+		return b
+	}
+	peers := func(namespaces ...string) []networkingv1.NetworkPolicyPeer {
+		out := make([]networkingv1.NetworkPolicyPeer, 0, len(namespaces))
+		for _, ns := range namespaces {
+			out = append(out, namespaceNamePeer(ns))
+		}
+		return out
+	}
+
+	tt := []struct {
+		name    string
+		server  *mcpv1.MCPServer
+		objects []client.Object
+		want    []networkingv1.NetworkPolicyPeer
+	}{
+		{
+			name:    "admits the broker and the Gateway namespace recorded on the binding",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig, binding(gwNamespace+"/mcp-gateway", serverUID)},
+			want:    peers(extNamespace, gwNamespace),
+		},
+		{
+			name:    "deduplicates when the Gateway shares the extension namespace",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig, binding(extNamespace+"/mcp-gateway", serverUID)},
+			want:    peers(extNamespace),
+		},
+		{
+			name:    "admits only the broker until the binding exists",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig},
+			want:    peers(extNamespace),
+		},
+		{
+			name:    "admits only the broker until the provider records the Gateway",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig, binding("", serverUID)},
+			want:    peers(extNamespace),
+		},
+		{
+			name:    "ignores a binding not controlled by this MCPServer",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig, binding(gwNamespace+"/mcp-gateway", "other-uid")},
+			want:    peers(extNamespace),
+		},
+		{
+			name:    "ignores a gateway-ref without a namespace separator",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig, binding("mcp-gateway", serverUID)},
+			want:    peers(extNamespace),
+		},
+		{
+			name:    "ignores a gateway-ref with an empty namespace",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig, binding("/mcp-gateway", serverUID)},
+			want:    peers(extNamespace),
+		},
+		{
+			name:    "ignores a gateway-ref with an invalid namespace",
+			server:  kuadrantServer(),
+			objects: []client.Object{extConfig, binding("Not_A_Namespace/mcp-gateway", serverUID)},
+			want:    peers(extNamespace),
+		},
+		{
+			name:    "admits the Gateway namespace even without extension-namespace",
+			server:  kuadrantServer(),
+			objects: []client.Object{configMap(map[string]string{"extension-name": "my-ext"}), binding(gwNamespace+"/mcp-gateway", serverUID)},
+			want:    peers(gwNamespace),
+		},
+		{
+			name:   "httproute deduplicates the recorded Gateway namespace with gateway-namespace",
+			server: httprouteServer(),
+			objects: []client.Object{
+				configMap(map[string]string{gatewayConfigKeyNamespace: gwNamespace}),
+				binding(gwNamespace+"/mcp-gateway", serverUID),
+			},
+			want: peers(gwNamespace),
+		},
+		{
+			name:   "httproute admits a recorded Gateway namespace that differs",
+			server: httprouteServer(),
+			objects: []client.Object{
+				configMap(map[string]string{gatewayConfigKeyNamespace: gwNamespace}),
+				binding("other-ns/mcp-gateway", serverUID),
+			},
+			want: peers(gwNamespace, "other-ns"),
+		},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(gatewayPeerTestScheme(t)).
+				WithObjects(tc.objects...).
+				Build()
+			r := &MCPServerReconciler{Client: fakeClient, APIReader: fakeClient, NetworkPolicyDefaultPosture: PostureRestricted}
+
+			got, err := r.gatewayIngressPeers(context.Background(), tc.server)
+			if err != nil {
+				t.Fatalf("gatewayIngressPeers() unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("gatewayIngressPeers() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+// bindingGetErrorClient fails only Gets of MCPGatewayBinding, so the ConfigMap
+// read succeeds and the binding read path is exercised in isolation.
+type bindingGetErrorClient struct {
+	client.Client
+	err error
+}
+
+func (c bindingGetErrorClient) Get(
+	ctx context.Context,
+	key client.ObjectKey,
+	obj client.Object,
+	opts ...client.GetOption,
+) error {
+	if _, ok := obj.(*mcpv1alpha1.MCPGatewayBinding); ok {
+		return c.err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestGatewayIngressPeersPropagatesBindingGetError(t *testing.T) {
+	base := fake.NewClientBuilder().
+		WithScheme(gatewayPeerTestScheme(t)).
+		WithObjects(&corev1.ConfigMap{
+			Name: "gw-config", Namespace: "default",
+			Data: map[string]string{kuadrantConfigKeyExtensionNamespace: "mcp-system"},
+		}).
+		Build()
+	errClient := bindingGetErrorClient{Client: base, err: errors.New("boom")}
+	r := &MCPServerReconciler{Client: errClient, APIReader: base, NetworkPolicyDefaultPosture: PostureRestricted}
+
+	got, err := r.gatewayIngressPeers(context.Background(), kuadrantGatewayServer("gw-config", nil))
+	if err == nil {
+		t.Fatalf("gatewayIngressPeers() expected an error, got peers %#v", got)
+	}
+	if got != nil {
+		t.Fatalf("gatewayIngressPeers() expected nil peers on error, got %#v", got)
 	}
 }
 
@@ -279,7 +480,7 @@ func (c getErrorClient) Get(
 // deny-by-default, so a transient read blip cannot overwrite an existing
 // gateway-allowing policy.
 func TestGatewayIngressPeersPropagatesGetError(t *testing.T) {
-	base := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	base := fake.NewClientBuilder().WithScheme(gatewayPeerTestScheme(t)).Build()
 	errClient := getErrorClient{Client: base, err: errors.New("boom")}
 	r := &MCPServerReconciler{
 		Client:                      errClient,

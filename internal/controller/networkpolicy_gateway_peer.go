@@ -25,10 +25,12 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
+	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
 )
 
 const (
@@ -50,6 +52,11 @@ const (
 	// under which the kuadrant provider records the namespace of the
 	// MCPGatewayExtension (and its broker) that fronts an MCPServer.
 	kuadrantConfigKeyExtensionNamespace = "extension-namespace"
+
+	// gatewayRefAnnotation mirrors providers.AnnotationGatewayRef — the
+	// MCPGatewayBinding annotation under which the gateway providers record the
+	// resolved Gateway as "<namespace>/<name>".
+	gatewayRefAnnotation = "mcp.x-k8s.io/gateway-ref"
 
 	// namespaceNameLabel is the immutable label Kubernetes sets on every
 	// namespace, holding the namespace's own name. Selecting on it lets an
@@ -91,7 +98,13 @@ func namespaceNamePeer(namespace string) networkingv1.NetworkPolicyPeer {
 //   - kuadrant: the ConfigMap key "extension-namespace" identifies the namespace
 //     of the MCPGatewayExtension broker that connects upstream to the MCPServer.
 //
-// The derived peer is a namespaceSelector matching the resolved namespace.
+// For every provider, the Gateway namespace the provider recorded on the
+// MCPGatewayBinding (gateway-ref annotation) is admitted as well, so the
+// Gateway's data-plane pods can forward requests even when they run outside the
+// namespace resolved above (e.g. a kuadrant broker and its Gateway commonly
+// live in different namespaces).
+//
+// Each derived peer is a namespaceSelector matching a resolved namespace.
 // That is the narrowest source the operator can determine portably: gateway
 // data-plane pods and broker pods carry implementation-specific labels (Envoy
 // Gateway, Istio, and the kuadrant broker differ), so a podSelector cannot be
@@ -127,7 +140,19 @@ func (r *MCPServerReconciler) gatewayIngressPeers(
 	if err != nil {
 		return nil, fmt.Errorf("resolving gateway namespace for MCPServer %q: %w", mcpServer.Name, err)
 	}
-	if namespace == "" {
+	var namespaces []string
+	if namespace != "" {
+		namespaces = append(namespaces, namespace)
+	}
+	gwNamespace, err := r.boundGatewayNamespace(ctx, mcpServer)
+	if err != nil {
+		return nil, fmt.Errorf("resolving bound Gateway namespace for MCPServer %q: %w", mcpServer.Name, err)
+	}
+	if gwNamespace != "" && gwNamespace != namespace {
+		namespaces = append(namespaces, gwNamespace)
+	}
+
+	if len(namespaces) == 0 {
 		logger.Info(
 			"Restricted posture: could not resolve gateway namespace; ingress remains deny-by-default",
 			keyName, mcpServer.Name,
@@ -135,7 +160,36 @@ func (r *MCPServerReconciler) gatewayIngressPeers(
 		return nil, nil
 	}
 
-	return []networkingv1.NetworkPolicyPeer{namespaceNamePeer(namespace)}, nil
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(namespaces))
+	for _, ns := range namespaces {
+		peers = append(peers, namespaceNamePeer(ns))
+	}
+	return peers, nil
+}
+
+// boundGatewayNamespace returns the namespace of the Gateway the provider
+// resolved for the MCPServer, as recorded on its MCPGatewayBinding. It returns
+// an empty string while the binding or annotation does not exist yet, when the
+// binding is not controlled by this MCPServer, or when the recorded namespace is
+// not a valid namespace name. The binding is owned by the MCPServer, so a later
+// annotation change re-triggers this reconcile.
+func (r *MCPServerReconciler) boundGatewayNamespace(ctx context.Context, mcpServer *mcpv1.MCPServer) (string, error) {
+	binding := &mcpv1alpha1.MCPGatewayBinding{}
+	key := client.ObjectKey{Name: gatewayBindingName(mcpServer.Name), Namespace: mcpServer.Namespace}
+	if err := r.Get(ctx, key, binding); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	if !metav1.IsControlledBy(binding, mcpServer) {
+		return "", nil
+	}
+	namespace, _, ok := strings.Cut(binding.Annotations[gatewayRefAnnotation], "/")
+	if !ok || len(validation.IsDNS1123Label(namespace)) != 0 {
+		return "", nil
+	}
+	return namespace, nil
 }
 
 // resolveGatewaySourceNamespace reads a namespace value from the ConfigMap
