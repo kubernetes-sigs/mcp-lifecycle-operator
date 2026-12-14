@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func Test_ValidationError_Error(t *testing.T) {
@@ -97,4 +98,66 @@ func Test_validateNetworkPolicyPeer_FieldPathFormatting(t *testing.T) {
 			t.Errorf("Message = %q, want prefix %q", err.Message, "network.dnsEgressPeer: invalid ipBlock.except[0]")
 		}
 	})
+}
+
+// Test_validateNetworkPolicyPeer_Selectors confirms that peer selectors are
+// checked with the API server's label selector rules, so an invalid selector is
+// reported as a ValidationError instead of failing the NetworkPolicy apply.
+func Test_validateNetworkPolicyPeer_Selectors(t *testing.T) {
+	tt := []struct {
+		name        string
+		peer        networkingv1.NetworkPolicyPeer
+		wantMessage string
+	}{
+		{
+			name: "empty selector selects everything",
+			peer: networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}},
+		},
+		{
+			name: "valid labels and expressions",
+			peer: networkingv1.NetworkPolicyPeer{
+				PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "agent"}},
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "team", Operator: metav1.LabelSelectorOpExists},
+				}},
+			},
+		},
+		{
+			name: "unknown operator",
+			peer: networkingv1.NetworkPolicyPeer{NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "app", Operator: "Equals", Values: []string{"x"}},
+			}}},
+			wantMessage: "network.ingressFrom[0].namespaceSelector",
+		},
+		{
+			name: "In without values",
+			peer: networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+				{Key: "app", Operator: metav1.LabelSelectorOpIn},
+			}}},
+			wantMessage: "network.ingressFrom[0].podSelector",
+		},
+		{
+			name:        "invalid label key",
+			peer:        networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"bad key!": "x"}}},
+			wantMessage: "network.ingressFrom[0].podSelector",
+		},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateNetworkPolicyPeer(tc.peer, "network.ingressFrom", 0)
+			if tc.wantMessage == "" {
+				if err != nil {
+					t.Fatalf("unexpected ValidationError: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("expected a ValidationError, got nil")
+			}
+			if !strings.Contains(err.Message, tc.wantMessage) {
+				t.Errorf("Message = %q, want it to contain %q", err.Message, tc.wantMessage)
+			}
+		})
+	}
 }

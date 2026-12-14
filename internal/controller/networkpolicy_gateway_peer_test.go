@@ -184,6 +184,17 @@ func TestGatewayIngressPeers(t *testing.T) {
 			want:    []networkingv1.NetworkPolicyPeer{gateway},
 		},
 		{
+			name:    "skips ingress sources with a selector the API server would reject",
+			posture: PostureRestricted,
+			server:  server(nil),
+			objects: []client.Object{binding(serverUID, networkingv1.NetworkPolicyPeer{
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: "Equals", Values: []string{"x"}},
+				}},
+			}, gateway)},
+			want: []networkingv1.NetworkPolicyPeer{gateway},
+		},
+		{
 			name:    "open posture never derives a peer",
 			posture: PostureOpen,
 			server:  server(nil),
