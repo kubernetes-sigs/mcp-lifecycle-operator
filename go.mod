@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/google/go-cmp v0.7.0
-	github.com/modelcontextprotocol/go-sdk v1.9.0
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/onsi/ginkgo/v2 v2.35.0
 	github.com/onsi/gomega v1.45.0
 	github.com/prometheus/client_golang v1.25.0
