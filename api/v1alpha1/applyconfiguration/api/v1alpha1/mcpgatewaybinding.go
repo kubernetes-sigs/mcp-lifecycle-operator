@@ -19,8 +19,11 @@ limitations under the License.
 package v1alpha1
 
 import (
+	apiv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
+	internal "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1/applyconfiguration/internal"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
+	managedfields "k8s.io/apimachinery/pkg/util/managedfields"
 	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
@@ -48,6 +51,47 @@ func MCPGatewayBinding(name, namespace string) *MCPGatewayBindingApplyConfigurat
 	b.WithKind("MCPGatewayBinding")
 	b.WithAPIVersion("mcp.x-k8s.io/v1alpha1")
 	return b
+}
+
+// ExtractMCPGatewayBindingFrom extracts the applied configuration owned by fieldManager from
+// mCPGatewayBinding for the specified subresource. Pass an empty string for subresource to extract
+// the main resource. Common subresources include "status", "scale", etc.
+// mCPGatewayBinding must be a unmodified MCPGatewayBinding API object that was retrieved from the Kubernetes API.
+// ExtractMCPGatewayBindingFrom provides a way to perform a extract/modify-in-place/apply workflow.
+// Note that an extracted apply configuration will contain fewer fields than what the fieldManager previously
+// applied if another fieldManager has updated or force applied any of the previously applied fields.
+func ExtractMCPGatewayBindingFrom(mCPGatewayBinding *apiv1alpha1.MCPGatewayBinding, fieldManager string, subresource string) (*MCPGatewayBindingApplyConfiguration, error) {
+	b := &MCPGatewayBindingApplyConfiguration{}
+	err := managedfields.ExtractInto(mCPGatewayBinding, internal.Parser().Type("com.github.kubernetes-sigs.mcp-lifecycle-operator.api.v1alpha1.MCPGatewayBinding"), fieldManager, b, subresource)
+	if err != nil {
+		return nil, err
+	}
+	b.WithName(mCPGatewayBinding.Name)
+	b.WithNamespace(mCPGatewayBinding.Namespace)
+
+	b.WithKind("MCPGatewayBinding")
+	b.WithAPIVersion("mcp.x-k8s.io/v1alpha1")
+	return b, nil
+}
+
+// ExtractMCPGatewayBinding extracts the applied configuration owned by fieldManager from
+// mCPGatewayBinding. If no managedFields are found in mCPGatewayBinding for fieldManager, a
+// MCPGatewayBindingApplyConfiguration is returned with only the Name, Namespace (if applicable),
+// APIVersion and Kind populated. It is possible that no managed fields were found for because other
+// field managers have taken ownership of all the fields previously owned by fieldManager, or because
+// the fieldManager never owned fields any fields.
+// mCPGatewayBinding must be a unmodified MCPGatewayBinding API object that was retrieved from the Kubernetes API.
+// ExtractMCPGatewayBinding provides a way to perform a extract/modify-in-place/apply workflow.
+// Note that an extracted apply configuration will contain fewer fields than what the fieldManager previously
+// applied if another fieldManager has updated or force applied any of the previously applied fields.
+func ExtractMCPGatewayBinding(mCPGatewayBinding *apiv1alpha1.MCPGatewayBinding, fieldManager string) (*MCPGatewayBindingApplyConfiguration, error) {
+	return ExtractMCPGatewayBindingFrom(mCPGatewayBinding, fieldManager, "")
+}
+
+// ExtractMCPGatewayBindingStatus extracts the applied configuration owned by fieldManager from
+// mCPGatewayBinding for the status subresource.
+func ExtractMCPGatewayBindingStatus(mCPGatewayBinding *apiv1alpha1.MCPGatewayBinding, fieldManager string) (*MCPGatewayBindingApplyConfiguration, error) {
+	return ExtractMCPGatewayBindingFrom(mCPGatewayBinding, fieldManager, "status")
 }
 
 func (b MCPGatewayBindingApplyConfiguration) IsApplyConfiguration() {}

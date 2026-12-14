@@ -32,6 +32,10 @@ import (
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
 	// Group=mcp.x-k8s.io, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithKind("AppliedSkillCollection"):
+		return &apiv1alpha1.AppliedSkillCollectionApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("AppliedSkillComposition"):
+		return &apiv1alpha1.AppliedSkillCompositionApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ContainerImageSource"):
 		return &apiv1alpha1.ContainerImageSourceApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("HealthConfig"):
@@ -56,8 +60,24 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.MCPServerSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("MCPServerStatus"):
 		return &apiv1alpha1.MCPServerStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("MCPSkillCollection"):
+		return &apiv1alpha1.MCPSkillCollectionApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("MCPSkillCollectionSpec"):
+		return &apiv1alpha1.MCPSkillCollectionSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("MCPSkillCollectionStatus"):
+		return &apiv1alpha1.MCPSkillCollectionStatusApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("MCPSkillServer"):
+		return &apiv1alpha1.MCPSkillServerApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("MCPSkillServerSpec"):
+		return &apiv1alpha1.MCPSkillServerSpecApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("MCPSkillServerStatus"):
+		return &apiv1alpha1.MCPSkillServerStatusApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("NetworkConfig"):
 		return &apiv1alpha1.NetworkConfigApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ResolvedSkillCollection"):
+		return &apiv1alpha1.ResolvedSkillCollectionApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("ResolvedSkillCollectionOCIImage"):
+		return &apiv1alpha1.ResolvedSkillCollectionOCIImageApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("RuntimeConfig"):
 		return &apiv1alpha1.RuntimeConfigApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SecretReference"):
@@ -66,6 +86,16 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.SecurityConfigApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("ServerConfig"):
 		return &apiv1alpha1.ServerConfigApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SkillCollectionBinding"):
+		return &apiv1alpha1.SkillCollectionBindingApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SkillCollectionOCIImageSource"):
+		return &apiv1alpha1.SkillCollectionOCIImageSourceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SkillCollectionSource"):
+		return &apiv1alpha1.SkillCollectionSourceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SkillInventoryEntry"):
+		return &apiv1alpha1.SkillInventoryEntryApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("SkillServerMCPConfig"):
+		return &apiv1alpha1.SkillServerMCPConfigApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("Source"):
 		return &apiv1alpha1.SourceApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("StorageMount"):

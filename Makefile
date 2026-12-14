@@ -13,6 +13,12 @@ GIT_IMAGE_TAG = v$(shell date +%Y%m%d)-$(shell git describe --always --dirty)
 # Image URL to use all building/pushing image targets
 IMG ?= $(IMAGE_TAG_BASE):$(IMAGE_TAG)
 
+# SKILLS_IMG is the independently built skills data-plane image.
+SKILLS_IMG ?= $(IMAGE_TAG_BASE)-skills:$(IMAGE_TAG)
+
+# SKILLS_INDEXER_IMG is the independently built collection inspection image.
+SKILLS_INDEXER_IMG ?= $(IMAGE_TAG_BASE)-skills-indexer:$(IMAGE_TAG)
+
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -331,6 +337,14 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager ./cmd/
 
+.PHONY: build-skills
+build-skills: ## Build the skills data-plane binary.
+	go build -o bin/skills-server ./cmd/skills-server/
+
+.PHONY: build-skills-indexer
+build-skills-indexer: ## Build the collection inspection binary.
+	go build -o bin/skills-indexer ./cmd/skills-indexer/
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/
@@ -341,6 +355,22 @@ run: manifests generate fmt vet ## Run a controller from your host.
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
 	$(CONTAINER_TOOL) build --target production -t ${IMG} .
+
+.PHONY: docker-build-skills
+docker-build-skills: ## Build the skills data-plane image.
+	$(CONTAINER_TOOL) build -f Dockerfile.skills -t $(SKILLS_IMG) .
+
+.PHONY: docker-push-skills
+docker-push-skills: ## Push the skills data-plane image.
+	$(CONTAINER_TOOL) push $(SKILLS_IMG)
+
+.PHONY: docker-build-skills-indexer
+docker-build-skills-indexer: ## Build the collection inspection image.
+	$(CONTAINER_TOOL) build -f Dockerfile.skills-indexer -t $(SKILLS_INDEXER_IMG) .
+
+.PHONY: docker-push-skills-indexer
+docker-push-skills-indexer: ## Push the collection inspection image.
+	$(CONTAINER_TOOL) push $(SKILLS_INDEXER_IMG)
 
 .PHONY: docker-build-debug
 docker-build-debug: ## Build docker image with Delve for remote debugging.

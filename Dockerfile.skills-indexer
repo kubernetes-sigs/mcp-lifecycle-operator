@@ -1,0 +1,18 @@
+# Build the short-lived collection indexer independently of the serving runtime.
+FROM --platform=${BUILDPLATFORM} golang:1.27.4 AS builder
+ARG TARGETOS
+ARG TARGETARCH
+
+WORKDIR /workspace
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w" -o /skills-indexer ./cmd/skills-indexer
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=builder /skills-indexer /skills-indexer
+USER 65532:65532
+
+ENTRYPOINT ["/skills-indexer"]
