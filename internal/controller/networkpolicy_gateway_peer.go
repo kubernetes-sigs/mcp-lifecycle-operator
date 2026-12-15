@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -29,39 +28,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
+	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
 )
 
-const (
-	// gatewayProviderHTTPRoute mirrors providers/httproute.ProviderName; the
-	// string is duplicated here rather than imported to keep the controller
-	// package from depending on a concrete provider package.
-	gatewayProviderHTTPRoute = "httproute"
+// namespaceNameLabel is the immutable label Kubernetes sets on every
+// namespace, holding the namespace's own name. Selecting on it lets an
+// ingress peer target a namespace without the operator having to label it.
+const namespaceNameLabel = "kubernetes.io/metadata.name"
 
-	// gatewayProviderKuadrant mirrors providers/kuadrant.ProviderName.
-	gatewayProviderKuadrant = "kuadrant"
-
-	// gatewayConfigKeyNamespace is the ConfigMap data key under which the
-	// httproute gateway provider records the namespace of the Gateway that
-	// fronts an MCPServer.
-	gatewayConfigKeyNamespace = "gateway-namespace"
-
-	// kuadrantConfigKeyExtensionNamespace mirrors
-	// providers/kuadrant.configKeyExtensionNamespace — the ConfigMap data key
-	// under which the kuadrant provider records the namespace of the
-	// MCPGatewayExtension (and its broker) that fronts an MCPServer.
-	kuadrantConfigKeyExtensionNamespace = "extension-namespace"
-
-	// namespaceNameLabel is the immutable label Kubernetes sets on every
-	// namespace, holding the namespace's own name. Selecting on it lets an
-	// ingress peer target a namespace without the operator having to label it.
-	namespaceNameLabel = "kubernetes.io/metadata.name"
-)
-
-// namespaceNamePeer builds an ingress peer that selects an entire namespace by
+// NamespaceNamePeer builds an ingress peer that selects an entire namespace by
 // its immutable kubernetes.io/metadata.name label, so the operator can target a
 // namespace without having to label it first. Callers may narrow the result
 // further by setting PodSelector on the returned peer.
-func namespaceNamePeer(namespace string) networkingv1.NetworkPolicyPeer {
+func NamespaceNamePeer(namespace string) networkingv1.NetworkPolicyPeer {
 	return networkingv1.NetworkPolicyPeer{
 		NamespaceSelector: &metav1.LabelSelector{
 			MatchLabels: map[string]string{namespaceNameLabel: namespace},
@@ -73,29 +52,22 @@ func namespaceNamePeer(namespace string) networkingv1.NetworkPolicyPeer {
 // MCPServer reachable under the restricted default ingress posture, which would
 // otherwise deny all ingress when the server declares no source of its own.
 //
+// The peers are the ingress sources the gateway integration controller reported
+// in the status of the MCPServer's MCPGatewayBinding, so the operator needs no
+// knowledge of a specific provider. The binding is owned by the MCPServer, so a
+// status change re-triggers this reconcile.
+//
 // It returns a nil peer slice - leaving the deny-by-default behavior intact -
 // whenever no gateway peer applies: the posture is not restricted, the server is
-// not gateway-routed, the provider is not one whose source namespace the
-// operator can resolve, the server already declares its own ingress sources
-// (which are always honored and must include any gateway source), or the source
-// namespace cannot be resolved because the ConfigMap or key is absent.
+// not gateway-routed, the server already declares its own ingress sources (which
+// are always honored and must include any gateway source), the binding does not
+// exist yet or is not controlled by this MCPServer, or the provider has not
+// reported any (valid) ingress source.
 //
-// A transient failure to read the gateway ConfigMap (any error other than
-// NotFound) is returned instead: collapsing it to deny-by-default would overwrite
-// an existing gateway-allowing policy on a read blip, so the caller propagates the
-// error and leaves the current policy unchanged until the next reconcile.
-//
-// Supported providers:
-//   - httproute: the ConfigMap key "gateway-namespace" identifies the namespace
-//     of the Gateway whose data-plane pods need to reach the MCPServer.
-//   - kuadrant: the ConfigMap key "extension-namespace" identifies the namespace
-//     of the MCPGatewayExtension broker that connects upstream to the MCPServer.
-//
-// The derived peer is a namespaceSelector matching the resolved namespace.
-// That is the narrowest source the operator can determine portably: gateway
-// data-plane pods and broker pods carry implementation-specific labels (Envoy
-// Gateway, Istio, and the kuadrant broker differ), so a podSelector cannot be
-// built without per-implementation knowledge.
+// A transient failure to read the binding (any error other than NotFound) is
+// returned instead: collapsing it to deny-by-default would overwrite an existing
+// gateway-allowing policy on a read blip, so the caller propagates the error and
+// leaves the current policy unchanged until the next reconcile.
 func (r *MCPServerReconciler) gatewayIngressPeers(
 	ctx context.Context,
 	mcpServer *mcpv1.MCPServer,
@@ -112,58 +84,40 @@ func (r *MCPServerReconciler) gatewayIngressPeers(
 		return nil, nil
 	}
 
-	var configKey string
-	switch mcpServer.Spec.Gateway.Provider {
-	case gatewayProviderHTTPRoute:
-		configKey = gatewayConfigKeyNamespace
-	case gatewayProviderKuadrant:
-		configKey = kuadrantConfigKeyExtensionNamespace
-	default:
+	binding := &mcpv1alpha1.MCPGatewayBinding{}
+	key := client.ObjectKey{Name: gatewayBindingName(mcpServer.Name), Namespace: mcpServer.Namespace}
+	if err := r.Get(ctx, key, binding); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading MCPGatewayBinding for MCPServer %q: %w", mcpServer.Name, err)
+	}
+	if !metav1.IsControlledBy(binding, mcpServer) {
 		return nil, nil
 	}
 
 	logger := log.FromContext(ctx)
-	namespace, err := r.resolveGatewaySourceNamespace(ctx, mcpServer, configKey)
-	if err != nil {
-		return nil, fmt.Errorf("resolving gateway namespace for MCPServer %q: %w", mcpServer.Name, err)
+	var peers []networkingv1.NetworkPolicyPeer
+	for i, source := range binding.Status.IngressSources {
+		// A malformed source would make every NetworkPolicy apply fail, so it is
+		// skipped instead of blocking the remaining sources.
+		if verr := validateNetworkPolicyPeer(source, "status.ingressSources", i); verr != nil {
+			logger.Info("Ignoring invalid gateway ingress source", keyName, mcpServer.Name, "reason", verr.Message)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(mcpServer, nil, corev1.EventTypeWarning, EventReasonInvalidGatewayIngressSource,
+					eventActionGatewayIngressSourceSkipped,
+					"Ignoring invalid ingress source reported on MCPGatewayBinding %q: %s", binding.Name, verr.Message)
+			}
+			continue
+		}
+		peers = append(peers, *source.DeepCopy())
 	}
-	if namespace == "" {
+	if len(peers) == 0 {
 		logger.Info(
-			"Restricted posture: could not resolve gateway namespace; ingress remains deny-by-default",
+			"Restricted posture: gateway reported no ingress sources yet; ingress remains deny-by-default",
 			keyName, mcpServer.Name,
 		)
 		return nil, nil
 	}
-
-	return []networkingv1.NetworkPolicyPeer{namespaceNamePeer(namespace)}, nil
-}
-
-// resolveGatewaySourceNamespace reads a namespace value from the ConfigMap
-// referenced by the MCPServer's gateway configuration, using the given data
-// key. It returns an empty string and no error when the reference is unset, the
-// ConfigMap does not exist, or the key is absent or blank - each of those
-// legitimately leaves the caller on the deny-by-default path. Any other read
-// failure is returned as an error so the caller can avoid overwriting an
-// existing policy on a transient blip.
-func (r *MCPServerReconciler) resolveGatewaySourceNamespace(
-	ctx context.Context,
-	mcpServer *mcpv1.MCPServer,
-	dataKey string,
-) (string, error) {
-	if mcpServer.Spec.Gateway.ConfigRef == "" {
-		return "", nil
-	}
-
-	cm := &corev1.ConfigMap{}
-	key := client.ObjectKey{Name: mcpServer.Spec.Gateway.ConfigRef, Namespace: mcpServer.Namespace}
-	// APIReader bypasses the cache to avoid starting a full structured informer
-	// for ConfigMaps, which would negate the metadata-only watch.
-	if err := r.APIReader.Get(ctx, key, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
-	}
-
-	return strings.TrimSpace(cm.Data[dataKey]), nil
+	return peers, nil
 }

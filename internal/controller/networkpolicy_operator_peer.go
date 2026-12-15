@@ -78,7 +78,7 @@ func (r *MCPServerReconciler) operatorIngressPeers(
 		return nil
 	}
 
-	peer := namespaceNamePeer(r.OperatorNamespace)
+	peer := NamespaceNamePeer(r.OperatorNamespace)
 	peer.PodSelector = &metav1.LabelSelector{
 		MatchLabels: maps.Clone(r.OperatorPodLabels),
 	}

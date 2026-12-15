@@ -227,6 +227,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, refErr
 	}
 
+	ingressSources := providers.NamespaceIngressSources(gwNamespace)
+
 	// Record which Gateway this binding resolves to so findBindingsForGateway can
 	// select it from the (cached) binding cache on Gateway events without reading
 	// the uncached ConfigMap of every eligible binding.
@@ -309,7 +311,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if !providers.IsHTTPRouteAccepted(route, gwName, gwNamespace) {
 		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
-			reasonRouteNotAccepted, "Waiting for gateway to accept HTTPRoute", "")
+			reasonRouteNotAccepted, "Waiting for gateway to accept HTTPRoute", "", ingressSources)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
@@ -320,7 +322,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if publicHost == "" {
 		statusErr := providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse,
 			mcpcontroller.ReasonPublicAddressPending,
-			"Waiting for public address: no public-hostname in ConfigMap and no Gateway status address available", "")
+			"Waiting for public address: no public-hostname in ConfigMap and no Gateway status address available", "", ingressSources)
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, statusErr
 	}
 
@@ -331,7 +333,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	statusURL := fmt.Sprintf("%s://%s%s", scheme, providers.FormatHost(publicHost), path)
 
 	return ctrl.Result{}, providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionTrue,
-		mcpcontroller.ReasonGatewayRegistered, "HTTPRoute accepted by gateway", statusURL)
+		mcpcontroller.ReasonGatewayRegistered, "HTTPRoute accepted by gateway", statusURL, ingressSources)
 }
 
 // resolveGatewayRef extracts and validates the gateway ParentRef coordinates
@@ -426,7 +428,7 @@ func (r *Reconciler) setNotRegistered(
 	if err := r.deleteStaleHTTPRoute(ctx, binding); err != nil {
 		return err
 	}
-	return providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse, mcpcontroller.ReasonGatewayNotRegistered, message, "")
+	return providers.UpdateBindingStatus(ctx, r.Status(), binding, metav1.ConditionFalse, mcpcontroller.ReasonGatewayNotRegistered, message, "", nil)
 }
 
 func (r *Reconciler) resolvePublicHost(ctx context.Context, configData map[string]string, gwName, gwNamespace string) (string, error) {

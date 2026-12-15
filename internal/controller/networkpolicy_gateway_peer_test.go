@@ -20,27 +20,40 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
+	mcpv1alpha1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1"
 )
 
-func gatewayServer(configRef string, network *mcpv1.NetworkConfig) *mcpv1.MCPServer {
-	s := postureTestServer("gw-server", network)
-	s.Spec.Gateway = &mcpv1.GatewaySpec{Provider: "httproute", ConfigRef: configRef}
+// gatewayPeerTestScheme registers the types gatewayIngressPeers reads, matching
+// the manager scheme rather than mutating the shared client-go scheme.
+func gatewayPeerTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := mcpv1alpha1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
 	return s
 }
 
-func kuadrantGatewayServer(configRef string, network *mcpv1.NetworkConfig) *mcpv1.MCPServer {
+func gatewayServer(network *mcpv1.NetworkConfig) *mcpv1.MCPServer {
 	s := postureTestServer("gw-server", network)
-	s.Spec.Gateway = &mcpv1.GatewaySpec{Provider: "kuadrant", ConfigRef: configRef}
+	s.Spec.Gateway = &mcpv1.GatewaySpec{Provider: "httproute", ConfigRef: "gw-config"}
 	return s
 }
 
@@ -72,36 +85,36 @@ func TestDefaultIngressRulesGatewayPeer(t *testing.T) {
 	}{
 		{
 			name:         "restricted with gateway peer admits the gateway namespace on the server port",
-			server:       gatewayServer("gw-config", nil),
+			server:       gatewayServer(nil),
 			posture:      PostureRestricted,
 			gatewayPeers: peer,
 			want: []networkingv1.NetworkPolicyIngressRule{
-				{Ports: ingressPorts(gatewayServer("gw-config", nil)), From: peer},
+				{Ports: ingressPorts(gatewayServer(nil)), From: peer},
 			},
 		},
 		{
 			name:         "restricted without a gateway peer stays deny-by-default",
-			server:       gatewayServer("gw-config", nil),
+			server:       gatewayServer(nil),
 			posture:      PostureRestricted,
 			gatewayPeers: nil,
 			want:         []networkingv1.NetworkPolicyIngressRule{},
 		},
 		{
 			name:         "explicit IngressFrom is honored and the gateway peer is ignored",
-			server:       gatewayServer("gw-config", &mcpv1.NetworkConfig{IngressFrom: userPeer}),
+			server:       gatewayServer(&mcpv1.NetworkConfig{IngressFrom: userPeer}),
 			posture:      PostureRestricted,
 			gatewayPeers: peer,
 			want: []networkingv1.NetworkPolicyIngressRule{
-				{Ports: ingressPorts(gatewayServer("gw-config", nil)), From: userPeer},
+				{Ports: ingressPorts(gatewayServer(nil)), From: userPeer},
 			},
 		},
 		{
 			name:         "open posture ignores the gateway peer (any source already reaches the port)",
-			server:       gatewayServer("gw-config", nil),
+			server:       gatewayServer(nil),
 			posture:      PostureOpen,
 			gatewayPeers: peer,
 			want: []networkingv1.NetworkPolicyIngressRule{
-				{Ports: ingressPorts(gatewayServer("gw-config", nil))},
+				{Ports: ingressPorts(gatewayServer(nil))},
 			},
 		},
 	}
@@ -117,14 +130,32 @@ func TestDefaultIngressRulesGatewayPeer(t *testing.T) {
 }
 
 func TestGatewayIngressPeers(t *testing.T) {
-	const gwNamespace = "gateway-system"
-	const extNamespace = "mcp-system"
+	const serverUID = types.UID("server-uid")
 
-	configMap := func(name string, data map[string]string) *corev1.ConfigMap {
-		return &corev1.ConfigMap{
-			Name: name, Namespace: "default",
-			Data: data,
+	server := func(network *mcpv1.NetworkConfig) *mcpv1.MCPServer {
+		s := gatewayServer(network)
+		s.UID = serverUID
+		return s
+	}
+	binding := func(ownerUID types.UID, sources ...networkingv1.NetworkPolicyPeer) *mcpv1alpha1.MCPGatewayBinding {
+		return &mcpv1alpha1.MCPGatewayBinding{
+			Name:      gatewayBindingName("gw-server"),
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: mcpv1.GroupVersion.String(),
+				Kind:       mcpv1.MCPServerKind,
+				Name:       "gw-server",
+				UID:        ownerUID,
+				Controller: new(true),
+			}},
+			Status: mcpv1alpha1.MCPGatewayBindingStatus{IngressSources: sources},
 		}
+	}
+	broker := gatewayNamespacePeer("mcp-system")[0]
+	gateway := gatewayNamespacePeer("gateway-system")[0]
+	proxyPods := networkingv1.NetworkPolicyPeer{
+		NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{namespaceNameLabel: "envoy-gateway-system"}},
+		PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/component": "proxy"}},
 	}
 
 	tt := []struct {
@@ -135,105 +166,78 @@ func TestGatewayIngressPeers(t *testing.T) {
 		want    []networkingv1.NetworkPolicyPeer
 	}{
 		{
+			name:    "returns the ingress sources reported on the binding",
+			posture: PostureRestricted,
+			server:  server(nil),
+			objects: []client.Object{binding(serverUID, broker, gateway)},
+			want:    []networkingv1.NetworkPolicyPeer{broker, gateway},
+		},
+		{
+			name:    "keeps pod-level ingress sources as reported",
+			posture: PostureRestricted,
+			server:  server(nil),
+			objects: []client.Object{binding(serverUID, proxyPods)},
+			want:    []networkingv1.NetworkPolicyPeer{proxyPods},
+		},
+		{
+			name:    "skips invalid ingress sources",
+			posture: PostureRestricted,
+			server:  server(nil),
+			objects: []client.Object{binding(serverUID, networkingv1.NetworkPolicyPeer{}, gateway)},
+			want:    []networkingv1.NetworkPolicyPeer{gateway},
+		},
+		{
+			name:    "skips ingress sources with a selector the API server would reject",
+			posture: PostureRestricted,
+			server:  server(nil),
+			objects: []client.Object{binding(serverUID, networkingv1.NetworkPolicyPeer{
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{
+					{Key: "app", Operator: "Equals", Values: []string{"x"}},
+				}},
+			}, gateway)},
+			want: []networkingv1.NetworkPolicyPeer{gateway},
+		},
+		{
 			name:    "open posture never derives a peer",
 			posture: PostureOpen,
-			server:  gatewayServer("gw-config", nil),
-			objects: []client.Object{configMap("gw-config", map[string]string{gatewayConfigKeyNamespace: gwNamespace})},
+			server:  server(nil),
+			objects: []client.Object{binding(serverUID, gateway)},
 			want:    nil,
 		},
 		{
 			name:    "not gateway-routed",
 			posture: PostureRestricted,
-			server:  postureTestServer("plain", nil),
+			server:  postureTestServer("gw-server", nil),
+			objects: []client.Object{binding(serverUID, gateway)},
 			want:    nil,
 		},
 		{
-			name:    "unknown provider stays deny-by-default",
+			name:    "explicit IngressFrom takes precedence",
 			posture: PostureRestricted,
-			server: func() *mcpv1.MCPServer {
-				s := gatewayServer("gw-config", nil)
-				s.Spec.Gateway.Provider = "unknown"
-				return s
-			}(),
-			objects: []client.Object{configMap("gw-config", map[string]string{gatewayConfigKeyNamespace: gwNamespace})},
-			want:    nil,
-		},
-		{
-			name:    "explicit IngressFrom takes precedence over derivation",
-			posture: PostureRestricted,
-			server: gatewayServer("gw-config", &mcpv1.NetworkConfig{
+			server: server(&mcpv1.NetworkConfig{
 				IngressFrom: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
 			}),
-			objects: []client.Object{configMap("gw-config", map[string]string{gatewayConfigKeyNamespace: gwNamespace})},
+			objects: []client.Object{binding(serverUID, gateway)},
 			want:    nil,
 		},
 		{
-			name:    "no configRef cannot be resolved",
+			name:    "binding does not exist yet",
 			posture: PostureRestricted,
-			server:  gatewayServer("", nil),
+			server:  server(nil),
 			want:    nil,
 		},
 		{
-			name:    "missing ConfigMap falls back to deny-by-default",
+			name:    "binding not controlled by this MCPServer",
 			posture: PostureRestricted,
-			server:  gatewayServer("absent", nil),
+			server:  server(nil),
+			objects: []client.Object{binding("other-uid", gateway)},
 			want:    nil,
 		},
 		{
-			name:    "ConfigMap without the gateway-namespace key",
+			name:    "provider has not reported ingress sources yet",
 			posture: PostureRestricted,
-			server:  gatewayServer("gw-config", nil),
-			objects: []client.Object{configMap("gw-config", map[string]string{"route-hostname": "mcp.example.com"})},
-			want:    nil,
-		},
-		{
-			name:    "resolves the gateway namespace into a namespaceSelector peer",
-			posture: PostureRestricted,
-			server:  gatewayServer("gw-config", nil),
-			objects: []client.Object{configMap("gw-config", map[string]string{gatewayConfigKeyNamespace: gwNamespace})},
-			want:    gatewayNamespacePeer(gwNamespace),
-		},
-		{
-			name:    "trims whitespace around the resolved namespace",
-			posture: PostureRestricted,
-			server:  gatewayServer("gw-config", nil),
-			objects: []client.Object{configMap("gw-config", map[string]string{gatewayConfigKeyNamespace: "  " + gwNamespace + "  "})},
-			want:    gatewayNamespacePeer(gwNamespace),
-		},
-		{
-			name:    "kuadrant resolves extension-namespace into a peer",
-			posture: PostureRestricted,
-			server:  kuadrantGatewayServer("gw-config", nil),
-			objects: []client.Object{configMap("gw-config", map[string]string{kuadrantConfigKeyExtensionNamespace: extNamespace})},
-			want:    gatewayNamespacePeer(extNamespace),
-		},
-		{
-			name:    "kuadrant missing ConfigMap falls back to deny-by-default",
-			posture: PostureRestricted,
-			server:  kuadrantGatewayServer("absent", nil),
-			want:    nil,
-		},
-		{
-			name:    "kuadrant without extension-namespace key falls back to deny-by-default",
-			posture: PostureRestricted,
-			server:  kuadrantGatewayServer("gw-config", nil),
-			objects: []client.Object{configMap("gw-config", map[string]string{"extension-name": "my-ext"})},
-			want:    nil,
-		},
-		{
-			name:    "kuadrant ignores gateway-namespace key",
-			posture: PostureRestricted,
-			server:  kuadrantGatewayServer("gw-config", nil),
-			objects: []client.Object{configMap("gw-config", map[string]string{gatewayConfigKeyNamespace: gwNamespace})},
-			want:    nil,
-		},
-		{
-			name:    "kuadrant explicit IngressFrom takes precedence",
-			posture: PostureRestricted,
-			server: kuadrantGatewayServer("gw-config", &mcpv1.NetworkConfig{
-				IngressFrom: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
-			}),
-			objects: []client.Object{configMap("gw-config", map[string]string{kuadrantConfigKeyExtensionNamespace: extNamespace})},
+			server:  server(nil),
+			objects: []client.Object{binding(serverUID)},
 			want:    nil,
 		},
 	}
@@ -241,7 +245,7 @@ func TestGatewayIngressPeers(t *testing.T) {
 	for _, tc := range tt {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeClient := fake.NewClientBuilder().
-				WithScheme(scheme.Scheme).
+				WithScheme(gatewayPeerTestScheme(t)).
 				WithObjects(tc.objects...).
 				Build()
 			r := &MCPServerReconciler{Client: fakeClient, APIReader: fakeClient, NetworkPolicyDefaultPosture: tc.posture}
@@ -252,6 +256,73 @@ func TestGatewayIngressPeers(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("gatewayIngressPeers() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGatewayIngressPeersWarnsAboutInvalidSources(t *testing.T) {
+	const serverUID = types.UID("server-uid")
+	server := gatewayServer(nil)
+	server.UID = serverUID
+	binding := func(sources ...networkingv1.NetworkPolicyPeer) *mcpv1alpha1.MCPGatewayBinding {
+		return &mcpv1alpha1.MCPGatewayBinding{
+			Name:      gatewayBindingName("gw-server"),
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: mcpv1.GroupVersion.String(),
+				Kind:       mcpv1.MCPServerKind,
+				Name:       "gw-server",
+				UID:        serverUID,
+				Controller: new(true),
+			}},
+			Status: mcpv1alpha1.MCPGatewayBindingStatus{IngressSources: sources},
+		}
+	}
+
+	tt := []struct {
+		name       string
+		binding    *mcpv1alpha1.MCPGatewayBinding
+		wantEvents int
+	}{
+		{
+			name:       "emits a warning per skipped source",
+			binding:    binding(networkingv1.NetworkPolicyPeer{}, gatewayNamespacePeer("gateway-system")[0]),
+			wantEvents: 1,
+		},
+		{
+			name:       "stays quiet while the provider has not reported sources yet",
+			binding:    binding(),
+			wantEvents: 0,
+		},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(gatewayPeerTestScheme(t)).WithObjects(tc.binding).Build()
+			recorder := events.NewFakeRecorder(10)
+			r := &MCPServerReconciler{
+				Client:                      fakeClient,
+				APIReader:                   fakeClient,
+				Recorder:                    recorder,
+				NetworkPolicyDefaultPosture: PostureRestricted,
+			}
+
+			if _, err := r.gatewayIngressPeers(context.Background(), server); err != nil {
+				t.Fatalf("gatewayIngressPeers() unexpected error: %v", err)
+			}
+			close(recorder.Events)
+			var got []string
+			for e := range recorder.Events {
+				got = append(got, e)
+			}
+			if len(got) != tc.wantEvents {
+				t.Fatalf("got %d events %q, want %d", len(got), got, tc.wantEvents)
+			}
+			for _, e := range got {
+				if !strings.HasPrefix(e, corev1.EventTypeWarning+" "+EventReasonInvalidGatewayIngressSource) {
+					t.Errorf("event = %q, want a %s %s event", e, corev1.EventTypeWarning, EventReasonInvalidGatewayIngressSource)
+				}
 			}
 		})
 	}
@@ -275,11 +346,10 @@ func (c getErrorClient) Get(
 }
 
 // TestGatewayIngressPeersPropagatesGetError verifies that a non-NotFound failure
-// to read the gateway ConfigMap is propagated instead of collapsing to
-// deny-by-default, so a transient read blip cannot overwrite an existing
-// gateway-allowing policy.
+// to read the binding is propagated instead of collapsing to deny-by-default, so
+// a transient read blip cannot overwrite an existing gateway-allowing policy.
 func TestGatewayIngressPeersPropagatesGetError(t *testing.T) {
-	base := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	base := fake.NewClientBuilder().WithScheme(gatewayPeerTestScheme(t)).Build()
 	errClient := getErrorClient{Client: base, err: errors.New("boom")}
 	r := &MCPServerReconciler{
 		Client:                      errClient,
@@ -287,7 +357,7 @@ func TestGatewayIngressPeersPropagatesGetError(t *testing.T) {
 		NetworkPolicyDefaultPosture: PostureRestricted,
 	}
 
-	got, err := r.gatewayIngressPeers(context.Background(), gatewayServer("gw-config", nil))
+	got, err := r.gatewayIngressPeers(context.Background(), gatewayServer(nil))
 	if err == nil {
 		t.Fatalf("gatewayIngressPeers() expected an error, got peers %#v", got)
 	}

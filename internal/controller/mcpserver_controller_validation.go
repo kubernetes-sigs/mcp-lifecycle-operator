@@ -26,8 +26,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
@@ -454,6 +456,18 @@ func validateNetworkPolicyPeerAtPath(peer networkingv1.NetworkPolicyPeer, fieldP
 		return &ValidationError{
 			Reason:  ReasonInvalid,
 			Message: fmt.Sprintf("%s: must specify at least one of podSelector, namespaceSelector, or ipBlock", fieldPath),
+		}
+	}
+	// Apply the API server's selector rules here, so an invalid selector is
+	// reported instead of failing the whole NetworkPolicy apply.
+	selectorErrs := metav1validation.ValidateLabelSelector(peer.PodSelector,
+		metav1validation.LabelSelectorValidationOptions{}, field.NewPath(fieldPath+".podSelector"))
+	selectorErrs = append(selectorErrs, metav1validation.ValidateLabelSelector(peer.NamespaceSelector,
+		metav1validation.LabelSelectorValidationOptions{}, field.NewPath(fieldPath+".namespaceSelector"))...)
+	if len(selectorErrs) > 0 {
+		return &ValidationError{
+			Reason:  ReasonInvalid,
+			Message: selectorErrs.ToAggregate().Error(),
 		}
 	}
 	if peer.IPBlock != nil {
