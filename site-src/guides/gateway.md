@@ -6,7 +6,7 @@ The MCP Lifecycle Operator supports exposing MCP servers through external gatewa
 
 The gateway integration uses a provider-based design built around the `MCPGatewayBinding` CRD:
 
-1. You configure `spec.gateway` on an MCPServer with a provider name and optional configuration
+1. You configure `spec.gateway` on an MCPServer with a provider name and any configuration the provider requires
 2. The operator creates an `MCPGatewayBinding` resource
 3. An integration controller watches bindings for its provider and creates the appropriate gateway resources
 4. The binding status is reflected back into the MCPServer status
@@ -46,10 +46,10 @@ spec:
     configRef: mcp-gateway-config
 ```
 
-| Field              | Required | Description                                                      |
-|--------------------|----------|------------------------------------------------------------------|
-| `gateway.provider` | Yes      | Provider name that identifies the integration controller          |
-| `gateway.configRef` | No       | Name of a ConfigMap with provider-specific configuration          |
+| Field | Required | Description |
+| --- | --- | --- |
+| `gateway.provider` | Yes | Provider name that identifies the integration controller. |
+| `gateway.configRef` | Yes for `httproute` and `kuadrant`. Other providers define their own requirements. | Name of the provider configuration ConfigMap in the MCPServer's namespace. |
 
 Gateway integration also works with [existing workloads and Services](byo.md). When `serviceRef` is set, both built-in providers route to that Service using the same resolved Service port as endpoint verification. Keep `config.port` as the container port for managed workloads, even if the referenced Service exposes a different port. The published address can be a gateway URL while verification still targets the internal Service URL.
 
