@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  KIND_VERSION: v0.32.0
+
 jobs:
   test-e2e:
     name: E2E Tests
@@ -33,7 +36,6 @@ jobs:
 
       - name: Install kind
         run: |
-          KIND_VERSION=v0.32.0
           KIND_BINARY="kind-linux-$(go env GOARCH)"
           curl -Lo "./${KIND_BINARY}" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}"
           curl -Lo "./${KIND_BINARY}.sha256sum" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}.sha256sum"
@@ -69,7 +71,6 @@ jobs:
 
       - name: Install kind
         run: |
-          KIND_VERSION=v0.32.0
           KIND_BINARY="kind-linux-$(go env GOARCH)"
           curl -Lo "./${KIND_BINARY}" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}"
           curl -Lo "./${KIND_BINARY}.sha256sum" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}.sha256sum"
@@ -82,6 +83,58 @@ jobs:
 
       - name: Run gateway e2e tests
         run: make test-e2e-gateway GATEWAY_PROVIDER=${{ matrix.provider }}
+
+  test-upgrade:
+    name: Upgrade E2E Tests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      UPGRADE_KIND_CLUSTER: mcp-lifecycle-operator-upgrade
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: Install kind
+        run: |
+          KIND_BINARY="kind-linux-$(go env GOARCH)"
+          curl -Lo "./${KIND_BINARY}" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}"
+          curl -Lo "./${KIND_BINARY}.sha256sum" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}.sha256sum"
+          sha256sum -c "./${KIND_BINARY}.sha256sum"
+          chmod +x "./${KIND_BINARY}"
+          sudo mv "./${KIND_BINARY}" /usr/local/bin/kind
+
+      - name: Run upgrade e2e tests on an isolated Kind cluster
+        run: make test-upgrade
+
+      - name: Export Kind diagnostics
+        if: failure()
+        run: |
+          if kind get clusters | grep -Fxq "$UPGRADE_KIND_CLUSTER"; then
+            kind export logs --name "$UPGRADE_KIND_CLUSTER" upgrade-kind-logs
+          else
+            echo "Kind cluster '$UPGRADE_KIND_CLUSTER' was not created."
+          fi
+
+      - name: Upload Kind diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upgrade-kind-logs
+          path: upgrade-kind-logs/
+          if-no-files-found: ignore
+
+      - name: Delete upgrade Kind cluster
+        if: always()
+        run: |
+          if kind get clusters | grep -Fxq "$UPGRADE_KIND_CLUSTER"; then
+            kind delete cluster --name "$UPGRADE_KIND_CLUSTER"
+          fi
 
   e2e-coverage:
     name: E2E code coverage
@@ -100,7 +153,6 @@ jobs:
 
       - name: Install kind
         run: |
-          KIND_VERSION=v0.32.0
           KIND_BINARY="kind-linux-$(go env GOARCH)"
           curl -Lo "./${KIND_BINARY}" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}"
           curl -Lo "./${KIND_BINARY}.sha256sum" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/${KIND_BINARY}.sha256sum"

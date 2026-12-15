@@ -40,15 +40,16 @@ const (
 	OperatorControllerSelector = "control-plane=controller-manager,app.kubernetes.io/name=mcp-lifecycle-operator"
 )
 
-func (r *Registry) ensureDefaults() {
-	if _, ok := r.tiers[Explicit]; !ok {
-		r.Register(Explicit, FromEnvVars)
-	}
-	if _, ok := r.tiers[Platform]; !ok {
-		r.Register(Platform, FromPodLabels)
-	}
-	if _, ok := r.tiers[Fallback]; !ok {
-		r.Register(Fallback, FromDefaults)
+func defaultLocator(tier Tier) (LocateFunc, bool) {
+	switch tier {
+	case Explicit:
+		return FromEnvVars, true
+	case Platform:
+		return FromPodLabels, true
+	case Fallback:
+		return FromDefaults, true
+	default:
+		return nil, false
 	}
 }
 
