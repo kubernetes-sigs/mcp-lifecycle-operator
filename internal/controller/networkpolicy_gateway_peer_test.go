@@ -20,13 +20,16 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -253,6 +256,73 @@ func TestGatewayIngressPeers(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("gatewayIngressPeers() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGatewayIngressPeersWarnsAboutInvalidSources(t *testing.T) {
+	const serverUID = types.UID("server-uid")
+	server := gatewayServer(nil)
+	server.UID = serverUID
+	binding := func(sources ...networkingv1.NetworkPolicyPeer) *mcpv1alpha1.MCPGatewayBinding {
+		return &mcpv1alpha1.MCPGatewayBinding{
+			Name:      gatewayBindingName("gw-server"),
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: mcpv1.GroupVersion.String(),
+				Kind:       mcpv1.MCPServerKind,
+				Name:       "gw-server",
+				UID:        serverUID,
+				Controller: new(true),
+			}},
+			Status: mcpv1alpha1.MCPGatewayBindingStatus{IngressSources: sources},
+		}
+	}
+
+	tt := []struct {
+		name       string
+		binding    *mcpv1alpha1.MCPGatewayBinding
+		wantEvents int
+	}{
+		{
+			name:       "emits a warning per skipped source",
+			binding:    binding(networkingv1.NetworkPolicyPeer{}, gatewayNamespacePeer("gateway-system")[0]),
+			wantEvents: 1,
+		},
+		{
+			name:       "stays quiet while the provider has not reported sources yet",
+			binding:    binding(),
+			wantEvents: 0,
+		},
+	}
+
+	for _, tc := range tt {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(gatewayPeerTestScheme(t)).WithObjects(tc.binding).Build()
+			recorder := events.NewFakeRecorder(10)
+			r := &MCPServerReconciler{
+				Client:                      fakeClient,
+				APIReader:                   fakeClient,
+				Recorder:                    recorder,
+				NetworkPolicyDefaultPosture: PostureRestricted,
+			}
+
+			if _, err := r.gatewayIngressPeers(context.Background(), server); err != nil {
+				t.Fatalf("gatewayIngressPeers() unexpected error: %v", err)
+			}
+			close(recorder.Events)
+			var got []string
+			for e := range recorder.Events {
+				got = append(got, e)
+			}
+			if len(got) != tc.wantEvents {
+				t.Fatalf("got %d events %q, want %d", len(got), got, tc.wantEvents)
+			}
+			for _, e := range got {
+				if !strings.HasPrefix(e, corev1.EventTypeWarning+" "+EventReasonInvalidGatewayIngressSource) {
+					t.Errorf("event = %q, want a %s %s event", e, corev1.EventTypeWarning, EventReasonInvalidGatewayIngressSource)
+				}
 			}
 		})
 	}

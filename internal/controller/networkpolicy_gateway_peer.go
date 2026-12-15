@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -102,6 +103,11 @@ func (r *MCPServerReconciler) gatewayIngressPeers(
 		// skipped instead of blocking the remaining sources.
 		if verr := validateNetworkPolicyPeer(source, "status.ingressSources", i); verr != nil {
 			logger.Info("Ignoring invalid gateway ingress source", keyName, mcpServer.Name, "reason", verr.Message)
+			if r.Recorder != nil {
+				r.Recorder.Eventf(mcpServer, nil, corev1.EventTypeWarning, EventReasonInvalidGatewayIngressSource,
+					eventActionGatewayIngressSourceSkipped,
+					"Ignoring invalid ingress source reported on MCPGatewayBinding %q: %s", binding.Name, verr.Message)
+			}
 			continue
 		}
 		peers = append(peers, *source.DeepCopy())

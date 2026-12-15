@@ -109,6 +109,9 @@ const (
 // Event-only reasons (not used as condition reasons).
 const (
 	EventReasonCapabilityChanged = "CapabilityChanged"
+	// EventReasonInvalidGatewayIngressSource is the reason for the Warning event
+	// emitted when an ingress source reported on the MCPGatewayBinding is skipped.
+	EventReasonInvalidGatewayIngressSource = "InvalidGatewayIngressSource"
 	// ReasonInsecureTLS is the reason for the Warning event emitted when a user
 	// opts into disabling TLS certificate verification for MCP handshakes.
 	ReasonInsecureTLS = "InsecureTLSConfigured"
@@ -147,6 +150,8 @@ const (
 	eventActionNetworkPolicyReconcileFailed = "NetworkPolicyReconcileFailed"
 	// eventActionGatewayBindingReconcileFailed is the reporting action when MCPGatewayBinding reconciliation fails.
 	eventActionGatewayBindingReconcileFailed = "GatewayBindingReconcileFailed"
+	// eventActionGatewayIngressSourceSkipped is the reporting action when an invalid gateway ingress source is skipped.
+	eventActionGatewayIngressSourceSkipped = "GatewayIngressSourceSkipped"
 	// eventActionCapabilityChangeDetected is the reporting action when capability changes are detected.
 	eventActionCapabilityChangeDetected = "CapabilityChangeDetected"
 	// eventActionInsecureTLSConfigured is the reporting action when TLS verification is disabled via spec.
