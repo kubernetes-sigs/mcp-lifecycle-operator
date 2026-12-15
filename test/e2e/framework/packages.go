@@ -182,12 +182,19 @@ func WithNamespaceManagement(testenv env.Environment, prefix string) {
 		if !ok || ns == "" {
 			return ctx, nil
 		}
+		defer func() {
+			client, err := cfg.NewClient()
+			if err != nil {
+				t.Logf("failed to get client to delete namespace %s: %v", ns, err)
+				return
+			}
+			nsObj := &corev1.Namespace{Name: ns}
+			if err := client.Resources().Delete(ctx, nsObj); err != nil {
+				t.Logf("failed to delete namespace %s: %v", ns, err)
+			}
+		}()
 		if t.Failed() {
 			DumpDiagnostics(ctx, t, cfg, ns)
-		}
-		nsObj := &corev1.Namespace{Name: ns}
-		if err := cfg.Client().Resources().Delete(ctx, nsObj); err != nil {
-			t.Logf("failed to delete namespace %s: %v", ns, err)
 		}
 		return ctx, nil
 	})

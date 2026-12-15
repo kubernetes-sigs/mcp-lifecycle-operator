@@ -157,7 +157,7 @@ When `workloadRef` is set, configure containers, scaling, and network isolation 
 
 - `source`
 - `config.arguments`, `config.env`, `config.envFrom`, and `config.storage`
-- `runtime.replicas`, `runtime.resources`, `runtime.security`, and `runtime.health`
+- `runtime.replicas`, `runtime.strategy`, `runtime.resources`, `runtime.security`, and `runtime.health`
 - `network`
 
 The operator does not create a NetworkPolicy for a referenced workload. Ensure its network policies allow the operator to reach the MCP endpoint, along with any clients or gateway that need access.
@@ -165,6 +165,8 @@ The operator does not create a NetworkPolicy for a referenced workload. Ensure i
 When `serviceRef` is set, `mcp.stateless` is rejected because session affinity belongs to the existing Service. When both references are set, `extraLabels` and `extraAnnotations` are also rejected; these fields apply only to managed workload resources.
 
 You cannot add or remove `workloadRef` after creating an MCPServer. Create a new MCPServer to switch between managed and existing workloads. You can update the referenced workload name or kind, and add, change, or remove `serviceRef` as needed, provided the resulting configuration is valid.
+
+When you add `serviceRef` pointing to a different Service, the operator deletes the Service it previously managed for the MCPServer once it resolves the referenced endpoint. This can happen before the MCP handshake succeeds. Clients using the old Service address can lose connectivity. Verify the replacement Service reaches the intended MCP endpoint and plan to update those clients before switching.
 
 ## Availability and discovery
 
@@ -185,4 +187,4 @@ kubectl get deployment existing-mcp -n default
 
 The `WORKLOAD` column identifies a referenced workload as, for example, `BYO:Deployment/existing-mcp`. Status records that identity in `workloadName` and `workloadSummary`; `deploymentName` is reserved for managed Deployments. `serviceName` identifies the referenced or generated Service.
 
-`Verified` reports endpoint verification independently of workload availability. The operator publishes `status.address` only when `Verified=True`; an authentication-protected endpoint can report reason `AuthSkipped` when it is reachable but requires credentials. The published address is the internal Service URL, or the gateway URL when gateway integration supplies one.
+The operator verifies the endpoint only when it determines that the workload is available. If the workload becomes unavailable, the operator clears verification and withdraws the published address. The operator publishes `status.address` only when `Verified=True`. An authentication-protected endpoint can report `Verified=True` with reason `AuthSkipped` when it is reachable but requires credentials. The published address is the internal Service URL, or the gateway URL when gateway integration supplies one.

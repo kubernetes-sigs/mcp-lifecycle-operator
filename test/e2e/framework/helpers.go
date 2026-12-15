@@ -32,6 +32,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/util/retry"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -592,7 +593,14 @@ func UpdateWithRetry[T k8s.Object](ctx context.Context, t *testing.T, r *resourc
 func DumpDiagnostics(ctx context.Context, t *testing.T, cfg *envconf.Config, ns string) {
 	t.Helper()
 	t.Log("=== DIAGNOSTICS DUMP (test failed) ===")
-	r := cfg.Client().Resources(ns)
+	defer t.Log("=== END DIAGNOSTICS ===")
+
+	client, err := cfg.NewClient()
+	if err != nil {
+		t.Logf("cannot collect diagnostics: %v", err)
+		return
+	}
+	r := client.Resources(ns)
 
 	var servers mcpv1.MCPServerList
 	if err := r.List(ctx, &servers); err == nil {
@@ -664,22 +672,40 @@ func DumpDiagnostics(ctx context.Context, t *testing.T, cfg *envconf.Config, ns 
 	}
 
 	t.Log("--- controller-manager logs ---")
-	opRef := MustDiscoverOperatorOnce(ctx, cfg, t)
+	opRef, err := defaultRegistry.discoverOperatorOnce(ctx, cfg)
+	if err != nil {
+		t.Logf("cannot discover operator for diagnostics: %v", err)
+		return
+	}
 	controllerNs := opRef.Namespace
-	rCtrl := cfg.Client().Resources(controllerNs)
+	rCtrl := client.Resources(controllerNs)
 	var ctrlPods corev1.PodList
-	if err := rCtrl.List(ctx, &ctrlPods); err == nil {
-		for _, p := range ctrlPods.Items {
-			if p.Status.Phase == corev1.PodRunning {
-				logs := PodLogs(ctx, t, cfg, p.Name, controllerNs)
-				lines := strings.Split(logs, "\n")
-				if len(lines) > 50 {
-					lines = lines[len(lines)-50:]
-				}
-				t.Logf("Pod %s (last %d lines):\n%s", p.Name, len(lines), strings.Join(lines, "\n"))
-			}
-		}
+	if err := rCtrl.List(ctx, &ctrlPods); err != nil {
+		t.Logf("cannot list pods in %s for diagnostics: %v", controllerNs, err)
+		return
+	}
+	coreClient, err := corev1client.NewForConfig(client.RESTConfig())
+	if err != nil {
+		t.Logf("cannot create pod log client for diagnostics: %v", err)
+		return
 	}
 
-	t.Log("=== END DIAGNOSTICS ===")
+	podsClient := coreClient.Pods(controllerNs)
+	tailLines := int64(50)
+	for _, p := range ctrlPods.Items {
+		if p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		for _, container := range p.Spec.Containers {
+			logs, err := readPodLogs(ctx, podsClient, p.Name, &corev1.PodLogOptions{
+				Container: container.Name,
+				TailLines: &tailLines,
+			})
+			if err != nil {
+				t.Logf("cannot collect logs for pod %s/%s container %s: %v", controllerNs, p.Name, container.Name, err)
+				continue
+			}
+			t.Logf("Pod %s/%s container %s (last %d lines):\n%s", controllerNs, p.Name, container.Name, tailLines, logs)
+		}
+	}
 }
