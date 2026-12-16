@@ -36,7 +36,7 @@ import (
 )
 
 const (
-	envoyGatewayVersion = "v1.9.0"
+	envoyGatewayVersion = "v1.9.5"
 	egGatewayNamespace  = "gateway-system"
 	egGatewayName       = "e2e-gateway"
 	egGatewayClassName  = "eg"
