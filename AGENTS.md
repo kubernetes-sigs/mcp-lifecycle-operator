@@ -2,6 +2,13 @@
 
 # mcp-lifecycle-operator - AI Agent Guide
 
+## Repository Skills
+
+- [mcplo-troubleshoot](.agents/skills/mcplo-troubleshoot/SKILL.md) - Diagnose operator, server, and gateway issues from a live cluster or collected evidence.
+- [mcplo-configure](.agents/skills/mcplo-configure/SKILL.md) - Draft or review manifests for the installed MCPServer API.
+
+Codex discovers the skills in `.agents/skills/`. The `.claude/skills` symlink exposes the same directory to Claude Code.
+
 ## Project Structure
 
 **Single-group layout (default):**
