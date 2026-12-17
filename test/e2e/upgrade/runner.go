@@ -100,9 +100,13 @@ func RunSelected(t *testing.T, cfg *envconf.Config, mode string) {
 		case ModeUpgrade:
 			runFullUpgrade(t, scoped)
 		case ModePreUpgrade:
-			runPreUpgrade(t, scoped)
+			framework.RunScenarioWithPrewarm(t, framework.DefaultPrewarmPolicy,
+				framework.PrewarmImages(t.Context(), scoped, framework.DefaultMCPServerImage, framework.UpgradeProbeImage),
+				func() { runPreUpgrade(t, scoped) })
 		case ModePostUpgrade:
-			runPostUpgrade(t, scoped)
+			framework.RunScenarioWithPrewarm(t, framework.DefaultPrewarmPolicy,
+				framework.PrewarmImages(t.Context(), scoped, framework.DefaultMCPServerImage, framework.UpgradeProbeImage),
+				func() { runPostUpgrade(t, scoped) })
 		}
 		completed = !t.Failed()
 		return ctx
@@ -131,13 +135,15 @@ func runFullUpgrade(t *testing.T, cfg *envconf.Config) {
 	if err != nil {
 		selected = newUpstreamInstaller(cluster)
 	}
+	var prewarmErr error
 	if upstream, ok := selected.(*upstreamInstaller); ok {
-		if err := pinFreshKindClient(t.Context(), cfg, upstream.cluster); err != nil {
+		var err error
+		prewarmErr, err = prewarmAfterPin(t.Context(), cfg, upstream.cluster, pinFreshKindClient, framework.PrewarmImages)
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := prewarmImages(t.Context(), cfg); err != nil {
-		t.Fatal(err)
+	} else {
+		prewarmErr = framework.PrewarmImages(t.Context(), cfg, framework.DefaultMCPServerImage, framework.UpgradeProbeImage)
 	}
 	state := State{FormatVersion: StateFormatVersion, RunID: randomRunID()}
 	operations := disruptive.Suite{
@@ -151,7 +157,16 @@ func runFullUpgrade(t *testing.T, cfg *envconf.Config) {
 			Continual:   []disruptive.ContinualCheck{StableAvailabilityCheck(&state)},
 		},
 	}
-	operations.Run(t, env.NewWithConfig(cfg))
+	framework.RunScenarioWithPrewarm(t, framework.DefaultPrewarmPolicy, prewarmErr, func() {
+		operations.Run(t, env.NewWithConfig(cfg))
+	})
+}
+
+func prewarmAfterPin(ctx context.Context, cfg *envconf.Config, cluster string, pin func(context.Context, *envconf.Config, string) error, prewarm func(context.Context, *envconf.Config, ...string) error) (prewarmErr, pinErr error) {
+	if pinErr = pin(ctx, cfg, cluster); pinErr != nil {
+		return nil, pinErr
+	}
+	return prewarm(ctx, cfg, framework.DefaultMCPServerImage, framework.UpgradeProbeImage), nil
 }
 
 func runPreUpgrade(t *testing.T, cfg *envconf.Config) {
@@ -167,9 +182,6 @@ func runPreUpgrade(t *testing.T, cfg *envconf.Config) {
 		t.Fatal(err)
 	}
 	if err := cleanupOwnedLeftoverNamespace(ctx, client, runID); err != nil {
-		t.Fatal(err)
-	}
-	if err := prewarmImages(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
 	namespace, err := createOwnedNamespace(ctx, client, runID)
@@ -248,9 +260,6 @@ func runPostUpgrade(t *testing.T, cfg *envconf.Config) {
 	if err := ValidateImageTransition(state.OperatorImage, image); err != nil {
 		t.Fatal(fmt.Errorf("verify operator image transition: %w", err))
 	}
-	if err := prewarmImages(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
 	_ = runFeature(t, "post-upgrade checks", cfg, PostUpgradeFeature(&state))
 }
 
@@ -293,11 +302,6 @@ func dumpDiagnostics(t *testing.T, cfg *envconf.Config, namespace string) {
 	ctx, cancel := hookDiagnosticContext(t)
 	defer cancel()
 	framework.DumpDiagnostics(ctx, t, cfg, namespace)
-}
-
-func prewarmImages(ctx context.Context, cfg *envconf.Config) error {
-	_, err := framework.PrewarmImages(framework.DefaultMCPServerImage, framework.UpgradeProbeImage)(ctx, cfg)
-	return err
 }
 
 func runFeature(parent *testing.T, name string, cfg *envconf.Config, feature features.Feature) bool {

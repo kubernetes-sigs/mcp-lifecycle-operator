@@ -65,11 +65,11 @@ func TestMain(m *testing.M) {
 
 	// Pre-pull test images so parallel tests don't thundering-herd the
 	// registry with duplicate pulls on a cold node.
-	testenv.Setup(f.PrewarmImages(
+	testenv = f.SetupPrewarmImages(testenv, f.DefaultPrewarmPolicy,
 		f.DefaultMCPServerImage,
 		f.AlternateMCPServerImage,
 		f.BusyboxImage,
-	))
+	)
 
 	// Create a unique namespace before each test, dump diagnostics on
 	// failure, then delete it after.

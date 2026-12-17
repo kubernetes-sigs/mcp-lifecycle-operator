@@ -31,6 +31,8 @@ import (
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
+	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,7 +42,9 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/e2e-framework/klient"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
@@ -173,6 +177,43 @@ func TestRunModeFeatureDispatchesMergedProfileLabels(t *testing.T) {
 	}
 	if len(cfg.Labels()) != 2 || cfg.Labels()[ModeLabel][0] != ModePostUpgrade || cfg.Labels()["suite"][0] != "smoke" {
 		t.Fatalf("outer dispatch mutated caller labels: %v", cfg.Labels())
+	}
+}
+
+func TestPrewarmAfterPinUsesPinnedClient(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	ambient := crfake.NewClientBuilder().WithScheme(scheme).Build()
+	var namespaceCreated bool
+	dedicated := crfake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*corev1.Namespace); ok {
+				namespaceCreated = true
+			}
+			if _, ok := obj.(*appsv1.DaemonSet); ok {
+				return fmt.Errorf("injected prewarm failure")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}).Build()
+	cfg := envconf.New().WithClient(klient.NewFromCRClient(ambient))
+	prewarmErr, pinErr := prewarmAfterPin(t.Context(), cfg, "dedicated", func(_ context.Context, cfg *envconf.Config, _ string) error {
+		cfg.WithClient(klient.NewFromCRClient(dedicated))
+		return nil
+	}, framework.PrewarmImages)
+	if pinErr != nil || prewarmErr == nil {
+		t.Fatalf("prewarmAfterPin() errors = prewarm %v, pin %v; want only prewarm error", prewarmErr, pinErr)
+	}
+	if !namespaceCreated {
+		t.Fatal("prewarm did not create resources through the pinned dedicated client")
+	}
+	if err := ambient.Get(t.Context(), client.ObjectKey{Name: "e2e-prewarm"}, &corev1.Namespace{}); err == nil {
+		t.Fatal("prewarm mutated the ambient client")
 	}
 }
 
