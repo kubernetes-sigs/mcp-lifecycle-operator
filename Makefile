@@ -13,6 +13,11 @@ GIT_IMAGE_TAG = v$(shell date +%Y%m%d)-$(shell git describe --always --dirty)
 # Image URL to use all building/pushing image targets
 IMG ?= $(IMAGE_TAG_BASE):$(IMAGE_TAG)
 
+# Code-mode data-plane image (runner). It is built from the same module as the
+# manager but shipped as a separate image, so executions never run through the
+# operator.
+RUNNER_IMG ?= $(IMAGE_TAG_BASE)-runner:$(IMAGE_TAG)
+
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -350,6 +355,10 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager ./cmd/
 
+.PHONY: build-runner
+build-runner: ## Build the Code Mode runner binary.
+	go build -o bin/runner ./runner
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/
@@ -369,6 +378,14 @@ docker-build-debug: ## Build docker image with Delve for remote debugging.
 docker-build-cover: ## Build a coverage-instrumented manager image for E2E code coverage (see #177).
 	$(CONTAINER_TOOL) build --target coverage -t $(COVERAGE_IMG) .
 
+.PHONY: docker-build-runner
+docker-build-runner: ## Build the code-mode runner image that OpenShell starts for each execution.
+	$(CONTAINER_TOOL) build --target runner -t $(RUNNER_IMG) .
+
+.PHONY: docker-push-runner
+docker-push-runner: ## Push the Code Mode runner image.
+	$(CONTAINER_TOOL) push $(RUNNER_IMG)
+
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}
@@ -386,6 +403,17 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	$(CONTAINER_TOOL) buildx use mcp-lifecycle-operator-builder
 	$(CONTAINER_TOOL) buildx build --push --target production --platform=$(PLATFORMS) --tag ${IMG} $(foreach tag,$(EXTRA_TAGS),-t $(IMAGE_TAG_BASE):$(tag)) .
 	- $(CONTAINER_TOOL) buildx rm mcp-lifecycle-operator-builder
+
+.PHONY: docker-buildx-runner
+docker-buildx-runner: ## Build and push the Code Mode runner image for multiple platforms.
+ifeq ($(notdir $(CONTAINER_TOOL)),podman)
+	$(CONTAINER_TOOL) build --target runner --platform=$(PLATFORMS) --manifest $(RUNNER_IMG) .
+	$(CONTAINER_TOOL) manifest push --all $(RUNNER_IMG) docker://$(RUNNER_IMG)
+else
+	@builder=$$($(CONTAINER_TOOL) buildx create) && \
+		trap '$(CONTAINER_TOOL) buildx rm "$$builder" >/dev/null' EXIT && \
+		$(CONTAINER_TOOL) buildx build --builder "$$builder" --push --target runner --platform=$(PLATFORMS) --tag $(RUNNER_IMG) .
+endif
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
