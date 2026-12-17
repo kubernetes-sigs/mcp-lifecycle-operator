@@ -162,12 +162,12 @@ func checkCreateReadback(ctx context.Context, r framework.ResourceGetter, want *
 		return fmt.Errorf("created MCPServer %s/%s lost original spec intent", want.Namespace, want.Name)
 	}
 	for key, value := range want.Labels {
-		if got.Labels[key] != value {
+		if actual, ok := got.Labels[key]; !ok || actual != value {
 			return fmt.Errorf("created MCPServer lost label %q", key)
 		}
 	}
 	for key, value := range want.Annotations {
-		if got.Annotations[key] != value {
+		if actual, ok := got.Annotations[key]; !ok || actual != value {
 			return fmt.Errorf("created MCPServer lost annotation %q", key)
 		}
 	}

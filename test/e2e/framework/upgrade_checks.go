@@ -364,12 +364,12 @@ func CheckUpgradeV1Read(ctx context.Context, r ResourceGetter, ids UpgradeResour
 		return fmt.Errorf("v1 MCPServer identity/generation changed for %s/%s", ids.Namespace, ids.Name)
 	}
 	for key, value := range ids.Labels {
-		if server.GetLabels()[key] != value {
+		if got, ok := server.GetLabels()[key]; !ok || got != value {
 			return fmt.Errorf("v1 MCPServer label %q changed", key)
 		}
 	}
 	for key, value := range ids.Annotations {
-		if server.GetAnnotations()[key] != value {
+		if got, ok := server.GetAnnotations()[key]; !ok || got != value {
 			return fmt.Errorf("v1 MCPServer annotation %q changed", key)
 		}
 	}

@@ -276,9 +276,9 @@ func TestCheckUpgradeV1ReadPreservesLegacyIntent(t *testing.T) {
 	baseline.Spec.Source.ContainerImage.PullPolicy = corev1.PullIfNotPresent
 	baseline.Spec.Config.Env = []corev1.EnvVar{{Name: "FIXTURE", Value: "legacy"}}
 	ids := UpgradeResources{Name: "server", Namespace: "ns", MCPServerUID: "server-uid", Generation: 2,
-		Spec: baseline.Spec, Labels: map[string]string{"fixture": "legacy"}, Annotations: map[string]string{"create-token": "own-token"}}
+		Spec: baseline.Spec, Labels: map[string]string{"fixture": "legacy", "empty-label": ""}, Annotations: map[string]string{"create-token": "own-token", "empty-annotation": ""}}
 	// A literal v1 wire fixture, not a conversion of the beta baseline.
-	const wire = `{"apiVersion":"mcp.x-k8s.io/v1","kind":"MCPServer","metadata":{"name":"server","namespace":"ns","uid":"server-uid","generation":2,"labels":{"fixture":"legacy"},"annotations":{"create-token":"own-token"}},"spec":{"source":{"type":"ContainerImage","containerImage":{"ref":"example.test/server:v1","pullPolicy":"IfNotPresent"}},"config":{"port":8080,"path":"/mcp","arguments":["--port","8080","--read-only"],"env":[{"name":"FIXTURE","value":"legacy"}]},"runtime":{"replicas":2},"extraLabels":{"fixture":"legacy"},"extraAnnotations":{"fixture":"intent"}},"status":{"conditions":[{"type":"Available","status":"True"}]}}`
+	const wire = `{"apiVersion":"mcp.x-k8s.io/v1","kind":"MCPServer","metadata":{"name":"server","namespace":"ns","uid":"server-uid","generation":2,"labels":{"fixture":"legacy","empty-label":"","additional":"allowed"},"annotations":{"create-token":"own-token","empty-annotation":"","additional":"allowed"}},"spec":{"source":{"type":"ContainerImage","containerImage":{"ref":"example.test/server:v1","pullPolicy":"IfNotPresent"}},"config":{"port":8080,"path":"/mcp","arguments":["--port","8080","--read-only"],"env":[{"name":"FIXTURE","value":"legacy"}]},"runtime":{"replicas":2},"extraLabels":{"fixture":"legacy"},"extraAnnotations":{"fixture":"intent"}},"status":{"conditions":[{"type":"Available","status":"True"}]}}`
 	client := &sampleClient{}
 	if err := json.Unmarshal([]byte(wire), &client.v1); err != nil {
 		t.Fatal(err)
@@ -294,8 +294,10 @@ func TestCheckUpgradeV1ReadPreservesLegacyIntent(t *testing.T) {
 		{"name", []string{"metadata", "name"}, "other"},
 		{"namespace", []string{"metadata", "namespace"}, "other"},
 		{"generation", []string{"metadata", "generation"}, int64(3)},
-		{"labels", []string{"metadata", "labels"}, map[string]any{"fixture": "changed"}},
-		{"annotations", []string{"metadata", "annotations"}, map[string]any{"create-token": "changed"}},
+		{"labels", []string{"metadata", "labels"}, map[string]any{"fixture": "changed", "empty-label": ""}},
+		{"annotations", []string{"metadata", "annotations"}, map[string]any{"create-token": "changed", "empty-annotation": ""}},
+		{"missing-empty-label", []string{"metadata", "labels"}, map[string]any{"fixture": "legacy"}},
+		{"missing-empty-annotation", []string{"metadata", "annotations"}, map[string]any{"create-token": "own-token"}},
 	} {
 		t.Run("changed-"+tc.name, func(t *testing.T) {
 			changed := &sampleClient{v1: *client.v1.DeepCopy()}
@@ -317,8 +319,8 @@ func TestCheckUpgradeV1ReadPreservesLegacyIntent(t *testing.T) {
 		t.Run(strings.Join(path, "."), func(t *testing.T) {
 			broken := &sampleClient{v1: *client.v1.DeepCopy()}
 			unstructured.RemoveNestedField(broken.v1.Object, path...)
-			if err := CheckUpgradeV1Read(t.Context(), migrationSampleReader{broken}, ids); err == nil {
-				t.Fatal("lost migration data accepted")
+			if err := CheckUpgradeV1Read(t.Context(), migrationSampleReader{broken}, ids); err == nil || broken.gets != 1 {
+				t.Fatalf("lost migration data accepted or retried: gets=%d, err=%v", broken.gets, err)
 			}
 		})
 	}

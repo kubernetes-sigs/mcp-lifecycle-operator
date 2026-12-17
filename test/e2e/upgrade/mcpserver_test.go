@@ -242,24 +242,37 @@ func TestCreateMCPServerReturnsWriteErrors(t *testing.T) {
 func TestCreateReadbackRejectsLostOriginalIntent(t *testing.T) {
 	want := migrationFixture("server", "ns", 1)
 	want.Annotations[createOwnershipAnnotation] = "own-token"
+	want.Labels["empty-label"] = ""
+	want.Annotations["empty-annotation"] = ""
 	got := want.DeepCopy()
 	got.UID = "server-uid"
+	got.Labels["additional"] = "allowed"
+	got.Annotations["additional"] = "allowed"
 	cfg := createTestConfig(t, interceptor.Funcs{}, got)
 	if err := checkCreateReadback(t.Context(), cfg.Client().Resources(), want, "mcp.x-k8s.io/v1beta1"); err != nil {
 		t.Fatal(err)
 	}
-	for _, mutate := range []func(*mcpv1.MCPServer){
-		func(s *mcpv1.MCPServer) { s.Spec.Config.Arguments = nil },
-		func(s *mcpv1.MCPServer) { s.Spec.Source.ContainerImage.Ref = "lost" },
-		func(s *mcpv1.MCPServer) { s.Labels = nil },
-		func(s *mcpv1.MCPServer) { s.Annotations = nil },
+	for _, tc := range []struct {
+		name   string
+		mutate func(*mcpv1.MCPServer)
+	}{
+		{"arguments", func(s *mcpv1.MCPServer) { s.Spec.Config.Arguments = nil }},
+		{"image", func(s *mcpv1.MCPServer) { s.Spec.Source.ContainerImage.Ref = "lost" }},
+		{"nil-labels", func(s *mcpv1.MCPServer) { s.Labels = nil }},
+		{"nil-annotations", func(s *mcpv1.MCPServer) { s.Annotations = nil }},
+		{"changed-label", func(s *mcpv1.MCPServer) { s.Labels[fixtureMetadataKey] = "changed" }},
+		{"changed-annotation", func(s *mcpv1.MCPServer) { s.Annotations[fixtureMetadataKey] = "changed" }},
+		{"missing-empty-label", func(s *mcpv1.MCPServer) { delete(s.Labels, "empty-label") }},
+		{"missing-empty-annotation", func(s *mcpv1.MCPServer) { delete(s.Annotations, "empty-annotation") }},
 	} {
-		broken := got.DeepCopy()
-		mutate(broken)
-		cfg := createTestConfig(t, interceptor.Funcs{}, broken)
-		if err := checkCreateReadback(t.Context(), cfg.Client().Resources(), want, "mcp.x-k8s.io/v1beta1"); err == nil {
-			t.Fatal("converted readback silently became a lossy baseline")
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			broken := got.DeepCopy()
+			tc.mutate(broken)
+			cfg := createTestConfig(t, interceptor.Funcs{}, broken)
+			if err := checkCreateReadback(t.Context(), cfg.Client().Resources(), want, "mcp.x-k8s.io/v1beta1"); err == nil {
+				t.Fatal("converted readback silently became a lossy baseline")
+			}
+		})
 	}
 }
 
