@@ -19,6 +19,7 @@ limitations under the License.
 package upgrade
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -102,6 +103,41 @@ func TestSaveStateRejectsNonDeterministicNamespace(t *testing.T) {
 	}
 }
 
+func TestUpgradeStateRequiresMigrationProvenanceAndOriginalIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*State)
+	}{
+		{"old beta-only state", func(s *State) { s.FormatVersion = 2 }},
+		{"missing provenance", func(s *State) { s.CreationAPI = "" }},
+		{"wrong group", func(s *State) { s.CreationAPI = "other.example/v2" }},
+		{"missing version", func(s *State) { s.CreationAPI = "mcp.x-k8s.io/" }},
+		{"malformed version", func(s *State) { s.CreationAPI = "mcp.x-k8s.io/v2/extra" }},
+		{"invalid version", func(s *State) { s.CreationAPI = "mcp.x-k8s.io/V2!" }},
+		{"lost stable arguments", func(s *State) { s.Stable.Spec.Config.Arguments = nil }},
+		{"lost mutable environment", func(s *State) { s.Mutable.Spec.Config.Env = nil }},
+		{"lost metadata", func(s *State) { s.Stable.Labels = nil }},
+		{"lost ownership", func(s *State) { delete(s.Mutable.Annotations, createOwnershipAnnotation) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := validTestState("migration")
+			tc.mutate(&state)
+			if err := SaveState(t.Context(), fake.NewSimpleClientset(), state); err == nil {
+				t.Fatal("unproven/lossy migration state was saved")
+			}
+		})
+	}
+	for _, version := range []string{"v1alpha1", "v1beta1", "v1", "v2", "v2beta10", "v3alpha42"} {
+		state := validTestState("migration-" + version)
+		state.CreationAPI = "mcp.x-k8s.io/" + version
+		// The pre-upgrade harness may use an older fixture image than this binary.
+		state.Stable.Spec.Source.ContainerImage.Ref = "example.test/legacy-fixture:old"
+		if err := validateState(state); err != nil {
+			t.Fatalf("supported provenance rejected: %v", err)
+		}
+	}
+}
+
 func TestSaveStateRequiresObservedOperatorImage(t *testing.T) {
 	state := validTestState("missing-image")
 	state.OperatorImage = ""
@@ -130,7 +166,7 @@ func TestLoadStateRejectsMalformedAndUnsupportedRecords(t *testing.T) {
 		payload string
 	}{
 		{"malformed", "{"},
-		{"wrong version", `{"version":3,"state":{"formatVersion":3}}`},
+		{"old beta-only version", `{"version":2,"state":{"formatVersion":2}}`},
 		{"incomplete baseline", `{"version":1,"state":{"formatVersion":1,"runID":"run-a","namespace":"ns","namespaceUID":"uid"}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -198,10 +234,33 @@ func TestDeleteOwnedNamespaceRefusesUIDMismatch(t *testing.T) {
 	}
 }
 
+func TestStateFormat3SpecRemainsBetaJSONCompatible(t *testing.T) {
+	state := validTestState("legacy-format3")
+	for _, ids := range []framework.UpgradeResources{state.Stable, state.Mutable} {
+		// Reconstruct the original beta fixture independently of the v1 builder.
+		base := framework.NewMCPServer(ids.Name, ids.Namespace,
+			framework.WithPort(probeMCPPort), framework.WithPath("/mcp"), framework.WithReplicas(ids.DeploymentReplicas),
+			framework.WithExtraLabels(map[string]string{fixtureMetadataKey: ids.Name}),
+			framework.WithExtraAnnotations(map[string]string{fixtureMetadataKey: legacyIntent}))
+		base.Spec.Source.ContainerImage.PullPolicy = corev1.PullIfNotPresent
+		base.Spec.Config.Env = []corev1.EnvVar{{Name: "UPGRADE_MIGRATION_FIXTURE", Value: ids.Name}}
+		legacyJSON, err := json.Marshal(base.Spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		currentJSON, err := json.Marshal(ids.Spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if StateFormatVersion != 3 || !bytes.Equal(legacyJSON, currentJSON) {
+			t.Fatalf("format 3 spec JSON changed: beta=%s v1=%s", legacyJSON, currentJSON)
+		}
+	}
+}
+
 func validTestState(runID string) State {
 	ids := framework.UpgradeResources{
 		Namespace: upgradeNamespaceName(runID), Name: "server", Generation: 1,
-		Spec:         framework.NewMCPServer("server", upgradeNamespaceName(runID), framework.WithReplicas(1)).Spec,
 		MCPServerUID: "server-uid", DeploymentUID: "deployment-uid", DeploymentReplicas: 1,
 		DeploymentTemplate: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "server"}}}},
 		ServiceUID:         "service-uid", NetworkPolicyUID: "networkpolicy-uid",
@@ -213,13 +272,21 @@ func validTestState(runID string) State {
 	stable.Pods = map[string]framework.PodIdentity{"stable-0": {UID: "stable-pod", Restarts: map[string]int32{}}}
 	mutable.Name, mutable.MCPServerUID = "mutable", "mutable-uid"
 	mutable.DeploymentUID, mutable.ServiceUID, mutable.NetworkPolicyUID = "mutable-deployment", "mutable-service", "mutable-netpol"
-	two := int32(2)
-	mutable.Spec.Runtime.Replicas = &two
+	for _, item := range []struct {
+		ids      *framework.UpgradeResources
+		replicas int32
+	}{{&stable, 1}, {&mutable, 2}} {
+		fixture := migrationFixture(item.ids.Name, item.ids.Namespace, item.replicas)
+		item.ids.Spec = fixture.Spec
+		item.ids.Labels = fixture.Labels
+		item.ids.Annotations = fixture.Annotations
+		item.ids.Annotations[createOwnershipAnnotation] = "own-create-token"
+	}
 	mutable.DeploymentReplicas = 2
 	mutable.Generation = 2
 	mutable.Pods = map[string]framework.PodIdentity{
 		"mutable-0": {UID: "mutable-pod-0", Restarts: map[string]int32{}},
 		"mutable-1": {UID: "mutable-pod-1", Restarts: map[string]int32{}},
 	}
-	return State{FormatVersion: StateFormatVersion, RunID: runID, Namespace: upgradeNamespaceName(runID), NamespaceUID: "namespace-uid", OperatorImage: "operator:v1", Stable: stable, Mutable: mutable}
+	return State{FormatVersion: StateFormatVersion, CreationAPI: "mcp.x-k8s.io/v1alpha1", RunID: runID, Namespace: upgradeNamespaceName(runID), NamespaceUID: "namespace-uid", OperatorImage: "operator:v1", Stable: stable, Mutable: mutable}
 }

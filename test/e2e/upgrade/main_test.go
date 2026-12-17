@@ -30,6 +30,7 @@ import (
 var cfg *envconf.Config
 
 func TestMain(m *testing.M) {
+	RegisterProfiles()
 	framework.RegisterProfileFlag()
 	var err error
 	cfg, err = envconf.NewFromFlags()

@@ -30,7 +30,6 @@ import (
 	"time"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -113,9 +112,9 @@ func TestScenarioReaderAndInstallerListsAreRaceSafe(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		codec := scheme.Codecs.LegacyCodec(mcpv1beta1.SchemeGroupVersion)
+		codec := scheme.Codecs.LegacyCodec(mcpv1.SchemeGroupVersion)
 		for range 40 {
-			obj := &mcpv1beta1.MCPServer{}
+			obj := &mcpv1.MCPServer{}
 			obj.Name, obj.Namespace = "server", "suite"
 			encoded, err := runtime.Encode(codec, obj)
 			if err != nil {
@@ -127,7 +126,7 @@ func TestScenarioReaderAndInstallerListsAreRaceSafe(t *testing.T) {
 				errs <- err
 				return
 			}
-			if _, ok := decoded.(*mcpv1beta1.MCPServer); !ok {
+			if _, ok := decoded.(*mcpv1.MCPServer); !ok {
 				errs <- fmt.Errorf("decoded %T, want *MCPServer", decoded)
 				return
 			}
@@ -149,11 +148,8 @@ func TestScenarioReaderAndInstallerListsAreRaceSafe(t *testing.T) {
 	if !namespaced || !clusterScoped {
 		t.Fatalf("expected independent namespaced installer and cluster-scope sample Lists, paths=%v", paths)
 	}
-	for _, gvk := range []schema.GroupVersionKind{
-		mcpv1.SchemeGroupVersion.WithKind("MCPServer"),
-		mcpv1beta1.SchemeGroupVersion.WithKind("MCPServer"),
-	} {
-		if !scheme.Scheme.Recognizes(gvk) {
+	for _, version := range []schema.GroupVersion{mcpv1.SchemeGroupVersion} {
+		if gvk := version.WithKind("MCPServer"); !scheme.Scheme.Recognizes(gvk) {
 			t.Errorf("scheme does not recognize %s", gvk)
 		}
 	}

@@ -25,10 +25,11 @@ import (
 	"time"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/framework/disruptive"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -37,12 +38,10 @@ import (
 	"sigs.k8s.io/e2e-framework/pkg/features"
 )
 
-const StateFormatVersion = 2
+// Version 3 requires creation-API provenance and an intent-checked migration fixture.
+const StateFormatVersion = 3
 
 func init() {
-	if err := mcpv1beta1.AddToScheme(scheme.Scheme); err != nil {
-		panic(err)
-	}
 	if err := mcpv1.AddToScheme(scheme.Scheme); err != nil {
 		panic(err)
 	}
@@ -64,8 +63,10 @@ type State struct {
 	Namespace     string                     `json:"namespace"`
 	NamespaceUID  string                     `json:"namespaceUID"`
 	OperatorImage string                     `json:"operatorImage"`
+	CreationAPI   string                     `json:"creationAPI"`
 	Stable        framework.UpgradeResources `json:"stable"`
 	Mutable       framework.UpgradeResources `json:"mutable"`
+	preAPI        framework.UpgradePhase
 }
 
 // PrepareFeature creates the stable and mutable fixtures and freezes their
@@ -90,6 +91,11 @@ func PrepareFeature(ns string, state *State) features.Feature {
 			if err != nil {
 				t.Fatal(err)
 			}
+			creation, pre, err := discoverBaseAPIs(ctx, cfg.Client().RESTConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			state.preAPI = pre
 			stableName := randomScenarioName("upgrade-stable")
 			mutableName := randomScenarioName("upgrade-mutable")
 			policyClient, err := kubernetes.NewForConfig(cfg.Client().RESTConfig())
@@ -103,19 +109,25 @@ func PrepareFeature(ns string, state *State) features.Feature {
 				name string
 				dst  *framework.UpgradeResources
 			}{{stableName, &state.Stable}, {mutableName, &state.Mutable}} {
-				server := framework.NewMCPServer(item.name, ns, framework.WithPort(probeMCPPort), framework.WithReplicas(1))
-				if err := createMCPServer(ctx, cfg, server); err != nil {
+				server := migrationFixture(item.name, ns, 1)
+				creationAPI, err := createMCPServer(ctx, cfg, server, creation, pre)
+				if err != nil {
 					t.Fatal(err)
 				}
-				if err := waitForMCPServerReady(ctx, cfg, ns, item.name); err != nil {
+				state.CreationAPI = creationAPI
+				t.Logf("created migration fixture %s through base API %s", item.name, creationAPI)
+				if err := waitForMCPServerReady(ctx, cfg, ns, item.name, pre); err != nil {
 					t.Fatal(err)
 				}
-				ids, err := framework.CaptureUpgradeResources(ctx, r, ns, item.name)
+				if err := checkCreateReadback(ctx, r, server, pre); err != nil {
+					t.Fatal(err)
+				}
+				ids, err := framework.CaptureUpgradeResources(ctx, r, ns, item.name, pre)
 				if err != nil {
 					t.Fatal(err)
 				}
 				*item.dst = ids
-				if err := framework.CheckMutableReplicaState(ctx, r, ids, ids.Generation-1, 1); err != nil {
+				if err := framework.CheckMutableReplicaState(ctx, r, ids, ids.Generation-1, 1, pre); err != nil {
 					t.Fatalf("baseline workload %s is not ready at one replica: %v", item.name, err)
 				}
 			}
@@ -145,14 +157,24 @@ func BaselineFeature(state *State) disruptive.Operation {
 						t.Errorf("delete baseline probe pod: %v", err)
 					}
 				}()
-				if err := scaleAndWait(ctx, r, state.Mutable, 2, probe, state.Mutable.Name); err != nil {
+				if err := scaleAndWait(ctx, r, state.Mutable, 2, probe, state.Mutable.Name, state.preAPI); err != nil {
 					t.Fatal(fmt.Errorf("scale mutable MCPServer to two replicas under baseline operator: %w", err))
 				}
-				updated, err := framework.CaptureUpgradeResources(ctx, r, state.Mutable.Namespace, state.Mutable.Name)
+				updated, err := framework.CaptureUpgradeResources(ctx, r, state.Mutable.Namespace, state.Mutable.Name, state.preAPI)
 				if err != nil {
 					t.Fatal(fmt.Errorf("capture mutable baseline after scale: %w", err))
 				}
+				expected := state.Mutable.Spec.DeepCopy()
+				two := int32(2)
+				expected.Runtime.Replicas = &two
+				if updated.MCPServerUID != state.Mutable.MCPServerUID ||
+					!sameCreateIntent(&mcpv1.MCPServer{Spec: *expected}, &mcpv1.MCPServer{Spec: updated.Spec}) {
+					t.Fatal("mutable MCPServer identity or intent changed while capturing baseline")
+				}
 				state.Mutable = updated
+				if err := validateState(*state); err != nil {
+					t.Fatal(err)
+				}
 				return ctx
 			}).Feature()
 	}
@@ -173,6 +195,9 @@ func PostUpgradeFeature(state *State) features.Feature {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := checkMigrationBaseline(ctx, r, *state); err != nil {
+				t.Fatal(err)
+			}
 			probe, err := createProbePod(ctx, cfg, mutable.Namespace, randomScenarioName("mcp-upgrade-post-probe"))
 			if err != nil {
 				t.Fatal(err)
@@ -184,13 +209,8 @@ func PostUpgradeFeature(state *State) features.Feature {
 					t.Errorf("delete post-upgrade probe pod: %v", err)
 				}
 			}()
-			if err := scaleAndWait(ctx, r, mutable, 3, probe, mutable.Name); err != nil {
+			if err := scaleAndWait(ctx, r, mutable, 3, probe, mutable.Name, framework.PostUpgrade); err != nil {
 				t.Fatal(fmt.Errorf("scale mutable MCPServer to three replicas after operator upgrade: %w", err))
-			}
-			for _, ids := range []framework.UpgradeResources{stable, mutable} {
-				if err := framework.CheckUpgradeV1Read(ctx, r, ids.Namespace, ids.Name, ids.MCPServerUID); err != nil {
-					t.Fatal(err)
-				}
 			}
 			if err := framework.CheckUpgradeSample(ctx, r, stable, func(ctx context.Context) error {
 				return probeMCP(ctx, probe, stable.Namespace, stable.Name)
@@ -203,6 +223,9 @@ func PostUpgradeFeature(state *State) features.Feature {
 
 // StableAvailabilityCheck returns a continual check that owns only its runtime
 // probe. The probe is recreated in each process, never serialized in State.
+// Every sample, including the final one, uses only backing Kubernetes resources
+// and MCP. CR identity/spec/status are checked through v1 in PostUpgradeFeature;
+// a shared CR API is not guaranteed across the base and upgraded operators.
 func StableAvailabilityCheck(state *State) disruptive.ContinualCheck {
 	var stable framework.UpgradeResources
 	var probe *mcpProbe
@@ -234,7 +257,7 @@ func StableAvailabilityCheck(state *State) disruptive.ContinualCheck {
 				t.Errorf("stable workload probe or reader was not prepared")
 				return
 			}
-			err := framework.CheckUpgradeSample(ctx, reader, stable, func(ctx context.Context) error {
+			err := framework.CheckUpgradeBackingSample(ctx, reader, stable, func(ctx context.Context) error {
 				return probeMCP(ctx, probe, stable.Namespace, stable.Name)
 			})
 			if err != nil {
@@ -245,9 +268,25 @@ func StableAvailabilityCheck(state *State) disruptive.ContinualCheck {
 	}
 }
 
+func checkMigrationBaseline(ctx context.Context, r framework.ResourceGetter, state State) error {
+	if err := validateState(state); err != nil {
+		return err
+	}
+	for _, ids := range []framework.UpgradeResources{state.Stable, state.Mutable} {
+		if err := framework.CheckUpgradeV1Read(ctx, r, ids); err != nil {
+			return fmt.Errorf("verify %s-created migration baseline before writes: %w", state.CreationAPI, err)
+		}
+	}
+	return nil
+}
+
 func validateState(state State) error {
 	if state.FormatVersion != StateFormatVersion {
 		return fmt.Errorf("unsupported upgrade state version %d", state.FormatVersion)
+	}
+	gv, err := schema.ParseGroupVersion(state.CreationAPI)
+	if err != nil || gv.Group != "mcp.x-k8s.io" || len(validation.IsDNS1035Label(gv.Version)) != 0 {
+		return fmt.Errorf("upgrade state requires valid creation API provenance, got %q", state.CreationAPI)
 	}
 	if state.RunID == "" || state.Namespace == "" || state.NamespaceUID == "" {
 		return fmt.Errorf("upgrade state requires run ID, namespace, and namespace UID")
@@ -259,18 +298,30 @@ func validateState(state State) error {
 		ids      framework.UpgradeResources
 		replicas int32
 	}{"stable": {state.Stable, 1}, "mutable": {state.Mutable, 2}} {
-		ids := item.ids
-		if ids.Name == "" || ids.Namespace != state.Namespace || ids.Generation < 1 || ids.MCPServerUID == "" ||
-			ids.Spec.Source.Type != mcpv1beta1.SourceTypeContainerImage || ids.Spec.Source.ContainerImage == nil || ids.Spec.Source.ContainerImage.Ref == "" ||
-			ids.Spec.Config.Port <= 0 || ids.Spec.Runtime.Replicas == nil || *ids.Spec.Runtime.Replicas != item.replicas ||
-			ids.DeploymentUID == "" || ids.DeploymentReplicas != item.replicas || len(ids.DeploymentTemplate.Spec.Containers) == 0 ||
-			ids.ServiceUID == "" || ids.NetworkPolicyUID == "" || len(ids.Pods) != int(item.replicas) {
-			return fmt.Errorf("upgrade state %s baseline is incomplete", kind)
+		if err := validateWorkloadBaseline(kind, state.Namespace, item.ids, item.replicas); err != nil {
+			return err
 		}
-		for podName, pod := range ids.Pods {
-			if podName == "" || pod.UID == "" || pod.Restarts == nil {
-				return fmt.Errorf("upgrade state %s baseline has incomplete pod identity", kind)
-			}
+	}
+	return nil
+}
+
+func validateWorkloadBaseline(kind, namespace string, ids framework.UpgradeResources, replicas int32) error {
+	if ids.Name == "" || ids.Namespace != namespace || ids.Generation < 1 || ids.MCPServerUID == "" ||
+		ids.Spec.Source.Type != mcpv1.SourceTypeContainerImage || ids.Spec.Source.ContainerImage == nil || ids.Spec.Source.ContainerImage.Ref == "" ||
+		ids.Spec.Config.Port <= 0 || ids.Spec.Runtime.Replicas == nil || *ids.Spec.Runtime.Replicas != replicas ||
+		ids.DeploymentUID == "" || ids.DeploymentReplicas != replicas || len(ids.DeploymentTemplate.Spec.Containers) == 0 ||
+		ids.ServiceUID == "" || ids.NetworkPolicyUID == "" || len(ids.Pods) != int(replicas) {
+		return fmt.Errorf("upgrade state %s baseline is incomplete", kind)
+	}
+	if len(ids.Spec.Config.Arguments) == 0 || ids.Spec.Config.Path == "" || len(ids.Spec.Config.Env) == 0 ||
+		ids.Spec.ExtraLabels[fixtureMetadataKey] != ids.Name || ids.Spec.ExtraAnnotations[fixtureMetadataKey] != legacyIntent ||
+		ids.Labels[fixtureMetadataKey] != ids.Name || ids.Annotations[fixtureMetadataKey] != legacyIntent ||
+		ids.Annotations[createOwnershipAnnotation] == "" {
+		return fmt.Errorf("upgrade state %s baseline lost original migration intent or ownership", kind)
+	}
+	for podName, pod := range ids.Pods {
+		if podName == "" || pod.UID == "" || pod.Restarts == nil {
+			return fmt.Errorf("upgrade state %s baseline has incomplete pod identity", kind)
 		}
 	}
 	return nil
