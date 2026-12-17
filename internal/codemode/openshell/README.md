@@ -40,7 +40,34 @@ The executor deletes the sandbox after execution or timeout. The sandbox process
 
 For HTTPS backends, dispatcher discovery and the sandbox runner both use the MCPServer's `spec.transport.tls.caBundleSecret` when configured. The operator reads the certificates from `ca.crt` in the MCPServer namespace and distributes them for that endpoint. Each client verifies the backend hostname. Endpoints without a configured CA use the client's default trust store. The operator reconciles the dispatcher when the CA rotates and reports the server as unresolved if its configured bundle is missing or invalid.
 
-The runner sends no credentials to the MCP servers, and the dispatcher's tool discovery is unauthenticated as well. Use MCP servers that accept unauthenticated requests from the dispatcher and the sandbox. The proposed approach for tool credentials is to use OpenShell providers once MCPServer has an auth model, with the supervisor applying credentials to requests to the bound MCP server endpoints. [Tool credential follow-up](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/588)
+Discovery and tool calls for endpoints without a credential binding use unauthenticated MCP. A bound endpoint uses OpenShell for authenticated discovery and invocation.
+
+## Experimental backend credentials
+
+An operator can approve a pre-provisioned OpenShell provider for an HTTPS MCP backend by setting the `mcp.x-k8s.io/code-mode-backend-credentials` annotation on the operator-controlled OpenShell gateway Secret. The annotation is a JSON array of references. For example:
+
+```json
+[
+  {
+    "namespace": "codemode",
+    "toolset": "ops-toolset",
+    "toolsetUID": "<MCPToolset metadata.uid>",
+    "server": "auth-backend",
+    "serverUID": "<MCPServer metadata.uid>",
+    "url": "https://auth-backend.codemode.svc.cluster.local:8443/mcp",
+    "provider": "auth-backend",
+    "tokenEnv": "MCPLO_TOOL_AUTH"
+  }
+]
+```
+
+Use the exact `MCPServer.status.verifiedEndpointURL`. Restrict access to the gateway Secret and OpenShell provider configuration to operators who can approve that backend. Create the provider with one static bearer credential whose environment variable starts with `MCPLO_TOOL_`. Its endpointless profile declares that same variable in the `Authorization` header and has no profile-defined endpoints or files, and the provider has no additional configuration. OpenShell combines this with the executor's explicit policy, which binds the provider to the configured endpoint and admits the runner binary only.
+
+The runner sees a placeholder. The supervisor resolves it for requests to the approved endpoint. The runner verifies the OpenShell proxy certificate against the sandbox trust store. The supervisor verifies the backend's certificate and hostname against its upstream trust store. An endpoint using an MCPServer-specific `caBundleSecret` is rejected for provider authentication until OpenShell can apply that CA to the inspected upstream connection with endpoint scope. Choose a backend whose certificate the supervisor already trusts.
+
+For bound endpoints, `list_toolsets` and `describe_tool` use a fixed discovery operation inside a sandbox. Discovery and execution share the sandbox concurrency limit. This path adds a cold start to authenticated discovery.
+
+Changing or removing a binding replaces the affected dispatcher before it serves the new endpoint configuration. Revoke a backend token at its source when immediate revocation is needed. Use these experimental bindings in an isolated trusted deployment while caller authorization is being developed. [Backend credentials](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/588) · [Caller authorization](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/612)
 
 ## Dispatcher and manager integration
 

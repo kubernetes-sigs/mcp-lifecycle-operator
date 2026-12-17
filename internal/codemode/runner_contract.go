@@ -31,6 +31,8 @@ const (
 	EnvEndpoints = "CODEMODE_ENDPOINTS"
 	// EnvCode is the submitted script.
 	EnvCode = "CODEMODE_CODE"
+	// EnvDiscoverTools selects the fixed discovery operation when set to "1".
+	EnvDiscoverTools = "CODEMODE_DISCOVER_TOOLS"
 	// EnvTimeoutSeconds is the per-execution time budget, in seconds.
 	EnvTimeoutSeconds = "CODEMODE_TIMEOUT_SECONDS"
 )

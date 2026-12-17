@@ -67,16 +67,16 @@ const (
 	maxExecutionSlotWait    = 5 * time.Second
 )
 
-// Discovery (list_toolsets / describe_tool) dials each backend MCP server to read
-// its own tools/list. backendListTimeout bounds a single backend lookup so one
-// slow or unreachable server cannot stall discovery.
+// Discovery (list_toolsets / describe_tool) reads each backend catalog.
+// backendListTimeout bounds the session and listing work for one backend,
+// with a separate startup budget when the lookup uses a sandbox.
 const (
 	dispatcherClientName    = "mcp-code-mode-dispatcher"
 	dispatcherClientVersion = "v0.1.0"
 	backendListTimeout      = 15 * time.Second
 )
 
-// executor runs one script in a fresh, isolated sandbox and returns the
+// executor runs a script or discovers tools in a fresh sandbox and returns the
 // runner's stdout envelope (JSON: {"result":...} or {"error":{...}}). The
 // implementation owns the sandbox for the whole call and removes it before
 // returning. When ctx expires, Execute returns promptly so the dispatcher can
@@ -105,7 +105,7 @@ type dispatcher struct {
 	// tests so discovery can be exercised without a live backend.
 	listBackend backendLister
 
-	// sem bounds concurrent executions (one in-flight sandbox per slot). A nil
+	// sem bounds concurrent sandbox operations (one in-flight sandbox per slot). A nil
 	// channel disables the bound (used by unit tests that drive run directly);
 	// buildDispatcher installs a buffered channel of maxConcurrentExecutions.
 	sem chan struct{}
@@ -114,13 +114,8 @@ type dispatcher struct {
 // backendLister fetches one backend server's tool catalog over MCP.
 type backendLister func(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error)
 
-// backendTool is a backend tool definition as returned by tools/list, including
-// its full input schema (used by describe_tool).
-type backendTool struct {
-	Name        string
-	Description string
-	InputSchema any
-}
+// backendTool carries the full backend input schema for describe_tool.
+type backendTool = codemode.BackendTool
 
 // executeCodeInput is the execute_code tool argument shape.
 type executeCodeInput struct {
@@ -201,41 +196,20 @@ func (d *dispatcher) run(ctx context.Context, in executeCodeInput) executeCodeOu
 		return invalidOutput("code is %d bytes, which exceeds the limit of %d bytes", len(in.Code), maxCodeBytes)
 	}
 
-	timeout := d.timeoutFor(in.Timeout)
-
-	// Wait briefly for capacity before starting the sandbox execution clock.
-	if d.sem != nil {
-		waitCtx, cancel := context.WithTimeout(ctx, min(timeout, maxExecutionSlotWait))
-		select {
-		case d.sem <- struct{}{}:
-		case <-waitCtx.Done():
-			cancel()
-			return timeoutOutput("timed out waiting for an execution slot")
-		}
-		cancel()
-		defer func() { <-d.sem }()
-	}
-
-	// The overall budget is the sandbox start budget plus the timeout plus
-	// slack for result retrieval, so a stuck executor surfaces as a typed
-	// error, not a hang. The executor enforces the timeout on the execution
-	// itself.
-	ctx, cancel := context.WithTimeout(ctx, d.startBudget+timeout+30*time.Second)
-	defer cancel()
-
 	spec := codemode.RunnerSpec{
 		Namespace:        d.namespace,
 		Toolset:          d.toolset,
 		RunnerImage:      d.runnerImage,
 		AllowedEndpoints: d.endpoints,
 		Code:             in.Code,
-		Timeout:          timeout,
+		Timeout:          d.timeoutFor(in.Timeout),
 	}
-
-	raw, err := d.executor.Execute(ctx, spec)
+	raw, err := d.executeInSandbox(ctx, spec)
 	if err != nil {
-		if errors.Is(err, codemode.ErrExecutionTimeout) ||
-			(errors.Is(err, context.DeadlineExceeded) && ctx.Err() == context.DeadlineExceeded) {
+		if errors.Is(err, errExecutionSlotTimeout) {
+			return timeoutOutput(errExecutionSlotTimeout.Error())
+		}
+		if errors.Is(err, codemode.ErrExecutionTimeout) {
 			return timeoutOutput("execution exceeded the time budget")
 		}
 		if errors.Is(err, codemode.ErrInputTooLarge) {
@@ -257,6 +231,33 @@ func (d *dispatcher) run(ctx context.Context, in executeCodeInput) executeCodeOu
 		out.Result = envelope.Result
 	}
 	return out
+}
+
+var errExecutionSlotTimeout = errors.New("timed out waiting for an execution slot")
+
+// executeInSandbox applies the same sandbox capacity and time budgets to
+// scripts and credentialed discovery.
+func (d *dispatcher) executeInSandbox(ctx context.Context, spec codemode.RunnerSpec) ([]byte, error) {
+	if d.sem != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, min(spec.Timeout, maxExecutionSlotWait))
+		select {
+		case d.sem <- struct{}{}:
+		case <-waitCtx.Done():
+			cancel()
+			return nil, errExecutionSlotTimeout
+		}
+		cancel()
+		defer func() { <-d.sem }()
+	}
+
+	// Start and cleanup are budgeted separately from execution inside the guest.
+	ctx, cancel := context.WithTimeout(ctx, d.startBudget+spec.Timeout+30*time.Second)
+	defer cancel()
+	raw, err := d.executor.Execute(ctx, spec)
+	if errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, codemode.ErrExecutionTimeout
+	}
+	return raw, err
 }
 
 // timeoutFor resolves the effective timeout: a positive caller value else the
@@ -284,9 +285,8 @@ func (d *dispatcher) timeoutFor(seconds int) time.Duration {
 // its toolset.
 func (d *dispatcher) listToolsets(ctx context.Context) listToolsetsOutput {
 	// Dial the backends concurrently: the lookups are independent and each is
-	// already bounded by backendListTimeout, so total latency stays ~one lookup
-	// instead of scaling with the number of servers. Each goroutine writes its own
-	// slice index, preserving endpoint order without a shared-write race.
+	// bounded, and credentialed requests share the sandbox concurrency limit.
+	// Each goroutine writes its own slice index, preserving endpoint order.
 	servers := make([]serverInfo, len(d.endpoints))
 	var wg sync.WaitGroup
 	for i, ep := range d.endpoints {
@@ -328,7 +328,11 @@ func (d *dispatcher) describeTool(ctx context.Context, in describeToolInput) des
 
 	tools, err := d.backendTools(ctx, ep)
 	if err != nil {
-		out.Error = &toolError{Type: errTypeBackend, Message: fmt.Sprintf("listing tools on %q: %v", in.Server, err)}
+		kind := errTypeBackend
+		if failure, ok := errors.AsType[*discoveryFailure](err); ok {
+			kind = failure.kind
+		}
+		out.Error = &toolError{Type: kind, Message: fmt.Sprintf("listing tools on %q: %v", in.Server, err)}
 		return out
 	}
 	for _, t := range tools {
@@ -356,6 +360,9 @@ func (d *dispatcher) endpointFor(server string) (codemode.Endpoint, bool) {
 // backendTools fetches one backend server's tool catalog, applying the per-lookup
 // timeout and falling back to the live MCP lister when none is injected.
 func (d *dispatcher) backendTools(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error) {
+	if ep.Credential != nil {
+		return d.discoverInSandbox(ctx, ep)
+	}
 	lister := d.listBackend
 	if lister == nil {
 		lister = liveBackendTools
@@ -365,12 +372,60 @@ func (d *dispatcher) backendTools(ctx context.Context, ep codemode.Endpoint) ([]
 	return lister(ctx, ep)
 }
 
-// liveBackendTools connects to a backend MCP server and returns its tools/list.
-//
-// Discovery is unauthenticated: a backend that requires auth to enumerate tools
-// surfaces as an error and is still listed. In-cluster MCP servers that
-// authorize via their own ServiceAccount (the kubernetes-mcp pattern)
-// enumerate fine.
+// discoveryFailure carries only a stable error category and a dispatcher-owned
+// message. A protected backend or the sandbox can return sensitive error text.
+type discoveryFailure struct {
+	kind    string
+	message string
+}
+
+func (e *discoveryFailure) Error() string { return e.message }
+
+func (d *dispatcher) discoverInSandbox(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error) {
+	raw, err := d.executeInSandbox(ctx, codemode.RunnerSpec{
+		Namespace:        d.namespace,
+		Toolset:          d.toolset,
+		RunnerImage:      d.runnerImage,
+		AllowedEndpoints: []codemode.Endpoint{ep},
+		DiscoverTools:    true,
+		Timeout:          backendListTimeout,
+	})
+	switch {
+	case errors.Is(err, errExecutionSlotTimeout):
+		return nil, &discoveryFailure{errTypeTimeout, errExecutionSlotTimeout.Error()}
+	case errors.Is(err, codemode.ErrExecutionTimeout) || errors.Is(err, context.DeadlineExceeded):
+		return nil, &discoveryFailure{errTypeTimeout, "credentialed discovery timed out"}
+	case errors.Is(err, codemode.ErrInputTooLarge):
+		return nil, &discoveryFailure{errTypeInvalid, "credentialed discovery exceeds the sandbox input limit"}
+	case err != nil:
+		return nil, &discoveryFailure{errTypeBackend, "credentialed discovery could not run in OpenShell"}
+	}
+
+	var out struct {
+		Result []backendTool `json:"result"`
+		Error  *toolError    `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, &discoveryFailure{errTypeBackend, "invalid response from credentialed discovery"}
+	}
+	if out.Error != nil {
+		switch out.Error.Type {
+		case errTypeTimeout:
+			return nil, &discoveryFailure{errTypeTimeout, "credentialed discovery timed out"}
+		case "ToolUnavailable":
+			return nil, &discoveryFailure{"ToolUnavailable", "credentialed backend unavailable"}
+		default:
+			return nil, &discoveryFailure{errTypeBackend, "credentialed backend discovery failed"}
+		}
+	}
+	if out.Result == nil {
+		return nil, &discoveryFailure{errTypeBackend, "credentialed discovery omitted the tool catalog"}
+	}
+	return out.Result, nil
+}
+
+// liveBackendTools connects directly to an unauthenticated backend and returns
+// its tools/list.
 func liveBackendTools(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error) {
 	httpClient, err := codemode.EndpointHTTPClient(ep, backendListTimeout)
 	if err != nil {

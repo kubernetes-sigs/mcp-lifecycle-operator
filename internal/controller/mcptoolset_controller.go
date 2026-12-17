@@ -63,12 +63,13 @@ const (
 
 // Reasons for the MCPToolset Ready condition.
 const (
-	ReasonOpenShellConfigMissing = "OpenShellConfigMissing"
-	ReasonServersNotResolved     = "ServersNotResolved"
-	ReasonDispatcherAvailable    = "DispatcherAvailable"
-	ReasonDispatcherProgressing  = "DispatcherProgressing"
-	ReasonInvalidEndpoints       = "InvalidEndpoints"
-	ReasonDispatcherError        = "DispatcherError"
+	ReasonOpenShellConfigMissing    = "OpenShellConfigMissing"
+	ReasonInvalidBackendCredentials = "InvalidBackendCredentials"
+	ReasonServersNotResolved        = "ServersNotResolved"
+	ReasonDispatcherAvailable       = "DispatcherAvailable"
+	ReasonDispatcherProgressing     = "DispatcherProgressing"
+	ReasonInvalidEndpoints          = "InvalidEndpoints"
+	ReasonDispatcherError           = "DispatcherError"
 )
 
 // mcpToolsetFinalizer lets the controller delete the dispatcher resources of a
@@ -173,24 +174,26 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// Without the gateway configuration no dispatcher can run. markNotReady
 	// also stops a dispatcher that still serves with a mounted copy of a
 	// deleted Secret.
-	openShellConfigVersion, missing, err := r.openShellConfigVersion(ctx)
+	gatewayConfig, missing, err := r.openShellConfig(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if missing != "" {
 		return r.markNotReady(ctx, &toolset, ReasonOpenShellConfigMissing, missing)
 	}
-
 	if r.DispatcherImage == "" || r.RunnerImage == "" {
 		return r.markNotReady(ctx, &toolset, ReasonDispatcherError,
 			"Code Mode requires both --dispatcher-image and --runner-image")
+	}
+	if err := r.bindBackendCredentials(ctx, &toolset, endpoints, gatewayConfig.Annotations[backendCredentialsAnnotation]); err != nil {
+		return r.markNotReady(ctx, &toolset, ReasonInvalidBackendCredentials, err.Error())
 	}
 
 	identitiesJSON, err := json.Marshal(identities)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("encoding backend identities: %w", err)
 	}
-	current, err := r.dispatcherHasCurrentEndpoints(ctx, &toolset, endpoints, unresolved, openShellConfigVersion, string(identitiesJSON))
+	current, err := r.dispatcherHasCurrentEndpoints(ctx, &toolset, endpoints, unresolved, gatewayConfig.ResourceVersion, string(identitiesJSON))
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -231,7 +234,7 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// Reconcile the dispatcher infrastructure.
 	timeout := effectiveTimeout(&toolset)
-	deploy, err := r.reconcileDispatcher(ctx, &toolset, endpoints, timeout, openShellConfigVersion, string(identitiesJSON))
+	deploy, err := r.reconcileDispatcher(ctx, &toolset, endpoints, timeout, gatewayConfig.ResourceVersion, string(identitiesJSON))
 	if err != nil {
 		logger.Error(err, "dispatcher reconcile failed")
 		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
@@ -272,26 +275,25 @@ func (r *MCPToolsetReconciler) dispatcherProgressing(ctx context.Context, toolse
 	return ctrl.Result{RequeueAfter: dispatcherRequeueAfter}, nil
 }
 
-// openShellConfigVersion returns the resourceVersion of the OpenShell gateway
-// Secret. When the operator cannot run dispatchers, it returns a message that
-// explains why instead.
-func (r *MCPToolsetReconciler) openShellConfigVersion(ctx context.Context) (version, missing string, err error) {
+// openShellConfig reads the gateway Secret metadata for dispatcher rotation
+// and operator-owned credential bindings without reading its payload.
+func (r *MCPToolsetReconciler) openShellConfig(ctx context.Context) (metadata *metav1.PartialObjectMetadata, missing string, err error) {
 	if r.DispatcherNamespace == "" {
-		return "", "the operator has no Code Mode namespace for dispatchers; set --code-mode-namespace", nil
+		return nil, "the operator has no Code Mode namespace for dispatchers; set --code-mode-namespace", nil
 	}
 	if r.OpenShellConfigSecret == "" {
-		return "", "the operator has no OpenShell gateway configuration; set --openshell-config-secret", nil
+		return nil, "the operator has no OpenShell gateway configuration; set --openshell-config-secret", nil
 	}
 	secret := &metav1.PartialObjectMetadata{}
 	secret.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
 	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: r.OpenShellConfigSecret}
 	if err := r.Get(ctx, key, secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", fmt.Sprintf("OpenShell gateway Secret %s/%s is missing", key.Namespace, key.Name), nil
+			return nil, fmt.Sprintf("OpenShell gateway Secret %s/%s is missing", key.Namespace, key.Name), nil
 		}
-		return "", "", fmt.Errorf("reading OpenShell gateway Secret metadata: %w", err)
+		return nil, "", fmt.Errorf("reading OpenShell gateway Secret metadata: %w", err)
 	}
-	return secret.ResourceVersion, "", nil
+	return secret, "", nil
 }
 
 // finalize deletes the dispatcher resources of a deleted toolset and then

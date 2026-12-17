@@ -370,7 +370,8 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 			}
 			for _, endpoint := range endpoints {
 				current, ok := currentEndpoints[endpoint.Server]
-				if !ok || (current.URL != "" && current.URL != endpoint.URL) || current.CABundle != endpoint.CABundle {
+				if !ok || (current.URL != "" && current.URL != endpoint.URL) || current.CABundle != endpoint.CABundle ||
+					!equalBackendCredential(current.Credential, endpoint.Credential) {
 					return false, nil
 				}
 				delete(currentEndpoints, endpoint.Server)

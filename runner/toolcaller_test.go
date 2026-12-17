@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -531,5 +532,120 @@ func TestOmittedToolArgumentsAreAnEmptyObjectOnTheWire(t *testing.T) {
 		`tools.call("backend", "ping"); return tools.backend.ping();`, time.Second)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProviderPlaceholderMatchesConfiguredKey(t *testing.T) {
+	const (
+		key    = "MCPLO_TOOL_BACKEND"
+		prefix = "openshell:resolve:env:"
+		stable = "s0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_"
+	)
+	for _, test := range []struct {
+		name, value string
+		want        bool
+	}{
+		{"bare", prefix + key, true},
+		{"revisioned", prefix + "v42_" + key, true},
+		{"stable", prefix + stable + key, true},
+		{"missing", "", false},
+		{"raw credential", "synthetic-bearer", false},
+		{"another key", prefix + "MCPLO_TOOL_OTHER", false},
+		{"whitespace", prefix + key + "\n", false},
+		{"malformed handle", prefix + "s000_" + key, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isProviderPlaceholder(test.value, key); got != test.want {
+				t.Fatalf("isProviderPlaceholder() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestCredentialedRunnerDiscoveryAndInvocation(t *testing.T) {
+	const key = "MCPLO_TOOL_BACKEND"
+	const placeholder = "openshell:resolve:env:v2_" + key
+	t.Setenv(key, placeholder)
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "credential-fixture", Version: "v0"},
+		&mcp.ServerOptions{PageSize: 1})
+	for _, name := range []string{"ping", "status"} {
+		mcp.AddTool(mcpServer, &mcp.Tool{Name: name, Description: "test tool"},
+			func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, pingOut, error) {
+				return nil, pingOut{Pong: true}, nil
+			})
+	}
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, nil)
+	var authorized, unauthorized, closed, outside atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" {
+			outside.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+placeholder {
+			unauthorized.Add(1)
+			http.Error(w, "authorization failed", http.StatusUnauthorized)
+			return
+		}
+		authorized.Add(1)
+		if r.Method == http.MethodDelete {
+			closed.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	// The production client trusts the sandbox system roots. Give the fixture's
+	// transport the local server root for this test without adding a backend CA.
+	previousTransport := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = previousTransport })
+	endpoint := codemode.Endpoint{Server: "backend", URL: server.URL + "/mcp",
+		Credential: &codemode.BackendCredential{Provider: "backend", TokenEnv: key}}
+	endpoints, err := codemode.MarshalEndpoints([]codemode.Endpoint{endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found, err := execute(t.Context(), runnerEnv{endpoints: endpoints, discoverTools: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, ok := found.([]codemode.BackendTool)
+	if !ok || len(tools) != 2 || tools[0].Name != "ping" || tools[1].Name != "status" || tools[0].InputSchema == nil {
+		t.Fatalf("discovered tools = %#v", found)
+	}
+	got, err := execute(t.Context(), runnerEnv{endpoints: endpoints, code: `return tools.call("backend", "ping");`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, ok := got.(map[string]any); !ok || data["pong"] != true {
+		t.Fatalf("tool result = %#v", got)
+	}
+	if authorized.Load() == 0 || unauthorized.Load() != 0 || closed.Load() != 2 {
+		t.Fatalf("requests: %d authorized, %d unauthorized, %d authenticated session deletes", authorized.Load(), unauthorized.Load(), closed.Load())
+	}
+
+	client, err := backendHTTPClient(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/other", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Do(request)
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	if !errors.Is(err, codemode.ErrEndpointOutsideAllowList) || outside.Load() != 0 || request.Header.Get("Authorization") != "" {
+		t.Fatalf("request outside guard = %v; backend requests = %d", err, outside.Load())
+	}
+
+	t.Setenv(key, "raw-synthetic-token")
+	if _, err := backendHTTPClient(endpoint); err == nil || strings.Contains(err.Error(), "raw-synthetic-token") {
+		t.Fatalf("invalid placeholder error = %v", err)
+	}
+	if _, err := execute(t.Context(), runnerEnv{endpoints: endpoints, discoverTools: "1", code: "return 1"}); err == nil {
+		t.Fatal("discovery accepted submitted code")
 	}
 }
