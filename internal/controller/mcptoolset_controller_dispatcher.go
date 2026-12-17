@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -281,7 +282,7 @@ func setDispatcherMetadata(toolset *mcpv1alpha1.MCPToolset, obj client.Object) e
 
 // mountOpenShellConfig mounts the operator-level OpenShell gateway Secret into
 // the dispatcher pod. The dispatcher loads the configuration on startup, so
-// the Secret's resourceVersion in a pod annotation rolls the pod on rotation.
+// the Secret's content revision in a pod annotation rolls the pod on rotation.
 func mountOpenShellConfig(template *corev1.PodTemplateSpec, secretName, version string) {
 	if template.Annotations == nil {
 		template.Annotations = map[string]string{}
@@ -338,14 +339,19 @@ func preserveDispatcherDefaults(desired, previous *corev1.PodSpec) {
 // propagation (ReplicaSet and pods included) when execution must be disabled.
 const dispatcherPropagation = metav1.DeletePropagationForeground
 
-// dispatcherHasCurrentEndpoints permits the existing dispatcher to survive a
-// temporary outage when its backend identities, resolved addresses, and CA
-// bundles are unchanged and the current gateway revision is fully rolled out.
-func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer, gatewayVersion, identitiesJSON string) (bool, error) {
+// dispatcherHasCurrentEndpoints checks whether the existing dispatcher still
+// serves the desired endpoints. When retaining without full backend or
+// credential verification, it also requires a complete rollout of the current
+// backend and gateway revisions and the effective timeout.
+func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer, gatewayVersion, identitiesJSON string, retryCredentials bool) (bool, error) {
 	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: dispatcherName(toolset.Namespace, toolset.Name)}
 	var deploy appsv1.Deployment
-	if err := r.Get(ctx, key, &deploy); err != nil {
-		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+	reader := client.Reader(r.Client)
+	if retryCredentials {
+		reader = r.APIReader
+	}
+	if err := reader.Get(ctx, key, &deploy); err != nil {
+		return !retryCredentials && apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 	}
 	if !dispatcherOwnedBy(&deploy, toolset) {
 		return true, nil
@@ -353,9 +359,10 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 	if !deploy.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
-	if len(unresolved) > 0 {
+	retaining := len(unresolved) > 0 || retryCredentials
+	if retaining {
 		annotations := deploy.Spec.Template.Annotations
-		// During an outage we cannot rebuild from a complete, verified
+		// During an outage or retry we cannot rebuild from a complete, verified
 		// allow-list. Retain the workload only if its backend and gateway
 		// revisions are unchanged and the rollout has replaced every old replica.
 		if annotations[openShellConfigVersionAnnotation] != gatewayVersion ||
@@ -369,7 +376,7 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 		// A stale verification belongs to an earlier spec. Keep serving
 		// during a same-generation outage only.
 		if server.Reason == ResolveReasonNotReady {
-			currentEndpoints[server.Server] = codemode.Endpoint{CABundle: server.caBundle}
+			currentEndpoints[server.Server] = codemode.Endpoint{URL: server.credentialURL, CABundle: server.caBundle, Credential: server.credential}
 		}
 	}
 	for _, endpoint := range resolved {
@@ -378,6 +385,11 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 	for _, container := range deploy.Spec.Template.Spec.Containers {
 		if container.Name != "dispatcher" {
 			continue
+		}
+		if retaining && !slices.ContainsFunc(container.Env, func(env corev1.EnvVar) bool {
+			return env.Name == envDispDefaultTimeout && env.Value == strconv.FormatInt(int64(effectiveTimeout(toolset).Seconds()), 10)
+		}) {
+			return false, nil
 		}
 		for _, env := range container.Env {
 			if env.Name != envDispEndpoints {
@@ -389,7 +401,8 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 			}
 			for _, endpoint := range endpoints {
 				current, ok := currentEndpoints[endpoint.Server]
-				if !ok || (current.URL != "" && current.URL != endpoint.URL) || current.CABundle != endpoint.CABundle {
+				if !ok || (current.URL != "" && current.URL != endpoint.URL) || current.CABundle != endpoint.CABundle ||
+					!equalBackendCredential(current.Credential, endpoint.Credential) {
 					return false, nil
 				}
 				delete(currentEndpoints, endpoint.Server)

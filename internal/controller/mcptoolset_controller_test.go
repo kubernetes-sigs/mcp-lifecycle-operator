@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -64,6 +65,17 @@ func newToolsetReconciler() *MCPToolsetReconciler {
 		DispatcherNamespace:   toolsetDispatcherNS,
 		OpenShellConfigSecret: toolsetOpenShellSecret,
 	}
+}
+
+type credentialLookupErrorReader struct {
+	client.Reader
+}
+
+func (r credentialLookupErrorReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*mcpv1.MCPServer); ok {
+		return apierrors.NewTimeoutError("temporary credential lookup failure", 1)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
 }
 
 // dispatcherKey is the key of a toolset's dispatcher resources in the
@@ -372,7 +384,8 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(template.Spec.Containers[0].Env).To(ContainElement(corev1.EnvVar{
 				Name: codemode.EnvOpenShellConfigDir, Value: openShellConfigDir,
 			}))
-			Expect(template.Annotations).To(HaveKeyWithValue(openShellConfigVersionAnnotation, secret.ResourceVersion))
+			initialGatewayVersion := template.Annotations[openShellConfigVersionAnnotation]
+			Expect(initialGatewayVersion).To(HavePrefix("sha256:"))
 
 			By("rolling the dispatcher when the Secret rotates")
 			secret.Data[toolsetSecretAddressKey] = []byte("openshell-rotated.openshell.svc:8080")
@@ -380,7 +393,9 @@ var _ = Describe("MCPToolset Controller", func() {
 			_, err = r.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, dispatcherKey(name), deploy)).To(Succeed())
-			Expect(deploy.Spec.Template.Annotations).To(HaveKeyWithValue(openShellConfigVersionAnnotation, secret.ResourceVersion))
+			gatewayVersion := deploy.Spec.Template.Annotations[openShellConfigVersionAnnotation]
+			Expect(gatewayVersion).To(HavePrefix("sha256:"))
+			Expect(gatewayVersion).NotTo(Equal(initialGatewayVersion))
 			Expect(deploy.Spec.Template.Spec.Volumes).To(HaveLen(1))
 			Expect(deploy.UID).To(Equal(initialDeploymentUID))
 			Expect(k8sClient.Get(ctx, dispatcherKey(name), svc)).To(Succeed())
@@ -627,6 +642,128 @@ var _ = Describe("MCPToolset Controller", func() {
 			},
 			Entry("runner image", "missing-runner-image", func(r *MCPToolsetReconciler) { r.RunnerImage = "" }),
 			Entry("dispatcher image", "missing-dispatcher-image", func(r *MCPToolsetReconciler) { r.DispatcherImage = "" }),
+		)
+
+		DescribeTable("retains a credentialed dispatcher only while its configuration stays current", func(change string) {
+			name := "outage-bound-toolset-" + change
+			const backendName = "outage-bound-backend"
+			const otherBackendName = "outage-other-backend"
+			const endpointURL = "https://outage-bound-backend.default.svc.cluster.local:8443/mcp"
+
+			secret := ensureOpenShellConfig(ctx)
+			secretKey := client.ObjectKeyFromObject(secret)
+			gatewayAddress := secret.Data[toolsetSecretAddressKey]
+			DeferCleanup(func() {
+				Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
+				delete(secret.Annotations, backendCredentialsAnnotation)
+				secret.Data[toolsetSecretAddressKey] = gatewayAddress
+				Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+			})
+			createReadyServer(ctx, backendName, endpointURL)
+			createReadyServer(ctx, otherBackendName, "http://outage-other-backend.default.svc:8443/mcp")
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName, otherBackendName) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName, otherBackendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			var backend mcpv1.MCPServer
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: toolsetTestNamespace, Name: backendName}, &backend)).To(Succeed())
+			credential := codemode.BackendCredential{Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND"}
+			binding := backendCredentialBinding{
+				Namespace: toolset.Namespace, Toolset: name, ToolsetUID: toolset.UID,
+				Server: backendName, ServerUID: backend.UID, URL: endpointURL,
+				BackendCredential: credential,
+			}
+			annotation, err := json.Marshal([]backendCredentialBinding{binding})
+			Expect(err).NotTo(HaveOccurred())
+			secret.Annotations = map[string]string{backendCredentialsAnnotation: string(annotation)}
+			Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+
+			r := newToolsetReconciler()
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			dispatcher := dispatcherKey(name)
+			var deploy appsv1.Deployment
+			Expect(k8sClient.Get(ctx, dispatcher, &deploy)).To(Succeed())
+			deploy.Status.ObservedGeneration = deploy.Generation
+			deploy.Status.Replicas = 1
+			deploy.Status.UpdatedReplicas = 1
+			deploy.Status.ReadyReplicas = 1
+			deploy.Status.AvailableReplicas = 1
+			deploy.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, &deploy)).To(Succeed())
+
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, req.NamespacedName, toolset)).To(Succeed())
+			Expect(toolset.Status.ExecuteEndpoint).NotTo(BeEmpty())
+
+			lookupRetry := change == "allow-list" || change == "gateway"
+			if !lookupRetry {
+				markToolsetBackendUnavailable(ctx, &backend)
+			} else {
+				r.APIReader = credentialLookupErrorReader{Reader: k8sClient}
+			}
+			_, err = r.Reconcile(ctx, req)
+			if lookupRetry {
+				Expect(err).To(MatchError(errRetryBackendCredentialLookup))
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(k8sClient.Get(ctx, dispatcher, &corev1.Service{})).To(Succeed())
+
+			Expect(k8sClient.Get(ctx, req.NamespacedName, toolset)).To(Succeed())
+			switch change {
+			case "timeout":
+				toolset.Spec.TimeoutSeconds = new(int32(30))
+				Expect(k8sClient.Update(ctx, toolset)).To(Succeed())
+			case "allow-list":
+				toolset.Spec.Servers = []string{backendName}
+				Expect(k8sClient.Update(ctx, toolset)).To(Succeed())
+			case "gateway":
+				secret.Data[toolsetSecretAddressKey] = []byte("new-gateway.openshell.svc:8080")
+				Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+			case "unrelated-binding":
+				other := binding
+				other.Toolset = "another-toolset"
+				other.ToolsetUID = "another-toolset-uid"
+				annotation, err := json.Marshal([]backendCredentialBinding{binding, other})
+				Expect(err).NotTo(HaveOccurred())
+				secret.Annotations[backendCredentialsAnnotation] = string(annotation)
+				Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+			case "own-binding":
+				binding.Provider = "replacement-provider"
+				annotation, err := json.Marshal([]backendCredentialBinding{binding})
+				Expect(err).NotTo(HaveOccurred())
+				secret.Annotations[backendCredentialsAnnotation] = string(annotation)
+				Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+			}
+			_, err = r.Reconcile(ctx, req)
+			if lookupRetry {
+				Expect(err).To(MatchError(errRetryBackendCredentialLookup))
+			} else {
+				Expect(err).NotTo(HaveOccurred())
+			}
+			if change == "unrelated-binding" {
+				Expect(k8sClient.Get(ctx, dispatcher, &corev1.Service{})).To(Succeed())
+				var retained appsv1.Deployment
+				Expect(k8sClient.Get(ctx, dispatcher, &retained)).To(Succeed())
+				Expect(retained.UID).To(Equal(deploy.UID))
+				Expect(retained.Generation).To(Equal(deploy.Generation))
+				Expect(retained.DeletionTimestamp).To(BeNil())
+				return
+			}
+			Expect(k8sClient.Get(ctx, dispatcher, &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed after configuration change"))
+			Expect(k8sClient.Get(ctx, req.NamespacedName, toolset)).To(Succeed())
+			Expect(toolset.Status.ExecuteEndpoint).To(BeEmpty())
+		},
+			Entry("timeout change during backend outage", "timeout"),
+			Entry("allow-list change during a credential retry", "allow-list"),
+			Entry("gateway rotation during a credential retry", "gateway"),
+			Entry("unrelated binding added during a backend outage", "unrelated-binding"),
+			Entry("credential binding changed during a backend outage", "own-binding"),
 		)
 
 		DescribeTable("stops a retained dispatcher when its configuration changes around a backend outage",

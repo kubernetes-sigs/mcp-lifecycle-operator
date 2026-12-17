@@ -28,6 +28,6 @@ limitations under the License.
 // string. Non-text blocks, such as images, are ignored. An empty text result
 // becomes null. A tool response with isError aborts the script as ScriptError.
 //
-// The runner has no OpenShell dependency, so the same image works with any
-// sandbox that can run it.
+// The same image works in any sandbox that can run it for uncredentialed
+// endpoints. Credentialed discovery and tool calls require OpenShell.
 package main

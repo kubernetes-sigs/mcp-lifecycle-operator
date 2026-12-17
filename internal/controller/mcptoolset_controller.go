@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -65,12 +67,13 @@ const (
 
 // Reasons for the MCPToolset Ready condition.
 const (
-	ReasonOpenShellConfigMissing = "OpenShellConfigMissing"
-	ReasonServersNotResolved     = "ServersNotResolved"
-	ReasonDispatcherAvailable    = "DispatcherAvailable"
-	ReasonDispatcherProgressing  = "DispatcherProgressing"
-	ReasonInvalidEndpoints       = "InvalidEndpoints"
-	ReasonDispatcherError        = "DispatcherError"
+	ReasonOpenShellConfigMissing    = "OpenShellConfigMissing"
+	ReasonInvalidBackendCredentials = "InvalidBackendCredentials"
+	ReasonServersNotResolved        = "ServersNotResolved"
+	ReasonDispatcherAvailable       = "DispatcherAvailable"
+	ReasonDispatcherProgressing     = "DispatcherProgressing"
+	ReasonInvalidEndpoints          = "InvalidEndpoints"
+	ReasonDispatcherError           = "DispatcherError"
 )
 
 // mcpToolsetFinalizer lets the controller delete the dispatcher resources of a
@@ -99,7 +102,7 @@ type MCPToolsetReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder events.EventRecorder
-	// APIReader reads CA bundles and confirms live dispatcher resources during cleanup.
+	// APIReader reads Secrets, verifies credential bindings, and checks live dispatcher resources.
 	APIReader client.Reader
 
 	// DispatcherImage is the execute_code dispatcher image the controller deploys
@@ -145,56 +148,65 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// Resolve each referenced server to a reachable endpoint.
-	endpoints, unresolved, identities, err := ResolveServers(ctx, r.Client, r.APIReader, toolset.Namespace, toolset.Spec.Servers)
-	if err != nil {
-		// Unexpected API error: retry.
-		return ctrl.Result{}, err
-	}
-
-	resolvedNames := make([]string, 0, len(endpoints))
-	for _, ep := range endpoints {
-		resolvedNames = append(resolvedNames, ep.Server)
-	}
-	toolset.Status.ResolvedServers = resolvedNames
-	if len(unresolved) > 0 {
-		meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
-			Type:               ConditionTypeServersResolved,
-			Status:             metav1.ConditionFalse,
-			Reason:             ReasonServersMissing,
-			Message:            unresolvedMessage(unresolved),
-			ObservedGeneration: toolset.Generation,
-		})
-	} else {
-		meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
-			Type:               ConditionTypeServersResolved,
-			Status:             metav1.ConditionTrue,
-			Reason:             ReasonAllServersReady,
-			Message:            "all referenced servers resolved to a ready endpoint",
-			ObservedGeneration: toolset.Generation,
-		})
+	endpoints, unresolved, identities, resolveErr := ResolveServers(ctx, r.Client, r.APIReader, toolset.Namespace, toolset.Spec.Servers)
+	if resolveErr == nil {
+		resolvedNames := make([]string, 0, len(endpoints))
+		for _, ep := range endpoints {
+			resolvedNames = append(resolvedNames, ep.Server)
+		}
+		toolset.Status.ResolvedServers = resolvedNames
+		if len(unresolved) > 0 {
+			meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+				Type:               ConditionTypeServersResolved,
+				Status:             metav1.ConditionFalse,
+				Reason:             ReasonServersMissing,
+				Message:            unresolvedMessage(unresolved),
+				ObservedGeneration: toolset.Generation,
+			})
+		} else {
+			meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+				Type:               ConditionTypeServersResolved,
+				Status:             metav1.ConditionTrue,
+				Reason:             ReasonAllServersReady,
+				Message:            "all referenced servers resolved to a ready endpoint",
+				ObservedGeneration: toolset.Generation,
+			})
+		}
 	}
 
 	// Without the gateway configuration no dispatcher can run. markNotReady
 	// also stops a dispatcher that still serves with a mounted copy of a
 	// deleted Secret.
-	openShellConfigVersion, missing, err := r.openShellConfigVersion(ctx)
+	gatewayConfig, missing, err := r.openShellConfig(ctx)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if missing != "" {
 		return r.markNotReady(ctx, &toolset, ReasonOpenShellConfigMissing, missing)
 	}
-
+	if resolveErr != nil {
+		return ctrl.Result{}, resolveErr
+	}
 	if r.DispatcherImage == "" || r.RunnerImage == "" {
 		return r.markNotReady(ctx, &toolset, ReasonDispatcherError,
 			"Code Mode requires both --dispatcher-image and --runner-image")
+	}
+	credentialErr := r.bindBackendCredentials(ctx, &toolset, endpoints, unresolved, identities, gatewayConfig.bindings)
+	if err := credentialErr; err != nil && !errors.Is(err, errRetryBackendCredentialLookup) {
+		if errors.Is(err, errBackendCredentialRevisionChanged) {
+			if stopErr := r.disableExecution(ctx, &toolset); stopErr != nil {
+				err = errors.Join(err, stopErr)
+			}
+			return r.markTransientFailure(ctx, &toolset, ReasonInvalidBackendCredentials, err.Error(), err)
+		}
+		return r.markNotReady(ctx, &toolset, ReasonInvalidBackendCredentials, err.Error())
 	}
 
 	identitiesJSON, err := json.Marshal(identities)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("encoding backend identities: %w", err)
 	}
-	current, err := r.dispatcherHasCurrentEndpoints(ctx, &toolset, endpoints, unresolved, openShellConfigVersion, string(identitiesJSON))
+	current, err := r.dispatcherHasCurrentEndpoints(ctx, &toolset, endpoints, unresolved, gatewayConfig.revision, string(identitiesJSON), credentialErr != nil)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -205,6 +217,13 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
 				fmt.Sprintf("stopping dispatcher with obsolete configuration: %v", err), err)
 		}
+	}
+
+	if credentialErr != nil {
+		if !current {
+			return r.markTransientFailure(ctx, &toolset, ReasonDispatcherProgressing, "waiting to verify backend credentials for the replacement dispatcher", credentialErr)
+		}
+		return ctrl.Result{}, credentialErr
 	}
 
 	if len(unresolved) > 0 {
@@ -235,7 +254,7 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// Reconcile the dispatcher infrastructure.
 	timeout := effectiveTimeout(&toolset)
-	deploy, err := r.reconcileDispatcher(ctx, &toolset, endpoints, timeout, openShellConfigVersion, string(identitiesJSON))
+	deploy, err := r.reconcileDispatcher(ctx, &toolset, endpoints, timeout, gatewayConfig.revision, string(identitiesJSON))
 	if err != nil {
 		logger.Error(err, "dispatcher reconcile failed")
 		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
@@ -276,26 +295,41 @@ func (r *MCPToolsetReconciler) dispatcherProgressing(ctx context.Context, toolse
 	return ctrl.Result{RequeueAfter: dispatcherRequeueAfter}, nil
 }
 
-// openShellConfigVersion returns the resourceVersion of the OpenShell gateway
-// Secret. When the operator cannot run dispatchers, it returns a message that
-// explains why instead.
-func (r *MCPToolsetReconciler) openShellConfigVersion(ctx context.Context) (version, missing string, err error) {
+type openShellGatewayConfig struct {
+	revision string
+	bindings string
+}
+
+// openShellConfig reads the named gateway Secret directly. The Secret watch
+// remains metadata-only so the operator does not cache credential payloads.
+func (r *MCPToolsetReconciler) openShellConfig(ctx context.Context) (openShellGatewayConfig, string, error) {
 	if r.DispatcherNamespace == "" {
-		return "", "the operator has no Code Mode namespace for dispatchers; set --code-mode-namespace", nil
+		return openShellGatewayConfig{}, "the operator has no Code Mode namespace for dispatchers; set --code-mode-namespace", nil
 	}
 	if r.OpenShellConfigSecret == "" {
-		return "", "the operator has no OpenShell gateway configuration; set --openshell-config-secret", nil
+		return openShellGatewayConfig{}, "the operator has no OpenShell gateway configuration; set --openshell-config-secret", nil
 	}
-	secret := &metav1.PartialObjectMetadata{}
-	secret.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+	var secret corev1.Secret
 	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: r.OpenShellConfigSecret}
-	if err := r.Get(ctx, key, secret); err != nil {
+	if err := r.APIReader.Get(ctx, key, &secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", fmt.Sprintf("OpenShell gateway Secret %s/%s is missing", key.Namespace, key.Name), nil
+			return openShellGatewayConfig{}, fmt.Sprintf("OpenShell gateway Secret %s/%s is missing", key.Namespace, key.Name), nil
 		}
-		return "", "", fmt.Errorf("reading OpenShell gateway Secret metadata: %w", err)
+		return openShellGatewayConfig{}, "", fmt.Errorf("reading OpenShell gateway Secret: %w", err)
 	}
-	return secret.ResourceVersion, "", nil
+	// UID detects Secret replacement and JSON encodes the data map in key
+	// order. Bindings are checked separately against each dispatcher's endpoints.
+	digest := sha256.New()
+	if err := json.NewEncoder(digest).Encode(struct {
+		UID  types.UID
+		Data map[string][]byte
+	}{UID: secret.UID, Data: secret.Data}); err != nil {
+		return openShellGatewayConfig{}, "", fmt.Errorf("encoding OpenShell gateway configuration revision: %w", err)
+	}
+	return openShellGatewayConfig{
+		revision: fmt.Sprintf("sha256:%x", digest.Sum(nil)),
+		bindings: secret.Annotations[backendCredentialsAnnotation],
+	}, "", nil
 }
 
 // finalize deletes the dispatcher resources of a deleted toolset and then

@@ -214,13 +214,16 @@ kubectl -n mcp-lifecycle-operator-system create secret generic openshell-gateway
   --from-file=address --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
 ```
 
-Updating the gateway Secret rolls each dispatcher whose MCP servers are
-resolved and whose endpoints are unchanged. During the rollout, the toolset
-reports `Ready=False` and clears its published execute endpoint until the new
-dispatcher is available. The existing dispatcher may still serve requests
-through its Service during that time. If a server is unresolved when the
-Secret changes, the controller stops the dispatcher and waits for all servers
-to resolve before creating a replacement.
+Changing the gateway Secret data or replacing the Secret rolls each dispatcher
+whose MCP servers are resolved and whose endpoints are unchanged. During the
+rollout, the toolset reports `Ready=False` and clears its published execute
+endpoint until the new dispatcher is available. The existing dispatcher may still
+serve requests through its Service during that time. If a server is unresolved
+when the gateway configuration changes, the controller stops the dispatcher and waits
+for all servers to resolve before creating a replacement. Editing a backend
+binding alone applies to its toolset. On upgrade, the controller replaces the
+old Secret resource version recorded on dispatcher Pods with a content revision,
+so existing dispatchers reconcile once as if the gateway configuration changed.
 
 The dispatchers of all toolsets run in the code-mode namespace, because the
 gateway identity in that Secret can create sandboxes with any policy and run
@@ -249,9 +252,11 @@ kubectl -n codemode get mcptoolset ops-toolset -o jsonpath='{.status.executeEndp
 - Example: **[mcptoolset-ops.yaml](./examples/mcptoolset-ops.yaml)**
 
 Use this experimental feature in a trusted cluster environment. The dispatcher
-accepts requests from clients that can reach its Service. Use backends that
-accept unauthenticated MCP requests from the dispatcher and runner. OpenShell
-runs each execution in a fresh sandbox with a default-deny network policy that
+accepts requests from clients that can reach its Service. Unbound backends must
+accept unauthenticated MCP requests from the dispatcher and runner. For
+authenticated HTTPS backends, configure an
+[OpenShell provider binding](./internal/codemode/openshell/README.md#experimental-backend-credentials).
+OpenShell runs each execution in a fresh sandbox with a default-deny network policy that
 allows only the toolset's MCP servers.
 
 Each dispatcher periodically sweeps orphaned sandboxes for its toolset. When a

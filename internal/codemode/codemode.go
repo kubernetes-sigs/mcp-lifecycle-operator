@@ -27,7 +27,10 @@ package codemode
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // Endpoint is a resolved MCP server reachable from a sandbox: the toolset-local
@@ -42,6 +45,35 @@ type Endpoint struct {
 	// CABundle contains only PEM certificates. When present it replaces the
 	// system roots for this HTTPS endpoint.
 	CABundle string `json:"caBundle,omitempty"`
+	// Credential names the OpenShell provider and its placeholder variable.
+	Credential *BackendCredential `json:"credential,omitempty"`
+}
+
+// BackendCredential is an operator-approved reference to an OpenShell provider.
+// The endpoint wire format carries the reference alone.
+type BackendCredential struct {
+	Provider string `json:"provider"`
+	TokenEnv string `json:"tokenEnv"`
+}
+
+var backendTokenEnv = regexp.MustCompile(`^MCPLO_TOOL_[A-Z0-9_]+$`)
+
+// Validate checks the provider name and reserves a namespace for its placeholder.
+func (c BackendCredential) Validate() error {
+	if len(validation.IsDNS1123Subdomain(c.Provider)) != 0 {
+		return errors.New("credential provider must be a DNS subdomain")
+	}
+	if !backendTokenEnv.MatchString(c.TokenEnv) {
+		return errors.New("credential token environment variable must use the MCPLO_TOOL_ prefix followed by uppercase letters, digits or underscores")
+	}
+	return nil
+}
+
+// BackendTool is the catalog entry returned by backend discovery.
+type BackendTool struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	InputSchema any    `json:"inputSchema,omitempty"`
 }
 
 // RunnerSpec is the call-time input for running one script in a fresh sandbox.
@@ -59,6 +91,10 @@ type RunnerSpec struct {
 	AllowedEndpoints []Endpoint
 	// Code is the submitted script.
 	Code string
+	// DiscoverTools requests a catalog from one credentialed endpoint.
+	DiscoverTools bool
+	// DiscoverTool optionally selects one tool and includes its input schema.
+	DiscoverTool string
 	// Timeout is the per-execution time budget, in whole seconds from 1 to 3600.
 	Timeout time.Duration
 }
@@ -90,3 +126,6 @@ var ErrExecutionTimeout = errors.New("execution exceeded the time budget")
 // it creates a sandbox, and the dispatcher reports an InvalidRequest, because
 // the same request can never succeed.
 var ErrInputTooLarge = errors.New("code and runner inputs exceed the delivery limit")
+
+// ErrOutputTooLarge reports that the runner's output exceeded the executor's limit.
+var ErrOutputTooLarge = errors.New("runner output exceeds the output limit")
