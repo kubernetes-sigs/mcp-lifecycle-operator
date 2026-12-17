@@ -23,6 +23,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	netpath "path"
 	"strings"
 	"testing"
@@ -39,8 +40,8 @@ import (
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/klient/wait"
 	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
-	"sigs.k8s.io/e2e-framework/pkg/env"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
+	"sigs.k8s.io/e2e-framework/pkg/types"
 )
 
 // Clientset returns a kubernetes.Clientset from the e2e-framework config.
@@ -182,79 +183,220 @@ func ServiceProxyHTTPClient(t *testing.T, cfg *envconf.Config,
 	return httpClient, base.String()
 }
 
-// PrewarmImages returns an env.Func that pulls the given images on every node
-// before tests start. Uses a DaemonSet per image so multi-node clusters are
-// fully warmed. This prevents parallel tests from thundering-herd the registry
-// with concurrent pulls of the same image.
-func PrewarmImages(images ...string) env.Func {
+// PrewarmImages pulls the given images on every node before tests start. Uses
+// a DaemonSet per image so multi-node clusters are fully warmed.
+func PrewarmImages(ctx context.Context, cfg *envconf.Config, images ...string) error {
 	const prewarmNs = "e2e-prewarm"
-	return func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
-		r := cfg.Client().Resources()
+	r := cfg.Client().Resources()
 
-		nsObj := &corev1.Namespace{Name: prewarmNs}
-		if err := r.Delete(ctx, nsObj); err == nil {
-			_ = wait.For(
-				conditions.New(r).ResourceDeleted(nsObj),
-				wait.WithTimeout(1*time.Minute),
-				wait.WithContext(ctx),
-			)
-		}
-		nsObj = &corev1.Namespace{Name: prewarmNs}
-		if err := r.Create(ctx, nsObj); err != nil {
-			return ctx, fmt.Errorf("creating prewarm namespace: %w", err)
-		}
-		defer cleanupPrewarmNamespace(ctx, r, nsObj)
-
-		log.Printf("pre-warming %d images on all nodes...", len(images))
-		for i, img := range images {
-			ds := prewarmDaemonSet(fmt.Sprintf("prewarm-%d", i), prewarmNs, img)
-			if err := r.Create(ctx, ds); err != nil {
-				return ctx, fmt.Errorf("creating prewarm DaemonSet for %s: %w", img, err)
-			}
-		}
-
-		for i, img := range images {
-			ds := &appsv1.DaemonSet{
-				Name:      fmt.Sprintf("prewarm-%d", i),
-				Namespace: prewarmNs,
-			}
-			err := wait.For(
-				conditions.New(r).ResourceMatch(ds, func(obj k8s.Object) bool {
-					d := obj.(*appsv1.DaemonSet)
-					return d.Status.DesiredNumberScheduled > 0 &&
-						d.Status.NumberReady == d.Status.DesiredNumberScheduled
-				}),
-				wait.WithTimeout(5*time.Minute),
-				wait.WithInterval(2*time.Second),
-				wait.WithContext(ctx),
-			)
-			if err != nil {
-				// Collect pod and container status details for better error message
-				dsName := fmt.Sprintf("prewarm-%d", i)
-				nsResources := cfg.Client().Resources(prewarmNs)
-				var pods corev1.PodList
-				if listErr := nsResources.List(ctx, &pods, resources.WithLabelSelector("app="+dsName)); listErr == nil {
-					var details strings.Builder
-					for _, pod := range pods.Items {
-						for _, cs := range pod.Status.ContainerStatuses {
-							if cs.State.Waiting != nil {
-								fmt.Fprintf(&details, "pod %s container %s: %s (%s); ", pod.Name, cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message)
-							} else if cs.State.Terminated != nil {
-								fmt.Fprintf(&details, "pod %s container %s: %s (exit code %d); ", pod.Name, cs.Name, cs.State.Terminated.Reason, cs.State.Terminated.ExitCode)
-							}
-						}
-					}
-					if details.Len() != 0 {
-						return ctx, fmt.Errorf("prewarm image %s: %s: %w", img, details.String(), err)
-					}
-				}
-				return ctx, fmt.Errorf("prewarm image %s: %w", img, err)
-			}
-			log.Printf("  pulled %s", img)
-		}
-
-		return ctx, nil
+	nsObj := &corev1.Namespace{Name: prewarmNs}
+	if err := r.Delete(ctx, nsObj); err == nil {
+		_ = wait.For(
+			conditions.New(r).ResourceDeleted(nsObj),
+			wait.WithTimeout(1*time.Minute),
+			wait.WithContext(ctx),
+		)
 	}
+	nsObj = &corev1.Namespace{Name: prewarmNs}
+	if err := r.Create(ctx, nsObj); err != nil {
+		return fmt.Errorf("creating prewarm namespace: %w", err)
+	}
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		cleanupPrewarmNamespace(cleanupCtx, r, nsObj)
+	}()
+
+	log.Printf("pre-warming %d images on all nodes...", len(images))
+	for i, img := range images {
+		ds := prewarmDaemonSet(fmt.Sprintf("prewarm-%d", i), prewarmNs, img)
+		if err := r.Create(ctx, ds); err != nil {
+			return fmt.Errorf("creating prewarm DaemonSet for %s: %w", img, err)
+		}
+	}
+
+	for i, img := range images {
+		ds := &appsv1.DaemonSet{
+			Name:      fmt.Sprintf("prewarm-%d", i),
+			Namespace: prewarmNs,
+		}
+		err := wait.For(
+			conditions.New(r).ResourceMatch(ds, func(obj k8s.Object) bool {
+				d := obj.(*appsv1.DaemonSet)
+				return d.Status.DesiredNumberScheduled > 0 &&
+					d.Status.NumberReady == d.Status.DesiredNumberScheduled
+			}),
+			wait.WithTimeout(5*time.Minute),
+			wait.WithInterval(2*time.Second),
+			wait.WithContext(ctx),
+		)
+		if err != nil {
+			var pods corev1.PodList
+			if listErr := cfg.Client().Resources(prewarmNs).List(ctx, &pods, resources.WithLabelSelector("app=prewarm-"+fmt.Sprint(i))); listErr == nil {
+				if details := prewarmPodDetails(pods.Items); details != "" {
+					return fmt.Errorf("prewarm image %s: %s: %w", img, details, err)
+				}
+			}
+			return fmt.Errorf("prewarm image %s: %w", img, err)
+		}
+		log.Printf("  pulled %s", img)
+	}
+
+	return nil
+}
+
+// PrewarmFailurePolicy controls how image prewarming failures affect the suite.
+type PrewarmFailurePolicy int
+
+const (
+	PrewarmWarnOnly PrewarmFailurePolicy = iota
+	PrewarmFailLate
+	PrewarmFailFast
+)
+
+const envPrewarmFailurePolicy = "E2E_PREWARM_FAILURE_POLICY"
+
+// DefaultPrewarmPolicy controls how E2E suites handle image prewarm failures.
+// E2E_PREWARM_FAILURE_POLICY accepts "warn-only", "fail-late", or "fail-fast";
+// unset or empty defaults to PrewarmFailLate. An invalid value panics at startup.
+var DefaultPrewarmPolicy = defaultPrewarmPolicy()
+
+func defaultPrewarmPolicy() PrewarmFailurePolicy {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv(envPrewarmFailurePolicy)))
+	switch value {
+	case "":
+		return PrewarmFailLate
+	case "warn-only":
+		return PrewarmWarnOnly
+	case "fail-late":
+		return PrewarmFailLate
+	case "fail-fast":
+		return PrewarmFailFast
+	default:
+		panic(fmt.Sprintf("invalid %s %q: must be warn-only, fail-late, or fail-fast", envPrewarmFailurePolicy, value))
+	}
+}
+
+// SetupPrewarmImages registers prewarming with a policy. Fail-late wraps Run so
+// its result includes prewarming failures after all suite finish hooks complete.
+func SetupPrewarmImages(testenv types.Environment, policy PrewarmFailurePolicy, images ...string) types.Environment {
+	return setupPrewarmImages(testenv, policy, PrewarmImages, images...)
+}
+
+type prewarmFunc func(context.Context, *envconf.Config, ...string) error
+
+// RunScenarioWithPrewarm applies the same prewarm failure policy as SetupPrewarmImages.
+func RunScenarioWithPrewarm(t *testing.T, policy PrewarmFailurePolicy, prewarmErr error, run func()) {
+	t.Helper()
+	if err := handlePrewarmFailure(policy, prewarmErr); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	if policy == PrewarmFailLate && prewarmErr != nil {
+		reportPrewarmFailure("prewarm failure after tests", prewarmErr)
+		t.Errorf("prewarm failure after tests: %v", prewarmErr)
+	}
+}
+
+func handlePrewarmFailure(policy PrewarmFailurePolicy, err error) error {
+	if policy < PrewarmWarnOnly || policy > PrewarmFailFast {
+		return fmt.Errorf("unknown prewarm failure policy %d", policy)
+	}
+	if err == nil {
+		return nil
+	}
+	if policy == PrewarmFailFast {
+		return err
+	}
+	reportPrewarmFailure("prewarm warning", err)
+	return nil
+}
+
+func reportPrewarmFailure(message string, err error) {
+	log.Printf("%s: %v", message, err)
+}
+
+func setupPrewarmImages(testenv types.Environment, policy PrewarmFailurePolicy, prewarm prewarmFunc, images ...string) types.Environment {
+	var prewarmErr error
+	testenv.Setup(func(ctx context.Context, cfg *envconf.Config) (context.Context, error) {
+		err := prewarm(ctx, cfg, images...)
+		if policyErr := handlePrewarmFailure(policy, err); policyErr != nil {
+			return ctx, policyErr
+		}
+		prewarmErr = err
+		return ctx, nil
+	})
+	if policy == PrewarmFailLate {
+		testenv.Finish(func(ctx context.Context, _ *envconf.Config) (context.Context, error) {
+			if prewarmErr != nil {
+				reportPrewarmFailure("prewarm failure after tests", prewarmErr)
+			}
+			return ctx, nil
+		})
+		return &prewarmPolicyEnvironment{Environment: testenv, prewarmErr: &prewarmErr}
+	}
+	return testenv
+}
+
+type prewarmPolicyEnvironment struct {
+	types.Environment
+	prewarmErr *error
+}
+
+func (e *prewarmPolicyEnvironment) WithContext(ctx context.Context) types.Environment {
+	return &prewarmPolicyEnvironment{Environment: e.Environment.WithContext(ctx), prewarmErr: e.prewarmErr}
+}
+
+func (e *prewarmPolicyEnvironment) Setup(funcs ...types.EnvFunc) types.Environment {
+	e.Environment.Setup(funcs...)
+	return e
+}
+
+func (e *prewarmPolicyEnvironment) BeforeEachTest(funcs ...types.TestEnvFunc) types.Environment {
+	e.Environment.BeforeEachTest(funcs...)
+	return e
+}
+
+func (e *prewarmPolicyEnvironment) BeforeEachFeature(funcs ...types.FeatureEnvFunc) types.Environment {
+	e.Environment.BeforeEachFeature(funcs...)
+	return e
+}
+
+func (e *prewarmPolicyEnvironment) AfterEachFeature(funcs ...types.FeatureEnvFunc) types.Environment {
+	e.Environment.AfterEachFeature(funcs...)
+	return e
+}
+
+func (e *prewarmPolicyEnvironment) AfterEachTest(funcs ...types.TestEnvFunc) types.Environment {
+	e.Environment.AfterEachTest(funcs...)
+	return e
+}
+
+func (e *prewarmPolicyEnvironment) Finish(funcs ...types.EnvFunc) types.Environment {
+	e.Environment.Finish(funcs...)
+	return e
+}
+
+func (e *prewarmPolicyEnvironment) Run(m *testing.M) int {
+	code := e.Environment.Run(m)
+	if code == 0 && *e.prewarmErr != nil {
+		return 1
+	}
+	return code
+}
+
+func prewarmPodDetails(pods []corev1.Pod) string {
+	var details strings.Builder
+	for _, pod := range pods {
+		for _, cs := range pod.Status.ContainerStatuses {
+			if cs.State.Waiting != nil {
+				fmt.Fprintf(&details, "pod %s container %s: %s (%s); ", pod.Name, cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message)
+			} else if cs.State.Terminated != nil {
+				fmt.Fprintf(&details, "pod %s container %s: %s (exit code %d); ", pod.Name, cs.Name, cs.State.Terminated.Reason, cs.State.Terminated.ExitCode)
+			}
+		}
+	}
+	return details.String()
 }
 
 func cleanupPrewarmNamespace(ctx context.Context, r *resources.Resources, nsObj *corev1.Namespace) {
