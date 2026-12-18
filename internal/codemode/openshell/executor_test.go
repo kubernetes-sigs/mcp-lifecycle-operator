@@ -45,7 +45,9 @@ func TestSandboxPolicy(t *testing.T) {
 	policy, err := sandboxPolicy([]codemode.Endpoint{
 		{Server: "first", URL: "http://allowed.codemode-os.svc.cluster.local:8080/mcp"},
 		{Server: "duplicate", URL: "http://allowed.codemode-os.svc.cluster.local:8080/another"},
+		{Server: "shared-http", URL: "http://second.codemode-os.svc.cluster.local:443/mcp"},
 		{Server: "second", URL: "https://second.codemode-os.svc.cluster.local/mcp"},
+		{Server: "shared-http-later", URL: "http://second.codemode-os.svc.cluster.local:443/another"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +60,8 @@ func TestSandboxPolicy(t *testing.T) {
 		t.Fatalf("unexpected permitted binaries: %+v", rule.Binaries)
 	}
 	if len(rule.Endpoints) != 2 || rule.Endpoints[0].Host != "allowed.codemode-os.svc.cluster.local" ||
-		rule.Endpoints[0].Port != 8080 || rule.Endpoints[1].Port != 443 {
+		rule.Endpoints[0].Port != 8080 || rule.Endpoints[0].TLS != openv1.NetworkTLSModeUnspecified ||
+		rule.Endpoints[1].Port != 443 || rule.Endpoints[1].TLS != openv1.NetworkTLSModeSkip {
 		t.Fatalf("unexpected permitted endpoints: %+v", rule.Endpoints)
 	}
 }
@@ -278,13 +281,17 @@ func TestOpenShellExecution(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	allowed := codemode.Endpoint{Server: "allowed", URL: "http://allowed.codemode-os.svc.cluster.local:8080/mcp"}
+	other := codemode.Endpoint{Server: "other", URL: "http://other.codemode-os.svc.cluster.local:8080/mcp"}
 	spec := codemode.RunnerSpec{
 		Namespace: "codemode-os", Toolset: "openshell-proof", RunnerImage: image,
 		AllowedEndpoints: []codemode.Endpoint{allowed}, Timeout: 45 * time.Second,
-		Code: `var result = tools.allowed.namespaces_list({});
-			return {called: result !== null};`,
 	}
-	raw, err := e.Execute(ctx, spec)
+	control := spec
+	control.AllowedEndpoints = []codemode.Endpoint{allowed, other}
+	control.Code = `var allowed = tools.allowed.namespaces_list({});
+		var other = tools.other.namespaces_list({});
+		return {called: allowed !== null && other !== null};`
+	raw, err := e.Execute(ctx, control)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,9 +299,9 @@ func TestOpenShellExecution(t *testing.T) {
 		Result struct{ Called bool }
 	}
 	if err := json.Unmarshal(raw, &output); err != nil || !output.Result.Called {
-		t.Fatalf("runner did not complete the allowed MCP call: %s (%v)", raw, err)
+		t.Fatalf("runner did not reach both MCP fixtures with the control policy: %s (%v)", raw, err)
 	}
-	t.Log("allowed MCP call returned through the runner")
+	t.Log("both MCP fixtures are reachable from the runner when permitted")
 
 	// Probe the policy boundary in a sandbox that stays up across several runs.
 	name, err := e.createSandbox(ctx, spec)
@@ -315,30 +322,25 @@ func TestOpenShellExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Inject extra endpoints into the runner startup only so these calls reach
-	// the OpenShell policy boundary independently of the runner allow-list.
-	denyEndpoints, err := codemode.MarshalEndpoints([]codemode.Endpoint{
-		{Server: "other", URL: "http://other.codemode-os.svc.cluster.local:8080/mcp"},
-		{Server: "external", URL: "https://example.com/mcp"},
-	})
+	// Give this runner the known-reachable fixture so the test exercises the
+	// OpenShell policy independently of the runner's endpoint check.
+	denyEndpoints, err := codemode.MarshalEndpoints([]codemode.Endpoint{other})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, server := range []string{"other", "external"} {
-		result, err := e.run(ctx, name, scriptCommand(
-			`try { tools.call('`+server+`','namespaces_list',{}); }
-				catch (e) { return e.name; } return 'unexpected success';`),
-			map[string]string{codemode.EnvEndpoints: denyEndpoints, codemode.EnvTimeoutSeconds: "8"})
-		if err != nil {
-			t.Fatalf("probe for %s: %v", server, err)
-		}
-		var denied struct{ Result string }
-		if err := json.Unmarshal(result.Stdout, &denied); err != nil || denied.Result != "ToolUnavailable" {
-			t.Fatalf("probe for %s did not report blocked transport: %s (%v)", server, result.Stdout, err)
-		}
-		t.Logf("%s destination was blocked", server)
+	result, err := e.run(ctx, name, scriptCommand(
+		`try { tools.other.namespaces_list({}); }
+		 catch (e) { return e.name; } return 'unexpected success';`),
+		map[string]string{codemode.EnvEndpoints: denyEndpoints, codemode.EnvTimeoutSeconds: "8"})
+	if err != nil {
+		t.Fatalf("probing the denied fixture: %v", err)
 	}
-	result, err := e.gateway.Exec().Run(ctx, e.workspace, name,
+	var denied struct{ Result string }
+	if err := json.Unmarshal(result.Stdout, &denied); result.ExitCode != 0 || err != nil || denied.Result != "ToolUnavailable" {
+		t.Fatalf("probe did not report blocked transport: exit %d, output %s (%v)", result.ExitCode, result.Stdout, err)
+	}
+	t.Log("OpenShell blocked the reachable fixture when the policy omitted it")
+	result, err = e.gateway.Exec().Run(ctx, e.workspace, name,
 		[]string{"/usr/bin/curl", "--max-time", "4", "--silent", allowed.URL}, openv1.ExecOptions{NoLoginShell: true})
 	if err != nil {
 		t.Fatalf("probing allowed endpoint from a different binary: %v", err)

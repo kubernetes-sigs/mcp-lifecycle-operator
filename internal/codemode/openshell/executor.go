@@ -187,12 +187,14 @@ func (e *Executor) Close() error {
 	return e.gateway.Close()
 }
 
-// ValidateEndpoints reports whether OpenShell can build a sandbox network
-// policy for endpoints. The MCPToolset controller calls it at reconcile time
-// so that an unusable endpoint surfaces on the toolset status instead of
-// failing every execution.
+// ValidateEndpoints checks whether OpenShell can build a sandbox network
+// policy for endpoints and deliver them to the runner. The MCPToolset
+// controller uses these checks to surface failures in toolset status.
 func ValidateEndpoints(endpoints []codemode.Endpoint) error {
-	_, err := sandboxPolicy(endpoints)
+	if _, err := sandboxPolicy(endpoints); err != nil {
+		return err
+	}
+	_, err := marshalRunnerEndpoints(endpoints)
 	return err
 }
 
@@ -215,12 +217,6 @@ func (e *Executor) Execute(ctx context.Context, spec codemode.RunnerSpec) ([]byt
 	env, err := runnerEnv(spec)
 	if err != nil {
 		return nil, err
-	}
-	for name, value := range env {
-		if len(value) > maxExecValueBytes {
-			return nil, fmt.Errorf("sandbox environment value %s is %d bytes, above the limit of %d bytes: %w",
-				name, len(value), maxExecValueBytes, codemode.ErrInputTooLarge)
-		}
 	}
 	command := scriptCommand(spec.Code)
 	if n := shellCommandLen(command, env); n > maxShellCommandBytes {
@@ -291,7 +287,7 @@ func exitError(what string, result *openv1.ExecResult) error {
 // runnerEnv builds the exec environment of the run call. The runner inputs
 // travel with the exec call and stay out of the persistent sandbox spec.
 func runnerEnv(spec codemode.RunnerSpec) (map[string]string, error) {
-	endpoints, err := codemode.MarshalEndpoints(spec.AllowedEndpoints)
+	endpoints, err := marshalRunnerEndpoints(spec.AllowedEndpoints)
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +295,18 @@ func runnerEnv(spec codemode.RunnerSpec) (map[string]string, error) {
 		codemode.EnvEndpoints:      endpoints,
 		codemode.EnvTimeoutSeconds: strconv.FormatInt(int64(spec.Timeout.Seconds()), 10),
 	}, nil
+}
+
+func marshalRunnerEndpoints(endpoints []codemode.Endpoint) (string, error) {
+	value, err := codemode.MarshalEndpoints(endpoints)
+	if err != nil {
+		return "", err
+	}
+	if len(value) > maxExecValueBytes {
+		return "", fmt.Errorf("sandbox environment value %s is %d bytes, above the limit of %d bytes: %w",
+			codemode.EnvEndpoints, len(value), maxExecValueBytes, codemode.ErrInputTooLarge)
+	}
+	return value, nil
 }
 
 // createSandbox creates the execution sandbox and returns its name. It deletes
@@ -362,8 +370,24 @@ func labelValue(value string) string {
 // running execution of another dispatcher replica is never old enough to be
 // deleted.
 func (e *Executor) SweepOrphans(ctx context.Context, namespace, toolset string) (int, error) {
+	now := time.Now()
+	return e.sweepSandboxes(ctx, namespace, toolset, func(sandbox *openv1.Sandbox) bool {
+		return sandbox.DeletionTimestamp == nil && now.Sub(sandbox.CreatedAt) > maxSandboxAge(sandbox.Labels)
+	})
+}
+
+// CleanupToolset deletes all execution sandboxes for a toolset. Call it only
+// after its dispatcher has stopped accepting and running requests.
+func (e *Executor) CleanupToolset(ctx context.Context, namespace, toolset string) (int, error) {
+	return e.sweepSandboxes(ctx, namespace, toolset, func(*openv1.Sandbox) bool { return true })
+}
+
+func (e *Executor) sweepSandboxes(ctx context.Context, namespace, toolset string, eligible func(*openv1.Sandbox) bool) (int, error) {
 	if e.gateway == nil {
 		return 0, errors.New("OpenShell executor is not configured")
+	}
+	if namespace == "" || toolset == "" {
+		return 0, errors.New("OpenShell sandbox cleanup requires a toolset name and namespace")
 	}
 	owner := ownerLabels(namespace, toolset)
 	selector := make([]string, 0, len(owner))
@@ -375,18 +399,17 @@ func (e *Executor) SweepOrphans(ctx context.Context, namespace, toolset string) 
 	if err != nil {
 		return 0, fmt.Errorf("listing OpenShell sandboxes: %w", err)
 	}
-	now := time.Now()
 	found, deleted := 0, 0
+	var pending []struct{ name, id string }
 	var errs []error
 	for _, sandbox := range sandboxes {
 		// Check the labels again so that a gateway that ignores the selector
 		// cannot make the sweep delete foreign sandboxes.
-		if !hasLabels(sandbox.Labels, owner) || sandbox.DeletionTimestamp != nil ||
-			now.Sub(sandbox.CreatedAt) <= maxSandboxAge(sandbox.Labels) {
+		if !hasLabels(sandbox.Labels, owner) || !eligible(sandbox) {
 			continue
 		}
 		found++
-		removed, err := e.deleteSandbox(ctx, sandbox.Name)
+		removed, id, err := e.requestSandboxDeletion(ctx, sandbox.Name)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("sandbox %s: %w", sandbox.Name, err))
 			continue
@@ -394,9 +417,21 @@ func (e *Executor) SweepOrphans(ctx context.Context, namespace, toolset string) 
 		if removed {
 			deleted++
 		}
+		if id != "" {
+			pending = append(pending, struct{ name, id string }{sandbox.Name, id})
+		}
+	}
+	// Submit all deletions before waiting so a slow confirmation cannot prevent
+	// later sandboxes from getting a deletion request during this attempt.
+	for _, sandbox := range pending {
+		if err := e.waitForSandboxDeletion(ctx, sandbox.name, sandbox.id); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		deleted++
 	}
 	log.FromContext(ctx).V(1).Info("Swept OpenShell sandboxes", "namespace", namespace,
-		"toolset", toolset, "orphans", found, "deleted", deleted, "failures", len(errs))
+		"toolset", toolset, "eligible", found, "deleted", deleted, "failures", len(errs))
 	return deleted, errors.Join(errs...)
 }
 
@@ -513,26 +548,39 @@ func scriptCommand(code string) []string {
 // gone. It reports whether this call deleted the sandbox. An already-absent
 // sandbox is a successful no-op.
 func (e *Executor) deleteSandbox(ctx context.Context, name string) (bool, error) {
-	sandboxes := e.gateway.Sandboxes()
-	result, err := sandboxes.Delete(ctx, e.workspace, name, openv1.DeleteOptions{AllowMissing: true})
+	removed, id, err := e.requestSandboxDeletion(ctx, name)
+	if err != nil || id == "" {
+		return removed, err
+	}
+	err = e.waitForSandboxDeletion(ctx, name, id)
+	return err == nil, err
+}
+
+// requestSandboxDeletion reports a confirmed deletion or the original ID whose
+// disappearance still needs to be confirmed.
+func (e *Executor) requestSandboxDeletion(ctx context.Context, name string) (bool, string, error) {
+	result, err := e.gateway.Sandboxes().Delete(ctx, e.workspace, name, openv1.DeleteOptions{AllowMissing: true})
 	if err != nil {
-		return false, fmt.Errorf("deleting OpenShell sandbox: %w", err)
+		return false, "", fmt.Errorf("deleting OpenShell sandbox: %w", err)
 	}
 	switch result.Outcome {
 	case openv1.DeletionCompleted:
-		return true, nil
+		return true, "", nil
 	case openv1.DeletionAlreadyAbsent:
-		return false, nil
+		return false, "", nil
 	case openv1.DeletionAccepted:
 		if result.SandboxID == "" {
-			return false, errors.New("OpenShell accepted sandbox deletion without returning its ID")
+			return false, "", errors.New("OpenShell accepted sandbox deletion without returning its ID")
 		}
+		return false, result.SandboxID, nil
 	default:
-		return false, fmt.Errorf("OpenShell sandbox deletion returned unrecognized outcome %d", result.Outcome)
+		return false, "", fmt.Errorf("OpenShell sandbox deletion returned unrecognized outcome %d", result.Outcome)
 	}
+}
 
-	err = wait.PollUntilContextCancel(ctx, deletionPollInterval, true, func(ctx context.Context) (bool, error) {
-		sandbox, err := sandboxes.Get(ctx, e.workspace, name)
+func (e *Executor) waitForSandboxDeletion(ctx context.Context, name, id string) error {
+	err := wait.PollUntilContextCancel(ctx, deletionPollInterval, true, func(ctx context.Context) (bool, error) {
+		sandbox, err := e.gateway.Sandboxes().Get(ctx, e.workspace, name)
 		if openv1.IsNotFound(err) {
 			return true, nil
 		}
@@ -543,10 +591,10 @@ func (e *Executor) deleteSandbox(ctx context.Context, name string) (bool, error)
 			return false, errors.New("OpenShell returned a sandbox without an ID")
 		}
 		// If the name has been reused, the original ID is already gone.
-		return sandbox.ID != result.SandboxID, nil
+		return sandbox.ID != id, nil
 	})
 	if err != nil {
-		return false, fmt.Errorf("waiting for OpenShell sandbox %q deletion: %w", name, err)
+		return fmt.Errorf("waiting for OpenShell sandbox %q deletion: %w", name, err)
 	}
-	return true, nil
+	return nil
 }

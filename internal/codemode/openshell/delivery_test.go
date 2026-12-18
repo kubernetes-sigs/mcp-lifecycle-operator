@@ -131,10 +131,19 @@ func (s *testExecStream) Close() error {
 
 type testSandboxes struct {
 	openv1.SandboxInterface
+	createCalls    int
 	readyDeadline  time.Time
 	deleted        string
+	deleteCalls    []string
 	deletionResult *openv1.DeletionResult
 	get            func() (*openv1.Sandbox, error)
+}
+
+func (s *testSandboxes) Create(
+	ctx context.Context, workspace, name string, spec *openv1.SandboxSpec, opts ...openv1.CreateOption,
+) (*openv1.Sandbox, error) {
+	s.createCalls++
+	return s.SandboxInterface.Create(ctx, workspace, name, spec, opts...)
 }
 
 func (s *testSandboxes) Delete(
@@ -144,6 +153,7 @@ func (s *testSandboxes) Delete(
 		return nil, err
 	}
 	s.deleted = name
+	s.deleteCalls = append(s.deleteCalls, name)
 	if s.deletionResult != nil {
 		return s.deletionResult, nil
 	}
@@ -346,7 +356,7 @@ func TestExecuteRejectsOversizeInputBeforeSandbox(t *testing.T) {
 			if !errors.Is(err, codemode.ErrInputTooLarge) || !strings.Contains(err.Error(), tc.diagnostic) {
 				t.Fatalf("Execute error = %v; want ErrInputTooLarge and %q", err, tc.diagnostic)
 			}
-			if !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
+			if client.sandboxes.createCalls != 0 || !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
 				t.Fatal("oversize input reached the sandbox lifecycle")
 			}
 		})
@@ -373,20 +383,27 @@ func TestExecuteValidatesGatewayEnvironmentValueLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			padding := maxExecValueBytes - len(env[codemode.EnvEndpoints])
+			var wantErr error
 			if overLimit {
 				padding++
+				wantErr = codemode.ErrInputTooLarge
 			}
 			spec.AllowedEndpoints[0].URL += "/" + strings.Repeat("a", padding-1)
+			if err := ValidateEndpoints(spec.AllowedEndpoints); !errors.Is(err, wantErr) {
+				t.Fatalf("ValidateEndpoints error = %v, want %v", err, wantErr)
+			}
 			_, err = e.Execute(t.Context(), spec)
 			if overLimit {
 				if !errors.Is(err, codemode.ErrInputTooLarge) {
 					t.Fatalf("Execute error = %v, want ErrInputTooLarge", err)
 				}
-				if !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
+				if client.sandboxes.createCalls != 0 || !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
 					t.Fatal("oversize endpoint value reached the sandbox lifecycle")
 				}
 			} else if err != nil {
 				t.Fatal(err)
+			} else if client.sandboxes.createCalls != 1 {
+				t.Fatalf("Create calls = %d, want 1 for an endpoint value at the limit", client.sandboxes.createCalls)
 			}
 		})
 	}
@@ -547,8 +564,8 @@ func TestExecuteRejectsTimeoutsOutsideRunnerContract(t *testing.T) {
 			if _, err := e.Execute(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "execution timeout") {
 				t.Fatalf("Execute error = %v; want invalid execution timeout", err)
 			}
-			if !client.sandboxes.readyDeadline.IsZero() {
-				t.Fatal("invalid timeout reached sandbox readiness")
+			if client.sandboxes.createCalls != 0 || !client.sandboxes.readyDeadline.IsZero() {
+				t.Fatal("invalid timeout reached the sandbox lifecycle")
 			}
 		})
 	}
@@ -682,10 +699,12 @@ func TestSweepOrphansDoesNotCountAlreadyAbsentSandbox(t *testing.T) {
 
 func TestSweepOrphansReportsPendingDeletion(t *testing.T) {
 	client := newTestClient(t, nil)
-	client.AddSandbox(defaultWorkspace, &openv1.Sandbox{
-		ID: "original", Name: "old", Workspace: defaultWorkspace,
-		Labels: ownerLabels("tenant", "ops"), CreatedAt: time.Now().Add(-2 * time.Hour),
-	})
+	for _, name := range []string{"old-first", "old-second"} {
+		client.AddSandbox(defaultWorkspace, &openv1.Sandbox{
+			ID: "original", Name: name, Workspace: defaultWorkspace,
+			Labels: ownerLabels("tenant", "ops"), CreatedAt: time.Now().Add(-2 * time.Hour),
+		})
+	}
 	client.sandboxes.deletionResult = &openv1.DeletionResult{
 		Outcome: openv1.DeletionAccepted, SandboxID: "original",
 	}
@@ -699,5 +718,26 @@ func TestSweepOrphansReportsPendingDeletion(t *testing.T) {
 	deleted, err := e.SweepOrphans(ctx, "tenant", "ops")
 	if deleted != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("SweepOrphans deleted %d and returned %v, want 0 and context cancellation", deleted, err)
+	}
+	if len(client.sandboxes.deleteCalls) != 2 {
+		t.Fatalf("deletion requests = %v, want requests for both sandboxes before polling", client.sandboxes.deleteCalls)
+	}
+}
+
+func TestCleanupToolsetDeletesYoungOwnSandbox(t *testing.T) {
+	client := newTestClient(t, nil)
+	e := &Executor{gateway: client, workspace: defaultWorkspace}
+	for _, toolset := range []string{"ops", "other"} {
+		client.AddSandbox(defaultWorkspace, &openv1.Sandbox{
+			Name: toolset, Workspace: defaultWorkspace, Labels: ownerLabels("tenant", toolset), CreatedAt: time.Now(),
+		})
+	}
+	deleted, err := e.CleanupToolset(t.Context(), "tenant", "ops")
+	if deleted != 1 || err != nil || client.sandboxes.deleted != "ops" {
+		t.Fatalf("CleanupToolset attempted %q and returned %d, %v; want ops, 1, nil", client.sandboxes.deleted, deleted, err)
+	}
+	deleted, err = e.CleanupToolset(t.Context(), "tenant", "ops")
+	if deleted != 0 || err != nil {
+		t.Fatalf("retry deleted %d and returned %v, want 0 and nil", deleted, err)
 	}
 }
