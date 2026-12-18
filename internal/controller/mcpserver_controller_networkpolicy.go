@@ -191,7 +191,13 @@ func buildEgressRules(mcpServer *mcpv1.MCPServer) []networkingv1.NetworkPolicyEg
 		return []networkingv1.NetworkPolicyEgressRule{{}}
 	}
 
+	// Port 53 is the standard DNS Service port. Some distributions run their
+	// cluster DNS pods on container port 5353 behind the port 53 Service, and
+	// network plugins typically evaluate NetworkPolicy egress against the
+	// post-DNAT pod port, so without 5353 name resolution would be blocked on
+	// those clusters once egress is restricted.
 	dnsPort := intstr.FromInt32(53)
+	dnsAltPort := intstr.FromInt32(5353)
 	udp := corev1.ProtocolUDP
 	tcp := corev1.ProtocolTCP
 
@@ -199,6 +205,8 @@ func buildEgressRules(mcpServer *mcpv1.MCPServer) []networkingv1.NetworkPolicyEg
 		Ports: []networkingv1.NetworkPolicyPort{
 			{Port: &dnsPort, Protocol: &udp},
 			{Port: &dnsPort, Protocol: &tcp},
+			{Port: &dnsAltPort, Protocol: &udp},
+			{Port: &dnsAltPort, Protocol: &tcp},
 		},
 	}
 	if mcpServer.Spec.Network.DNSEgressPeer != nil {

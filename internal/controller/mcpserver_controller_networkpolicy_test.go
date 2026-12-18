@@ -1083,14 +1083,10 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Egress Destination Restri
 		By("Verifying two egress rules: DNS + user-configured")
 		Expect(netpol.Spec.Egress).To(HaveLen(2))
 
-		By("Verifying first rule allows DNS (UDP/TCP 53) to any destination")
+		By("Verifying first rule allows DNS (UDP/TCP 53 and 5353) to any destination")
 		dnsRule := netpol.Spec.Egress[0]
 		Expect(dnsRule.To).To(BeEmpty())
-		Expect(dnsRule.Ports).To(HaveLen(2))
-		Expect(dnsRule.Ports[0].Port.IntValue()).To(Equal(53))
-		Expect(*dnsRule.Ports[0].Protocol).To(Equal(corev1.ProtocolUDP))
-		Expect(dnsRule.Ports[1].Port.IntValue()).To(Equal(53))
-		Expect(*dnsRule.Ports[1].Protocol).To(Equal(corev1.ProtocolTCP))
+		expectDNSRulePorts(dnsRule)
 
 		By("Verifying second rule has user-specified destinations")
 		userRule := netpol.Spec.Egress[1]
@@ -1134,6 +1130,10 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Egress Destination Restri
 
 		By("Verifying two egress rules: DNS + user ports")
 		Expect(netpol.Spec.Egress).To(HaveLen(2))
+
+		By("Verifying first rule allows DNS (UDP/TCP 53 and 5353) to any destination")
+		Expect(netpol.Spec.Egress[0].To).To(BeEmpty())
+		expectDNSRulePorts(netpol.Spec.Egress[0])
 
 		By("Verifying second rule has port restriction but no destination restriction")
 		userRule := netpol.Spec.Egress[1]
@@ -1613,7 +1613,7 @@ var _ = Describe("MCPServer Controller - NetworkPolicy DNS Egress Peer", func() 
 		Expect(netpol.Spec.Egress).To(HaveLen(2))
 		dnsRule := netpol.Spec.Egress[0]
 		Expect(dnsRule.To).To(BeEmpty())
-		Expect(dnsRule.Ports).To(HaveLen(2))
+		expectDNSRulePorts(dnsRule)
 	})
 
 	It("should scope DNS egress with a namespaceSelector and podSelector", func() {
@@ -1664,7 +1664,7 @@ var _ = Describe("MCPServer Controller - NetworkPolicy DNS Egress Peer", func() 
 			HaveKeyWithValue("kubernetes.io/metadata.name", "kube-system"))
 		Expect(dnsRule.To[0].PodSelector).NotTo(BeNil())
 		Expect(dnsRule.To[0].PodSelector.MatchLabels).To(HaveKeyWithValue("k8s-app", "kube-dns"))
-		Expect(dnsRule.Ports).To(HaveLen(2))
+		expectDNSRulePorts(dnsRule)
 	})
 
 	It("should scope DNS egress with an ipBlock", func() {
@@ -1707,6 +1707,7 @@ var _ = Describe("MCPServer Controller - NetworkPolicy DNS Egress Peer", func() 
 		Expect(dnsRule.To).To(HaveLen(1))
 		Expect(dnsRule.To[0].IPBlock).NotTo(BeNil())
 		Expect(dnsRule.To[0].IPBlock.CIDR).To(Equal("10.0.0.53/32"))
+		expectDNSRulePorts(dnsRule)
 	})
 
 	It("should update the DNS rule when dnsEgressPeer changes or is removed", func() {
@@ -1858,3 +1859,17 @@ var _ = Describe("MCPServer Controller - NetworkPolicy DNS Egress Peer", func() 
 		Expect(netpol.Spec.Egress[0].Ports).To(BeEmpty())
 	})
 })
+
+// expectDNSRulePorts asserts that the automatic DNS egress rule allows exactly
+// UDP and TCP on port 53 (the DNS Service port) and port 5353 (the cluster DNS
+// pod port on some distributions, which NetworkPolicy sees after Service DNAT).
+func expectDNSRulePorts(rule networkingv1.NetworkPolicyEgressRule) {
+	GinkgoHelper()
+	got := make([]string, 0, len(rule.Ports))
+	for _, p := range rule.Ports {
+		Expect(p.Port).NotTo(BeNil())
+		Expect(p.Protocol).NotTo(BeNil())
+		got = append(got, fmt.Sprintf("%s/%d", *p.Protocol, p.Port.IntValue()))
+	}
+	Expect(got).To(ConsistOf("UDP/53", "TCP/53", "UDP/5353", "TCP/5353"))
+}

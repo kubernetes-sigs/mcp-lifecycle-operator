@@ -45,15 +45,16 @@ type NetworkConfigApplyConfiguration struct {
 	// Uses standard Kubernetes NetworkPolicyPeer selectors (podSelector,
 	// namespaceSelector, ipBlock).
 	// When empty, egress to all destinations is allowed (default).
-	// DNS (UDP/TCP port 53) egress is always permitted regardless of this
-	// setting.
+	// DNS (UDP/TCP ports 53 and 5353) egress is always permitted regardless
+	// of this setting. Port 5353 covers distributions whose cluster DNS pods
+	// listen on 5353 behind the port 53 Service.
 	EgressTo []networkingv1.NetworkPolicyPeer `json:"egressTo,omitempty"`
 	// EgressPorts restricts which ports the MCP server pod can connect to.
 	// When empty and EgressTo is set, all ports are allowed to the
 	// specified destinations. When set, only listed ports are allowed
-	// (in addition to DNS port 53 which is always permitted).
+	// (in addition to DNS ports 53 and 5353 which are always permitted).
 	EgressPorts []networkingv1.NetworkPolicyPort `json:"egressPorts,omitempty"`
-	// DNSEgressPeer scopes the automatically-added DNS (UDP/TCP port 53)
+	// DNSEgressPeer scopes the automatically-added DNS (UDP/TCP ports 53 and 5353)
 	// egress rule to a specific destination instead of allowing DNS to
 	// any destination. Uses a standard Kubernetes NetworkPolicyPeer
 	// selector (podSelector, namespaceSelector, ipBlock).
