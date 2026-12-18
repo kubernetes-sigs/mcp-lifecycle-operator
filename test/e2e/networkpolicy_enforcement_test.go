@@ -225,7 +225,7 @@ func TestNetworkPolicyEgressRestrictionApplied(t *testing.T) {
 			}
 
 			// Exactly two rules are expected, matching the controller's
-			// buildEgressRules output: an unrestricted DNS rule (UDP/53 + TCP/53,
+			// buildEgressRules output: an unrestricted DNS rule (UDP+TCP on 53 and 5353,
 			// no destinations) and the user rule (only the configured CIDR and
 			// TCP/443). Classify by content rather than index, and compare each
 			// rule exactly - not just presence - so a regression that adds an
@@ -258,9 +258,10 @@ func TestNetworkPolicyEgressRestrictionApplied(t *testing.T) {
 			for _, rule := range netpol.Spec.Egress {
 				ports := portSet(rule.Ports)
 				if len(rule.To) == 0 {
-					// DNS rule: no destinations, exactly UDP/53 and TCP/53.
-					if len(ports) != 2 || !ports["UDP/53"] || !ports["TCP/53"] {
-						t.Fatalf("DNS egress rule must allow only UDP/53 and TCP/53, got %#v", rule.Ports)
+					// DNS rule: no destinations, exactly UDP+TCP on 53 and 5353.
+					if len(ports) != 4 || !ports["UDP/53"] || !ports["TCP/53"] ||
+						!ports["UDP/5353"] || !ports["TCP/5353"] {
+						t.Fatalf("DNS egress rule must allow only UDP+TCP on 53 and 5353, got %#v", rule.Ports)
 					}
 					sawDNS = true
 					continue
@@ -277,7 +278,7 @@ func TestNetworkPolicyEgressRestrictionApplied(t *testing.T) {
 				sawConfigured = true
 			}
 			if !sawDNS {
-				t.Fatalf("expected a DNS egress rule (UDP/53 + TCP/53), got %#v", netpol.Spec.Egress)
+				t.Fatalf("expected a DNS egress rule (UDP+TCP on 53 and 5353), got %#v", netpol.Spec.Egress)
 			}
 			if !sawConfigured {
 				t.Fatalf("expected the configured egress rule (10.0.0.0/8, TCP/443), got %#v", netpol.Spec.Egress)

@@ -19,7 +19,7 @@ spec:
     egressPorts:
       - port: 443
         protocol: TCP
-    # dnsEgressPeer scopes the automatically-added DNS (port 53) egress
+    # dnsEgressPeer scopes the automatically-added DNS (ports 53 and 5353) egress
     # rule to the cluster's DNS provider instead of allowing DNS lookups
     # to any destination. Only takes effect because egressTo/egressPorts
     # above already activate egress restrictions.
