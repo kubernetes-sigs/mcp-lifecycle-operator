@@ -187,12 +187,14 @@ func (e *Executor) Close() error {
 	return e.gateway.Close()
 }
 
-// ValidateEndpoints reports whether OpenShell can build a sandbox network
-// policy for endpoints. The MCPToolset controller calls it at reconcile time
-// so that an unusable endpoint surfaces on the toolset status instead of
-// failing every execution.
+// ValidateEndpoints checks whether OpenShell can build a sandbox network
+// policy for endpoints and deliver them to the runner. The MCPToolset
+// controller uses these checks to surface failures in toolset status.
 func ValidateEndpoints(endpoints []codemode.Endpoint) error {
-	_, err := sandboxPolicy(endpoints)
+	if _, err := sandboxPolicy(endpoints); err != nil {
+		return err
+	}
+	_, err := marshalRunnerEndpoints(endpoints)
 	return err
 }
 
@@ -215,12 +217,6 @@ func (e *Executor) Execute(ctx context.Context, spec codemode.RunnerSpec) ([]byt
 	env, err := runnerEnv(spec)
 	if err != nil {
 		return nil, err
-	}
-	for name, value := range env {
-		if len(value) > maxExecValueBytes {
-			return nil, fmt.Errorf("sandbox environment value %s is %d bytes, above the limit of %d bytes: %w",
-				name, len(value), maxExecValueBytes, codemode.ErrInputTooLarge)
-		}
 	}
 	command := scriptCommand(spec.Code)
 	if n := shellCommandLen(command, env); n > maxShellCommandBytes {
@@ -291,20 +287,43 @@ func exitError(what string, result *openv1.ExecResult) error {
 // runnerEnv builds the exec environment of the run call. The runner inputs
 // travel with the exec call and stay out of the persistent sandbox spec.
 func runnerEnv(spec codemode.RunnerSpec) (map[string]string, error) {
-	endpoints, err := codemode.MarshalEndpoints(spec.AllowedEndpoints)
+	if spec.DiscoverTools && (spec.Code != "" || len(spec.AllowedEndpoints) != 1 || spec.AllowedEndpoints[0].Credential == nil) {
+		return nil, errors.New("tool discovery requires one credentialed endpoint and no script")
+	}
+	endpoints, err := marshalRunnerEndpoints(spec.AllowedEndpoints)
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{
+	env := map[string]string{
 		codemode.EnvEndpoints:      endpoints,
 		codemode.EnvTimeoutSeconds: strconv.FormatInt(int64(spec.Timeout.Seconds()), 10),
-	}, nil
+	}
+	if spec.DiscoverTools {
+		env[codemode.EnvDiscoverTools] = "1"
+	}
+	return env, nil
+}
+
+func marshalRunnerEndpoints(endpoints []codemode.Endpoint) (string, error) {
+	value, err := codemode.MarshalEndpoints(endpoints)
+	if err != nil {
+		return "", err
+	}
+	if len(value) > maxExecValueBytes {
+		return "", fmt.Errorf("sandbox environment value %s is %d bytes, above the limit of %d bytes: %w",
+			codemode.EnvEndpoints, len(value), maxExecValueBytes, codemode.ErrInputTooLarge)
+	}
+	return value, nil
 }
 
 // createSandbox creates the execution sandbox and returns its name. It deletes
 // a partially created sandbox when creation fails.
 func (e *Executor) createSandbox(ctx context.Context, spec codemode.RunnerSpec) (string, error) {
 	policy, err := sandboxPolicy(spec.AllowedEndpoints)
+	if err != nil {
+		return "", err
+	}
+	providers, err := e.validateProviders(ctx, spec.AllowedEndpoints)
 	if err != nil {
 		return "", err
 	}
@@ -315,6 +334,7 @@ func (e *Executor) createSandbox(ctx context.Context, spec codemode.RunnerSpec) 
 		Template: &openv1.SandboxTemplate{Image: spec.RunnerImage}, Policy: policy,
 		Command:       []string{"/usr/bin/sleep", strconv.FormatInt(int64((spec.Timeout + 5*time.Minute).Seconds()), 10)},
 		RestartPolicy: openv1.SandboxRestartNever,
+		Providers:     providers,
 	}, openv1.WithLabels(sandboxLabels(spec)))
 	if err != nil {
 		if !openv1.IsAlreadyExists(err) {
@@ -326,6 +346,50 @@ func (e *Executor) createSandbox(ctx context.Context, spec codemode.RunnerSpec) 
 		return "", fmt.Errorf("creating OpenShell sandbox: %w", err)
 	}
 	return name, nil
+}
+
+// validateProviders reads the provider metadata and profile. The gateway
+// withholds undeclared credential keys and independently rejects profiles
+// with endpoints when creating the sandbox.
+func (e *Executor) validateProviders(ctx context.Context, endpoints []codemode.Endpoint) ([]string, error) {
+	var names []string
+	for _, endpoint := range endpoints {
+		binding := endpoint.Credential
+		if binding == nil {
+			continue
+		}
+		providers := e.gateway.Providers()
+		provider, err := providers.Get(ctx, e.workspace, binding.Provider)
+		if err != nil || provider == nil {
+			return nil, fmt.Errorf("cannot read OpenShell provider for MCP server %q", endpoint.Server)
+		}
+		profile, err := providers.Profiles().Get(ctx, provider.Spec.ProfileWorkspace, provider.Type)
+		if err != nil || !credentialProviderMatches(provider, profile, binding.TokenEnv) {
+			return nil, fmt.Errorf("OpenShell provider for MCP server %q must use an endpointless profile with only its configured bearer credential", endpoint.Server)
+		}
+		names = append(names, binding.Provider)
+	}
+	return names, nil
+}
+
+func credentialProviderMatches(provider *openv1.Provider, profile *openv1.ProviderProfile, tokenEnv string) bool {
+	// Keep provider attachments from injecting additional process inputs.
+	if len(provider.Spec.Config) != 0 || len(provider.Spec.CredentialHandles) != 0 ||
+		profile == nil || profile.InferenceCapable || len(profile.Endpoints) != 0 || len(profile.Files) != 0 ||
+		len(profile.Credentials) != 1 {
+		return false
+	}
+	expectedScope := "platform"
+	if provider.Spec.ProfileWorkspace != "" {
+		expectedScope = "workspace"
+	}
+	if profile.Scope != expectedScope {
+		return false
+	}
+	credential := profile.Credentials[0]
+	return len(credential.EnvVars) == 1 && credential.EnvVars[0] == tokenEnv &&
+		credential.AuthStyle == "bearer" && strings.EqualFold(credential.HeaderName, "Authorization") &&
+		credential.QueryParam == "" && credential.PathTemplate == "" && credential.Refresh == nil && credential.TokenGrant == nil
 }
 
 // ownerLabels identify the sandboxes of one toolset.

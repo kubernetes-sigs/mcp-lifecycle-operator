@@ -131,10 +131,18 @@ func (s *testExecStream) Close() error {
 
 type testSandboxes struct {
 	openv1.SandboxInterface
+	createCalls    int
 	readyDeadline  time.Time
 	deleted        string
 	deletionResult *openv1.DeletionResult
 	get            func() (*openv1.Sandbox, error)
+}
+
+func (s *testSandboxes) Create(
+	ctx context.Context, workspace, name string, spec *openv1.SandboxSpec, opts ...openv1.CreateOption,
+) (*openv1.Sandbox, error) {
+	s.createCalls++
+	return s.SandboxInterface.Create(ctx, workspace, name, spec, opts...)
 }
 
 func (s *testSandboxes) Delete(
@@ -346,7 +354,7 @@ func TestExecuteRejectsOversizeInputBeforeSandbox(t *testing.T) {
 			if !errors.Is(err, codemode.ErrInputTooLarge) || !strings.Contains(err.Error(), tc.diagnostic) {
 				t.Fatalf("Execute error = %v; want ErrInputTooLarge and %q", err, tc.diagnostic)
 			}
-			if !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
+			if client.sandboxes.createCalls != 0 || !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
 				t.Fatal("oversize input reached the sandbox lifecycle")
 			}
 		})
@@ -373,20 +381,27 @@ func TestExecuteValidatesGatewayEnvironmentValueLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			padding := maxExecValueBytes - len(env[codemode.EnvEndpoints])
+			var wantErr error
 			if overLimit {
 				padding++
+				wantErr = codemode.ErrInputTooLarge
 			}
 			spec.AllowedEndpoints[0].URL += "/" + strings.Repeat("a", padding-1)
+			if err := ValidateEndpoints(spec.AllowedEndpoints); !errors.Is(err, wantErr) {
+				t.Fatalf("ValidateEndpoints error = %v, want %v", err, wantErr)
+			}
 			_, err = e.Execute(t.Context(), spec)
 			if overLimit {
 				if !errors.Is(err, codemode.ErrInputTooLarge) {
 					t.Fatalf("Execute error = %v, want ErrInputTooLarge", err)
 				}
-				if !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
+				if client.sandboxes.createCalls != 0 || !client.sandboxes.readyDeadline.IsZero() || client.sandboxes.deleted != "" {
 					t.Fatal("oversize endpoint value reached the sandbox lifecycle")
 				}
 			} else if err != nil {
 				t.Fatal(err)
+			} else if client.sandboxes.createCalls != 1 {
+				t.Fatalf("Create calls = %d, want 1 for an endpoint value at the limit", client.sandboxes.createCalls)
 			}
 		})
 	}
@@ -547,8 +562,8 @@ func TestExecuteRejectsTimeoutsOutsideRunnerContract(t *testing.T) {
 			if _, err := e.Execute(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "execution timeout") {
 				t.Fatalf("Execute error = %v; want invalid execution timeout", err)
 			}
-			if !client.sandboxes.readyDeadline.IsZero() {
-				t.Fatal("invalid timeout reached sandbox readiness")
+			if client.sandboxes.createCalls != 0 || !client.sandboxes.readyDeadline.IsZero() {
+				t.Fatal("invalid timeout reached the sandbox lifecycle")
 			}
 		})
 	}

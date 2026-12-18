@@ -34,6 +34,8 @@ import (
 	"time"
 
 	openv1 "github.com/ai-openshell/sdk-go/openshell/v1"
+	openv1types "github.com/ai-openshell/sdk-go/openshell/v1/types"
+	dm "github.com/ai-openshell/sdk-go/proto/datamodelv1"
 	pb "github.com/ai-openshell/sdk-go/proto/openshellv1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -45,7 +47,9 @@ func TestSandboxPolicy(t *testing.T) {
 	policy, err := sandboxPolicy([]codemode.Endpoint{
 		{Server: "first", URL: "http://allowed.codemode-os.svc.cluster.local:8080/mcp"},
 		{Server: "duplicate", URL: "http://allowed.codemode-os.svc.cluster.local:8080/another"},
+		{Server: "shared-http", URL: "http://second.codemode-os.svc.cluster.local:443/mcp"},
 		{Server: "second", URL: "https://second.codemode-os.svc.cluster.local/mcp"},
+		{Server: "shared-http-later", URL: "http://second.codemode-os.svc.cluster.local:443/another"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +62,8 @@ func TestSandboxPolicy(t *testing.T) {
 		t.Fatalf("unexpected permitted binaries: %+v", rule.Binaries)
 	}
 	if len(rule.Endpoints) != 2 || rule.Endpoints[0].Host != "allowed.codemode-os.svc.cluster.local" ||
-		rule.Endpoints[0].Port != 8080 || rule.Endpoints[1].Port != 443 {
+		rule.Endpoints[0].Port != 8080 || rule.Endpoints[0].TLS != openv1.NetworkTLSModeUnspecified ||
+		rule.Endpoints[1].Port != 443 || rule.Endpoints[1].TLS != openv1.NetworkTLSModeSkip {
 		t.Fatalf("unexpected permitted endpoints: %+v", rule.Endpoints)
 	}
 }
@@ -84,6 +89,116 @@ func TestSandboxPolicyWithoutEndpoints(t *testing.T) {
 	}
 }
 
+const testCredentialEnv = "MCPLO_TOOL_TEST"
+
+func TestCredentialedSandboxPolicy(t *testing.T) {
+	endpoint := codemode.Endpoint{
+		Server: "mcp", URL: "https://protected.ns.svc.cluster.local:8443/api/mcp",
+		Credential: &codemode.BackendCredential{Provider: "mcp-provider", TokenEnv: testCredentialEnv},
+	}
+	policy, err := sandboxPolicy([]codemode.Endpoint{endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rule := policy.NetworkPolicies["mcp_allowed"]
+	destination := rule.Endpoints[0]
+	if destination.TLS != openv1.NetworkTLSModeUnspecified ||
+		destination.Enforcement != openv1.NetworkEnforcementModeEnforce ||
+		destination.Path != "/api/mcp" || destination.CredentialBinding.Provider != "mcp-provider" ||
+		len(rule.Binaries) != 1 || rule.Binaries[0].Path != runnerPath || len(destination.Rules) != 3 {
+		t.Fatalf("unexpected credential policy: %+v", rule)
+	}
+	for i, method := range []string{"GET", "POST", "DELETE"} {
+		if allow := destination.Rules[i].Allow; allow.Method != method || allow.Path != "/api/mcp" {
+			t.Fatalf("unexpected rule: %+v", allow)
+		}
+	}
+	for _, rawURL := range []string{"http://backend.svc/mcp", "https://backend.svc/mcp?", "https://backend.svc/mcp#fragment",
+		"https://backend.svc/mcp/*", "https://backend.svc/mcp/%61", "https://backend.svc/mcp/../other", "https://backend.svc"} {
+		bad := endpoint
+		bad.URL = rawURL
+		if err := ValidateEndpoints([]codemode.Endpoint{bad}); err == nil {
+			t.Errorf("accepted credential binding for %s", rawURL)
+		}
+	}
+	private := endpoint
+	private.CABundle = "private-ca"
+	if err := ValidateEndpoints([]codemode.Endpoint{private}); err == nil {
+		t.Error("accepted a private CA without a verified supervisor trust path")
+	}
+	plain := codemode.Endpoint{Server: "plain", URL: endpoint.URL}
+	for _, endpoints := range [][]codemode.Endpoint{{endpoint, plain}, {plain, endpoint}} {
+		if err := ValidateEndpoints(endpoints); err == nil {
+			t.Error("accepted both TLS passthrough and inspection at one destination")
+		}
+	}
+	other := endpoint
+	other.URL = "https://other.svc/mcp"
+	if err := ValidateEndpoints([]codemode.Endpoint{endpoint, other}); err == nil {
+		t.Error("accepted the same provider for two endpoints")
+	}
+	other.Credential = &codemode.BackendCredential{Provider: "other-provider", TokenEnv: testCredentialEnv}
+	if err := ValidateEndpoints([]codemode.Endpoint{endpoint, other}); err == nil {
+		t.Error("accepted the same environment key for two providers")
+	}
+}
+
+func TestCredentialProviderRejectsAmbientConfiguration(t *testing.T) {
+	for name, modify := range map[string]func(*openv1.Provider, *openv1.ProviderProfile){
+		"valid":                 nil,
+		"global profile shadow": func(p *openv1.Provider, _ *openv1.ProviderProfile) { p.Spec.ProfileWorkspace = "" },
+		"environment": func(p *openv1.Provider, _ *openv1.ProviderProfile) {
+			p.Spec.Config = map[string]string{"SSL_CERT_FILE": "/other/trust.pem"}
+		},
+		"extra file": func(_ *openv1.Provider, p *openv1.ProviderProfile) {
+			p.Files = []openv1types.ProfileFile{{Path: "/tmp/extra"}}
+		},
+		"extra endpoint": func(_ *openv1.Provider, p *openv1.ProviderProfile) {
+			p.Endpoints = []openv1.NetworkEndpoint{{Host: "other.svc", Port: 443}}
+		},
+		"inference": func(_ *openv1.Provider, p *openv1.ProviderProfile) { p.InferenceCapable = true },
+		"wrong header": func(_ *openv1.Provider, p *openv1.ProviderProfile) {
+			p.Credentials[0].HeaderName = "X-Token"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			provider := &openv1.Provider{Spec: openv1.ProviderSpec{ProfileWorkspace: "ops"}}
+			profile := &openv1.ProviderProfile{Scope: "workspace", Credentials: []openv1.ProfileCredential{{
+				EnvVars: []string{testCredentialEnv}, AuthStyle: "bearer", HeaderName: "authorization",
+			}}}
+			if modify != nil {
+				modify(provider, profile)
+			}
+			if got, want := credentialProviderMatches(provider, profile, testCredentialEnv), modify == nil; got != want {
+				t.Fatalf("profile accepted = %t, want %t", got, want)
+			}
+		})
+	}
+}
+
+func TestRunnerEnvCredentialDiscovery(t *testing.T) {
+	spec := codemode.RunnerSpec{
+		DiscoverTools: true, Timeout: time.Second,
+		AllowedEndpoints: []codemode.Endpoint{{
+			Server: "backend", URL: "https://backend.svc/mcp",
+			Credential: &codemode.BackendCredential{Provider: "mcp-provider", TokenEnv: testCredentialEnv},
+		}},
+	}
+	env, err := runnerEnv(spec)
+	if err != nil || env[codemode.EnvDiscoverTools] != "1" {
+		t.Fatalf("runnerEnv discovery mode = %v, %v", env, err)
+	}
+	spec.Code = "return 1;"
+	if _, err := runnerEnv(spec); err == nil {
+		t.Error("accepted a caller script alongside discovery")
+	}
+	spec.Code = ""
+	spec.AllowedEndpoints[0].Credential = nil
+	if _, err := runnerEnv(spec); err == nil {
+		t.Error("accepted sandboxed discovery without a credential binding")
+	}
+}
+
 type recordingGateway struct {
 	pb.UnimplementedOpenShellServer
 	creates chan *pb.CreateSandboxRequest
@@ -96,6 +211,20 @@ func (s *recordingGateway) GetCurrentUser(context.Context, *pb.GetCurrentUserReq
 func (s *recordingGateway) CreateSandbox(_ context.Context, req *pb.CreateSandboxRequest) (*pb.SandboxResponse, error) {
 	s.creates <- req
 	return &pb.SandboxResponse{}, nil
+}
+
+func (*recordingGateway) GetProvider(context.Context, *pb.GetProviderRequest) (*pb.ProviderResponse, error) {
+	return &pb.ProviderResponse{Provider: &dm.Provider{
+		Type: "mcp-bearer", Credentials: map[string]string{testCredentialEnv: "REDACTED"}, ProfileWorkspace: "ops",
+	}}, nil
+}
+
+func (*recordingGateway) GetProviderProfile(context.Context, *pb.GetProviderProfileRequest) (*pb.ProviderProfileResponse, error) {
+	return &pb.ProviderProfileResponse{Profile: &pb.ProviderProfile{
+		Id: "mcp-bearer", Scope: "workspace", Credentials: []*pb.ProviderProfileCredential{{
+			Name: "token", EnvVars: []string{testCredentialEnv}, AuthStyle: "bearer", HeaderName: "authorization",
+		}},
+	}}, nil
 }
 
 func TestCreateSandboxSendsHardenedPolicy(t *testing.T) {
@@ -141,6 +270,26 @@ func TestCreateSandboxSendsHardenedPolicy(t *testing.T) {
 	}
 	if len(spec.GetEnvironment()) != 0 {
 		t.Fatal("runner inputs must stay out of the persistent sandbox spec")
+	}
+
+	if _, err := e.createSandbox(ctx, codemode.RunnerSpec{
+		RunnerImage: "example.test/runner:v1",
+		AllowedEndpoints: []codemode.Endpoint{{
+			Server: "credentialed", URL: "https://protected.ns.svc.cluster.local/mcp",
+			Credential: &codemode.BackendCredential{Provider: "mcp-provider", TokenEnv: testCredentialEnv},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	spec = (<-gw.creates).GetSpec()
+	providers := spec.GetProviders()
+	destination := spec.GetPolicy().GetNetworkPolicies()["mcp_allowed"].GetEndpoints()[0]
+	if len(providers) != 1 || providers[0] != "mcp-provider" ||
+		destination.GetCredentialBinding().GetProvider() != "mcp-provider" || destination.GetPath() != "/mcp" {
+		t.Fatalf("unexpected sandbox provider binding: %v", spec)
+	}
+	if len(spec.GetEnvironment()) != 0 {
+		t.Fatal("sandbox spec must carry provider references alone")
 	}
 }
 

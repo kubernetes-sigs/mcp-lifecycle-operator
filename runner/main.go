@@ -49,6 +49,7 @@ func main() {
 	flag.StringVar(&inputDir, "input-dir", os.Getenv(envInputDir),
 		"directory to read execution inputs from (file-input mode); env-var mode when empty")
 	flag.Parse()
+	discoverTools := os.Getenv(codemode.EnvDiscoverTools)
 
 	if inputDir != "" {
 		// File-input mode: the caller wrote the inputs as files into the
@@ -58,15 +59,17 @@ func main() {
 			writeEnvelope(os.Stdout, errorEnvelope(backendError("reading input dir %q: %v", inputDir, err)))
 			return
 		}
+		env.discoverTools = discoverTools
 		env.run(context.Background(), os.Stdout)
 		return
 	}
 
 	// Env-var mode: local/standalone runs and the existing test path.
 	env := runnerEnv{
-		endpoints: os.Getenv(codemode.EnvEndpoints),
-		code:      os.Getenv(codemode.EnvCode),
-		timeout:   os.Getenv(codemode.EnvTimeoutSeconds),
+		endpoints:     os.Getenv(codemode.EnvEndpoints),
+		code:          os.Getenv(codemode.EnvCode),
+		timeout:       os.Getenv(codemode.EnvTimeoutSeconds),
+		discoverTools: discoverTools,
 	}
 
 	env.run(context.Background(), os.Stdout)
@@ -106,9 +109,10 @@ func readInputFile(dir, name string) (string, error) {
 // runnerEnv is the sandbox-injected input, kept as a struct so run is testable
 // without touching the process environment.
 type runnerEnv struct {
-	endpoints string
-	code      string
-	timeout   string
+	discoverTools string
+	endpoints     string
+	code          string
+	timeout       string
 }
 
 // run parses the injected input, executes the script, and writes exactly one
@@ -143,21 +147,27 @@ func execute(ctx context.Context, e runnerEnv) (any, error) {
 		return nil, backendError("parsing endpoints: %v", err)
 	}
 
+	caller := newMCPToolCaller(endpoints)
+	defer caller.closeAll()
+
+	runCtx, cancel := context.WithTimeout(ctx, parseTimeout(e.timeout))
+	defer cancel()
+
+	if e.discoverTools != "" {
+		if e.discoverTools != "1" || e.code != "" || len(endpoints) != 1 || endpoints[0].Credential == nil {
+			return nil, backendError("invalid backend discovery input")
+		}
+		return caller.listTools(runCtx, endpoints[0].Server)
+	}
+
 	servers := make([]string, 0, len(endpoints))
 	for _, ep := range endpoints {
 		servers = append(servers, ep.Server)
 	}
-
-	caller := newMCPToolCaller(endpoints)
-	defer caller.closeAll()
-
 	engine, err := newEngine(caller, servers)
 	if err != nil {
 		return nil, backendError("initializing engine: %v", err)
 	}
-
-	runCtx, cancel := context.WithTimeout(ctx, parseTimeout(e.timeout))
-	defer cancel()
 
 	return engine.Run(runCtx, e.code)
 }

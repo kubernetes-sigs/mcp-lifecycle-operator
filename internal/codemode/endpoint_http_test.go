@@ -17,6 +17,7 @@ limitations under the License.
 package codemode
 
 import (
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -38,7 +39,7 @@ func (b *trackedRequestBody) Close() error {
 }
 
 func TestEndpointHTTPClientClosesRejectedRequestBody(t *testing.T) {
-	client, err := EndpointHTTPClient("http://backend.test/mcp", 0)
+	client, err := EndpointHTTPClient(Endpoint{URL: "http://backend.test/mcp"}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +79,7 @@ func TestEndpointHTTPClientRestrictsRequestsToBackendEndpoint(t *testing.T) {
 	defer backend.Close()
 
 	endpoint := backend.URL + "/mcp"
-	client, err := EndpointHTTPClient(endpoint, time.Second)
+	client, err := EndpointHTTPClient(Endpoint{URL: endpoint}, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +93,7 @@ func TestEndpointHTTPClientRestrictsRequestsToBackendEndpoint(t *testing.T) {
 	}
 	for _, path := range []string{"/same-origin", "/off-origin"} {
 		endpoint := backend.URL + path
-		client, err := EndpointHTTPClient(endpoint, time.Second)
+		client, err := EndpointHTTPClient(Endpoint{URL: endpoint}, time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,5 +105,20 @@ func TestEndpointHTTPClientRestrictsRequestsToBackendEndpoint(t *testing.T) {
 	}
 	if calls := unexpectedCalls.Load(); calls != 0 {
 		t.Fatalf("redirect targets saw %d requests", calls)
+	}
+}
+
+func TestCertificatePEMCopiesOnlyCertificates(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(server.Close)
+	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	nonCertificate := pem.EncodeToMemory(&pem.Block{Type: "OTHER", Bytes: []byte("unrelated data")})
+	raw := append(append([]byte("certificate bundle\n"), nonCertificate...), certificate...)
+	got, err := CertificatePEM(raw)
+	if err != nil || got != string(certificate) {
+		t.Fatalf("CertificatePEM did not return only the certificate: %v", err)
+	}
+	if _, err := CertificatePEM(nonCertificate); err == nil {
+		t.Fatal("CertificatePEM accepted a bundle without certificates")
 	}
 }

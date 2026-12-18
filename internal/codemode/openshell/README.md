@@ -38,11 +38,40 @@ The executor reads runner output as a stream. The complete JSON envelope on stdo
 
 The executor deletes the sandbox after execution or timeout. The sandbox process also has a bounded lifetime. The executor labels every sandbox with `app.kubernetes.io/managed-by=mcp-lifecycle-operator`, `app.kubernetes.io/component=code-mode-execution`, `mcp.x-k8s.io/toolset`, `mcp.x-k8s.io/toolset-namespace`, and `mcp.x-k8s.io/timeout-seconds`. A toolset name longer than 63 characters is truncated and suffixed with a hash.
 
-The runner sends unauthenticated requests to MCP servers. The planned dispatcher discovery will also use unauthenticated requests. HTTPS connections to tools use the client's default trust store. Code Mode does not yet load the MCPServer's `spec.transport.tls.caBundleSecret`. The proposed approach for tool credentials is to use OpenShell providers once MCPServer has an auth model, with the supervisor applying credentials to requests to the bound MCP server endpoints. [Tool credential follow-up](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/588)
+For HTTPS backends, dispatcher discovery and the sandbox runner both use the MCPServer's `spec.transport.tls.caBundleSecret` when configured. The operator reads the certificates from `ca.crt` in the MCPServer namespace and distributes them for that endpoint. Each client verifies the backend hostname. Endpoints without a configured CA use the client's default trust store. The operator reconciles the dispatcher when the CA rotates and reports the server as unresolved if its configured bundle is missing or invalid.
 
-## Planned dispatcher and manager integration
+Discovery and tool calls for endpoints without a credential binding use unauthenticated MCP. A bound endpoint uses OpenShell for authenticated discovery and invocation.
 
-The dispatcher and controller follow-ups wire up the manager flags, gateway Secret, Secret rotation, restricted NetworkPolicy integration, and periodic orphan sweeping. When that integration is available, set `--dispatcher-image` and `--runner-image` to the corresponding images. Point `--openshell-config-secret` at a Secret in the code-mode namespace. That namespace defaults to the operator namespace and can be set with `--code-mode-namespace`.
+## Experimental backend credentials
+
+An operator can approve a pre-provisioned OpenShell provider for an HTTPS MCP backend by setting the `mcp.x-k8s.io/code-mode-backend-credentials` annotation on the operator-controlled OpenShell gateway Secret. The annotation is a JSON array of references. For example:
+
+```json
+[
+  {
+    "namespace": "codemode",
+    "toolset": "ops-toolset",
+    "toolsetUID": "<MCPToolset metadata.uid>",
+    "server": "auth-backend",
+    "serverUID": "<MCPServer metadata.uid>",
+    "url": "https://auth-backend.codemode.svc.cluster.local:8443/mcp",
+    "provider": "auth-backend",
+    "tokenEnv": "MCPLO_TOOL_AUTH"
+  }
+]
+```
+
+Use the exact `MCPServer.status.verifiedEndpointURL`. Restrict access to the gateway Secret and OpenShell provider configuration to operators who can approve that backend. Create the provider with one static bearer credential whose environment variable starts with `MCPLO_TOOL_`. Its endpointless profile declares that same variable in the `Authorization` header and has no profile-defined endpoints or files, and the provider has no additional configuration. OpenShell combines this with the executor's explicit policy, which binds the provider to the configured endpoint and admits the runner binary only.
+
+The runner sees a placeholder. The supervisor resolves it for requests to the approved endpoint. The runner verifies the OpenShell proxy certificate against the sandbox trust store. The supervisor verifies the backend's certificate and hostname against its upstream trust store. An endpoint using an MCPServer-specific `caBundleSecret` is rejected for provider authentication until OpenShell can apply that CA to the inspected upstream connection with endpoint scope. Choose a backend whose certificate the supervisor already trusts.
+
+For bound endpoints, `list_toolsets` and `describe_tool` use a fixed discovery operation inside a sandbox. Discovery and execution share the sandbox concurrency limit. This path adds a cold start to authenticated discovery.
+
+Changing or removing a binding replaces the affected dispatcher before it serves the new endpoint configuration. Revoke a backend token at its source when immediate revocation is needed. Use these experimental bindings in an isolated trusted deployment while caller authorization is being developed. [Backend credentials](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/588) · [Caller authorization](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/612)
+
+## Dispatcher and manager integration
+
+Set `--dispatcher-image` and `--runner-image` to the corresponding images. Point `--openshell-config-secret` at a Secret in the code-mode namespace. That namespace defaults to the operator namespace and can be set with `--code-mode-namespace`.
 
 For example, prepare the gateway Secret from the same directory used by the live test.
 
@@ -54,8 +83,8 @@ kubectl -n "$CODE_MODE_NAMESPACE" create secret generic openshell-gateway \
   --from-file=tls.key=./tls.key
 ```
 
-Add `--from-file=workspace=./workspace` to select a workspace. The gateway identity can create sandboxes with any policy and run commands in every sandbox of its workspace. Keep it in the operator-controlled code-mode namespace. The controller will run dispatchers in that namespace and roll them when the Secret rotates. A dispatcher is named `cm-<namespace>-<toolset>-<hash>`, truncated to 63 characters, and carries the labels `app.kubernetes.io/component=code-mode-dispatcher`, `mcp.x-k8s.io/toolset`, and `mcp.x-k8s.io/toolset-namespace`. A finalizer on the MCPToolset will delete the dispatcher resources because owner references cannot cross namespaces.
+Add `--from-file=workspace=./workspace` to select a workspace. The gateway identity can create sandboxes with any policy and run commands in every sandbox of its workspace. Keep it in the operator-controlled code-mode namespace. The controller runs dispatchers in that namespace and rolls them when the Secret rotates. A dispatcher is named `cm-<namespace>-<toolset>-<hash>`, truncated to 63 characters, and carries the labels `app.kubernetes.io/component=code-mode-dispatcher`, `mcp.x-k8s.io/toolset`, and `mcp.x-k8s.io/toolset-namespace`. A finalizer on the MCPToolset deletes the dispatcher resources because owner references cannot cross namespaces.
 
-Under a restricted NetworkPolicy posture, an MCPServer listed in an MCPToolset will admit dispatcher pods for discovery and OpenShell supervisor pods for tool calls. The supervisor enforces the sandbox network policy and opens the allowed connections. OpenShell denies direct egress from the workload Pod. The policy peers will select per-sandbox supervisors by `openshell.ai/boundary-role=supervisor` and shared supervisors by `app.kubernetes.io/name=openshell-supervisor` and `app.kubernetes.io/component=supervisor`. Set `--openshell-sandbox-namespace` to the namespace where the OpenShell Kubernetes driver creates sandbox pods. The default is `openshell`. Shared supervisor topology requires that namespace to match the OpenShell Helm release namespace.
+Under a restricted NetworkPolicy posture, an MCPServer listed in an MCPToolset admits dispatcher pods for discovery and OpenShell supervisor pods for tool calls. The supervisor enforces the sandbox network policy and opens the allowed connections. OpenShell denies direct egress from the workload Pod. The policy peers select per-sandbox supervisors by `openshell.ai/boundary-role=supervisor` and shared supervisors by `app.kubernetes.io/name=openshell-supervisor` and `app.kubernetes.io/component=supervisor`. Set `--openshell-sandbox-namespace` to the namespace where the OpenShell Kubernetes driver creates sandbox pods. The default is `openshell`. Shared supervisor topology requires that namespace to match the OpenShell Helm release namespace.
 
-At startup and every five minutes, the dispatcher will sweep expired sandboxes for its toolset. The cutoff includes the readiness budget, execution timeout, 30 seconds of execution slack, and a five-minute grace period.
+At startup and every five minutes, the dispatcher sweeps expired sandboxes for its toolset. The cutoff includes the readiness budget, execution timeout, 30 seconds of execution slack, and a five-minute grace period.

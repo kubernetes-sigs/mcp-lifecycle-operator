@@ -23,7 +23,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
+	"os"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -48,21 +51,31 @@ const (
 // MCP protocol using the go-sdk client. Sessions are established lazily and
 // reused across calls within a single execution.
 type mcpToolCaller struct {
-	endpoints map[string]string // server name -> URL
+	endpoints map[string]codemode.Endpoint
 
 	mu       sync.Mutex
-	sessions map[string]*mcp.ClientSession
+	sessions map[string]*backendSession
 	closing  sync.WaitGroup
+}
+
+type backendSession struct {
+	*mcp.ClientSession
+	httpClient *http.Client
+}
+
+func (s *backendSession) close() {
+	_ = s.Close()
+	s.httpClient.CloseIdleConnections()
 }
 
 // newMCPToolCaller builds a caller for the given allow-listed endpoints.
 func newMCPToolCaller(endpoints []codemode.Endpoint) *mcpToolCaller {
 	m := &mcpToolCaller{
-		endpoints: make(map[string]string, len(endpoints)),
-		sessions:  make(map[string]*mcp.ClientSession),
+		endpoints: make(map[string]codemode.Endpoint, len(endpoints)),
+		sessions:  make(map[string]*backendSession),
 	}
 	for _, e := range endpoints {
-		m.endpoints[e.Server] = e.URL
+		m.endpoints[e.Server] = e
 	}
 	return m
 }
@@ -73,7 +86,7 @@ func newMCPToolCaller(endpoints []codemode.Endpoint) *mcpToolCaller {
 func (m *mcpToolCaller) Call(ctx context.Context, server, tool string, args map[string]any) (any, error) {
 	session, err := m.session(ctx, server)
 	if err != nil {
-		return nil, toolCallError(ctx, server, "connecting", err)
+		return nil, m.backendCallError(ctx, server, "connecting", err)
 	}
 
 	if args == nil {
@@ -81,7 +94,7 @@ func (m *mcpToolCaller) Call(ctx context.Context, server, tool string, args map[
 	}
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
 	if err != nil {
-		re := toolCallError(ctx, server, "calling "+tool, err)
+		re := m.backendCallError(ctx, server, "calling "+tool, err)
 		if re.Type == ErrorTypeToolUnavailable {
 			// The session may be unusable after a transport failure. Drop it so
 			// that a script which catches ToolUnavailable and retries reconnects.
@@ -90,10 +103,41 @@ func (m *mcpToolCaller) Call(ctx context.Context, server, tool string, args map[
 		return nil, re
 	}
 	if res.IsError {
+		if m.endpoints[server].Credential != nil {
+			return nil, scriptError("tool %s/%s returned an error", server, tool)
+		}
 		return nil, scriptError("tool %s/%s returned an error: %s", server, tool, contentText(res.Content))
 	}
 
 	return decodeResult(res), nil
+}
+
+// listTools is only used by the runner's trusted discovery operation.
+func (m *mcpToolCaller) listTools(ctx context.Context, server string) ([]codemode.BackendTool, error) {
+	session, err := m.session(ctx, server)
+	if err != nil {
+		return nil, m.backendCallError(ctx, server, "connecting", err)
+	}
+	tools := []codemode.BackendTool{}
+	for tool, err := range session.Tools(ctx, nil) {
+		if err != nil {
+			return nil, m.backendCallError(ctx, server, "listing tools", err)
+		}
+		tools = append(tools, codemode.BackendTool{
+			Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema,
+		})
+	}
+	return tools, nil
+}
+
+func (m *mcpToolCaller) backendCallError(ctx context.Context, server, operation string, err error) *RunnerError {
+	failure := toolCallError(ctx, server, operation, err)
+	if m.endpoints[server].Credential != nil {
+		// An authenticated backend's diagnostics can reflect request headers.
+		// Keep the classification without exposing those diagnostics to JS.
+		failure.Message = fmt.Sprintf("%s credentialed server %q failed", operation, server)
+	}
+	return failure
 }
 
 // toolCallError classifies a failed connect or tools/call. When the execution
@@ -121,7 +165,7 @@ func toolCallError(ctx context.Context, server, operation string, err error) *Ru
 }
 
 // session returns a connected session for the server, dialing on first use.
-func (m *mcpToolCaller) session(ctx context.Context, server string) (*mcp.ClientSession, error) {
+func (m *mcpToolCaller) session(ctx context.Context, server string) (*backendSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -138,12 +182,12 @@ func (m *mcpToolCaller) session(ctx context.Context, server string) (*mcp.Client
 	client := mcp.NewClient(&mcp.Implementation{Name: runnerClientName, Version: runnerClientVersion}, nil)
 	// Connect and CallTool use the execution context. The SDK separately bounds
 	// session cleanup, so the HTTP client needs no shorter request timeout.
-	httpClient, err := codemode.EndpointHTTPClient(endpoint, 0)
+	httpClient, err := backendHTTPClient(endpoint)
 	if err != nil {
 		return nil, err
 	}
 	transport := &mcp.StreamableClientTransport{
-		Endpoint:             endpoint,
+		Endpoint:             endpoint.URL,
 		HTTPClient:           httpClient,
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
@@ -151,22 +195,78 @@ func (m *mcpToolCaller) session(ctx context.Context, server string) (*mcp.Client
 
 	session, err := client.Connect(ctx, transport, nil)
 	if err != nil {
+		httpClient.CloseIdleConnections()
 		return nil, err
 	}
-	m.sessions[server] = session
-	return session, nil
+	backend := &backendSession{ClientSession: session, httpClient: httpClient}
+	m.sessions[server] = backend
+	return backend, nil
+}
+
+// backendHTTPClient wraps the exact-endpoint guard so the bearer placeholder
+// applies to every MCP request, including initialization and session deletion.
+func backendHTTPClient(endpoint codemode.Endpoint) (*http.Client, error) {
+	client, err := codemode.EndpointHTTPClient(endpoint, 0)
+	if err != nil || endpoint.Credential == nil {
+		return client, err
+	}
+	if err := endpoint.Credential.Validate(); err != nil {
+		return nil, err
+	}
+	target, err := url.Parse(endpoint.URL)
+	if err != nil || target.Scheme != "https" || target.User != nil || endpoint.CABundle != "" {
+		return nil, errors.New("provider credentials require HTTPS with OpenShell proxy trust")
+	}
+
+	key := endpoint.Credential.TokenEnv
+	placeholder := os.Getenv(key)
+	if !isProviderPlaceholder(placeholder, key) {
+		return nil, errors.New("OpenShell provider placeholder is missing or invalid")
+	}
+	client.Transport = providerTransport{RoundTripper: client.Transport, placeholder: placeholder}
+	return client, nil
+}
+
+// OpenShell emits bare, revisioned and stable placeholders. The value must
+// name the configured environment key and be safe to use as an HTTP header.
+var providerPlaceholderRevision = regexp.MustCompile(`^(v[0-9]+|s[0-9a-f]{64})_$`)
+
+func isProviderPlaceholder(value, key string) bool {
+	suffix, ok := strings.CutPrefix(value, "openshell:resolve:env:")
+	if !ok || key == "" {
+		return false
+	}
+	revision, ok := strings.CutSuffix(suffix, key)
+	return ok && (revision == "" || providerPlaceholderRevision.MatchString(revision))
+}
+
+type providerTransport struct {
+	http.RoundTripper
+	placeholder string
+}
+
+func (t providerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	request := req.Clone(req.Context())
+	request.Header.Set("Authorization", "Bearer "+t.placeholder)
+	return t.RoundTripper.RoundTrip(request)
+}
+
+func (t providerTransport) CloseIdleConnections() {
+	if closer, ok := t.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 // dropSession removes the cached session for server, if it is still the given
 // one, and closes it. The next call to the server dials a new session.
-func (m *mcpToolCaller) dropSession(server string, session *mcp.ClientSession) {
+func (m *mcpToolCaller) dropSession(server string, session *backendSession) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sessions[server] == session {
 		delete(m.sessions, server)
 		// The SDK bounds the DELETE. Keep that wait out of the script's
 		// retry path, but include it in final cleanup.
-		m.closing.Go(func() { _ = session.Close() })
+		m.closing.Go(session.close)
 	}
 }
 
@@ -175,7 +275,7 @@ func (m *mcpToolCaller) dropSession(server string, session *mcp.ClientSession) {
 func (m *mcpToolCaller) closeAll() {
 	m.mu.Lock()
 	for _, session := range m.sessions {
-		m.closing.Go(func() { _ = session.Close() })
+		m.closing.Go(session.close)
 	}
 	clear(m.sessions)
 	m.mu.Unlock()
