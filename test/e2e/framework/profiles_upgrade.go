@@ -18,12 +18,3 @@ package framework
 
 // UpgradeModeLabel selects a complete upgrade scenario or one of its hooks.
 const UpgradeModeLabel = "upgrade-mode"
-
-func init() {
-	for _, mode := range []string{"upgrade", "pre-upgrade", "post-upgrade"} {
-		RegisterProfile(Profile{
-			Name:   mode,
-			Labels: map[string][]string{UpgradeModeLabel: {mode}},
-		})
-	}
-}

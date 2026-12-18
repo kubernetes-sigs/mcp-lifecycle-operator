@@ -26,41 +26,114 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
+	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
 	framework "github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 	"sigs.k8s.io/e2e-framework/klient/wait"
-	"sigs.k8s.io/e2e-framework/klient/wait/conditions"
 	"sigs.k8s.io/e2e-framework/pkg/envconf"
 )
 
 const createOwnershipAnnotation = "upgrade-test.mcp.x-k8s.io/create-token"
 
-func createMCPServer(ctx context.Context, cfg *envconf.Config, server *mcpv1beta1.MCPServer) error {
+const (
+	fixtureMetadataKey = "upgrade-test.mcp.x-k8s.io/fixture"
+	legacyIntent       = "legacy-intent"
+)
+
+func migrationFixture(name, namespace string, replicas int32) *mcpv1.MCPServer {
+	return &mcpv1.MCPServer{
+		Name: name, Namespace: namespace,
+		Labels: map[string]string{fixtureMetadataKey: name}, Annotations: map[string]string{fixtureMetadataKey: legacyIntent},
+		Spec: mcpv1.MCPServerSpec{
+			Source: mcpv1.Source{Type: mcpv1.SourceTypeContainerImage,
+				ContainerImage: &mcpv1.ContainerImageSource{Ref: framework.DefaultMCPServerImage, PullPolicy: corev1.PullIfNotPresent}},
+			Config: mcpv1.ServerConfig{Port: probeMCPPort, Path: "/mcp", Arguments: []string{"--port", "8080", "--read-only"},
+				Env: []corev1.EnvVar{{Name: "UPGRADE_MIGRATION_FIXTURE", Value: name}}},
+			Runtime:     mcpv1.RuntimeConfig{Replicas: &replicas},
+			ExtraLabels: map[string]string{fixtureMetadataKey: name}, ExtraAnnotations: map[string]string{fixtureMetadataKey: legacyIntent},
+		},
+	}
+}
+
+// Discover only versions actually serving namespaced MCPServers. Historical APIs
+// stay unstructured so removing their Go packages cannot break this upgrade test.
+func discoverBaseAPIs(ctx context.Context, config *rest.Config) (schema.GroupVersionKind, framework.UpgradePhase, error) {
+	dc, err := discovery.NewDiscoveryClientForConfig(config)
+	if err != nil {
+		return schema.GroupVersionKind{}, "", err
+	}
+	group := &metav1.APIGroup{}
+	if err := dc.RESTClient().Get().AbsPath("/apis/mcp.x-k8s.io").Do(ctx).Into(group); err != nil {
+		return schema.GroupVersionKind{}, "", fmt.Errorf("discover base MCP API group: %w", err)
+	}
+	var served []string
+	for _, gv := range group.Versions {
+		list, err := dc.ServerResourcesForGroupVersionWithContext(ctx, gv.GroupVersion)
+		if err != nil {
+			return schema.GroupVersionKind{}, "", fmt.Errorf("discover base resources %s: %w", gv.GroupVersion, err)
+		}
+		for _, resource := range list.APIResources {
+			if resource.Kind == "MCPServer" && resource.Namespaced && resource.Name != "" && !strings.Contains(resource.Name, "/") {
+				served = append(served, gv.Version)
+				break
+			}
+		}
+	}
+	if len(served) == 0 {
+		return schema.GroupVersionKind{}, "", fmt.Errorf("base serves no namespaced MCPServer API")
+	}
+	slices.SortFunc(served, version.CompareKubeAwareVersionStrings)
+	oldest := schema.GroupVersionKind{Group: "mcp.x-k8s.io", Version: served[0], Kind: "MCPServer"}
+	latest := framework.UpgradePhase("mcp.x-k8s.io/" + served[len(served)-1])
+	return oldest, latest, nil
+}
+
+func createMCPServer(ctx context.Context, cfg *envconf.Config, server *mcpv1.MCPServer, creation schema.GroupVersionKind, pre framework.UpgradePhase) (string, error) {
 	r := cfg.Client().Resources()
+	// Copy common JSON fixture fields, not the production conversion under test.
+	intent, err := json.Marshal(server)
+	if err != nil {
+		return "", err
+	}
+	request := &unstructured.Unstructured{}
+	if err := json.Unmarshal(intent, &request.Object); err != nil {
+		return "", err
+	}
+	request.SetGroupVersionKind(creation)
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
-		return fmt.Errorf("create MCPServer ownership token: %w", err)
+		return "", fmt.Errorf("create MCPServer ownership token: %w", err)
 	}
 	if server.Annotations == nil {
 		server.Annotations = map[string]string{}
 	}
 	server.Annotations[createOwnershipAnnotation] = hex.EncodeToString(token[:])
 	ownershipToken := server.Annotations[createOwnershipAnnotation]
+	request.SetAnnotations(server.Annotations)
 	var lastErr error
-	err := wait.For(func(ctx context.Context) (bool, error) {
-		lastErr = r.Create(ctx, server)
+	err = wait.For(func(ctx context.Context) (bool, error) {
+		// Keep the original intent independent of the CREATE response/defaulting.
+		lastErr = r.Create(ctx, request.DeepCopy())
 		if lastErr == nil {
 			return true, nil
 		}
 		if apierrors.IsAlreadyExists(lastErr) {
-			persisted := &mcpv1beta1.MCPServer{}
-			if err := r.Get(ctx, server.Name, server.Namespace, persisted); err != nil {
+			persisted, err := framework.ReadUpgradeMCPServer(ctx, r, server.Namespace, server.Name, pre)
+			if err != nil {
 				return false, fmt.Errorf("read MCPServer after AlreadyExists: %w", err)
 			}
 			if persisted.Annotations[createOwnershipAnnotation] != ownershipToken || !sameCreateIntent(server, persisted) {
@@ -75,12 +148,33 @@ func createMCPServer(ctx context.Context, cfg *envconf.Config, server *mcpv1beta
 		return false, lastErr
 	}, wait.WithContext(ctx), wait.WithTimeout(2*time.Minute), wait.WithInterval(time.Second))
 	if err != nil {
-		return fmt.Errorf("wait for MCPServer create: %w (last API error: %v)", err, lastErr)
+		return "", fmt.Errorf("wait for MCPServer create: %w (last API error: %v)", err, lastErr)
+	}
+	return creation.GroupVersion().String(), nil
+}
+
+func checkCreateReadback(ctx context.Context, r framework.ResourceGetter, want *mcpv1.MCPServer, pre framework.UpgradePhase) error {
+	got, err := framework.ReadUpgradeMCPServer(ctx, r, want.Namespace, want.Name, pre)
+	if err != nil {
+		return fmt.Errorf("read created MCPServer through %s: %w", pre, err)
+	}
+	if got.UID == "" || !sameCreateIntent(want, got) {
+		return fmt.Errorf("created MCPServer %s/%s lost original spec intent", want.Namespace, want.Name)
+	}
+	for key, value := range want.Labels {
+		if actual, ok := got.Labels[key]; !ok || actual != value {
+			return fmt.Errorf("created MCPServer lost label %q", key)
+		}
+	}
+	for key, value := range want.Annotations {
+		if actual, ok := got.Annotations[key]; !ok || actual != value {
+			return fmt.Errorf("created MCPServer lost annotation %q", key)
+		}
 	}
 	return nil
 }
 
-func sameCreateIntent(want, got *mcpv1beta1.MCPServer) bool {
+func sameCreateIntent(want, got *mcpv1.MCPServer) bool {
 	wantSpec, gotSpec := *want.DeepCopy(), *got.DeepCopy()
 	applyMCPServerDefaults(&wantSpec)
 	applyMCPServerDefaults(&gotSpec)
@@ -92,33 +186,35 @@ func sameCreateIntent(want, got *mcpv1beta1.MCPServer) bool {
 	return err == nil && bytes.Equal(wantJSON, gotJSON)
 }
 
-func applyMCPServerDefaults(server *mcpv1beta1.MCPServer) {
+func applyMCPServerDefaults(server *mcpv1.MCPServer) {
 	if server.Spec.Config.Path == "" {
 		server.Spec.Config.Path = "/mcp"
 	}
 	for i := range server.Spec.Config.Storage {
 		if server.Spec.Config.Storage[i].Permissions == "" {
-			server.Spec.Config.Storage[i].Permissions = mcpv1beta1.MountPermissionsReadOnly
+			server.Spec.Config.Storage[i].Permissions = mcpv1.MountPermissionsReadOnly
 		}
 	}
 }
 
-func waitForMCPServerReady(ctx context.Context, cfg *envconf.Config, namespace, name string) error {
-	server := &mcpv1beta1.MCPServer{Name: name, Namespace: namespace}
-	return wait.For(conditions.New(cfg.Client().Resources(namespace)).ResourceMatch(server, func(obj k8s.Object) bool {
-		current := obj.(*mcpv1beta1.MCPServer)
-		verified := framework.GetMCPServerCondition(current, "Verified")
-		return framework.MCPServerReadyAtGeneration(current) && verified != nil && verified.Status == metav1.ConditionTrue
-	}), wait.WithContext(ctx), wait.WithTimeout(5*time.Minute), wait.WithInterval(time.Second))
+func waitForMCPServerReady(ctx context.Context, cfg *envconf.Config, namespace, name string, pre framework.UpgradePhase) error {
+	return wait.For(func(ctx context.Context) (bool, error) {
+		current, err := framework.ReadUpgradeMCPServer(ctx, cfg.Client().Resources(namespace), namespace, name, pre)
+		if err != nil {
+			return false, err
+		}
+		verified := meta.FindStatusCondition(current.Status.Conditions, "Verified")
+		return framework.MCPServerReadyAtGeneration(current) && verified != nil && verified.Status == metav1.ConditionTrue, nil
+	}, wait.WithContext(ctx), wait.WithTimeout(5*time.Minute), wait.WithInterval(time.Second))
 }
-func scaleAndWait(ctx context.Context, r *resources.Resources, ids framework.UpgradeResources, replicas int32, probe *mcpProbe, service string) error {
-	previousGeneration, err := requestReplicaTransition(ctx, r, ids, replicas, &ids)
+func scaleAndWait(ctx context.Context, r *resources.Resources, ids framework.UpgradeResources, replicas int32, probe *mcpProbe, service string, phase framework.UpgradePhase) error {
+	previousGeneration, err := requestReplicaTransition(ctx, r, ids, replicas, phase, &ids)
 	if err != nil {
 		return err
 	}
 	var lastErr error
 	if err := wait.For(func(ctx context.Context) (bool, error) {
-		lastErr = framework.CheckMutableReplicaState(ctx, r, ids, previousGeneration, replicas)
+		lastErr = framework.CheckMutableReplicaState(ctx, r, ids, previousGeneration, replicas, phase)
 		return lastErr == nil, nil
 	}, wait.WithContext(ctx), wait.WithTimeout(5*time.Minute), wait.WithInterval(time.Second)); err != nil {
 		return fmt.Errorf("wait for MCPServer and Deployment at %d replicas: %w (last check: %v)", replicas, err, lastErr)
@@ -134,7 +230,7 @@ type replicaClient interface {
 	Update(context.Context, k8s.Object, ...resources.UpdateOption) error
 }
 
-func requestReplicaTransition(ctx context.Context, r replicaClient, ids framework.UpgradeResources, replicas int32, baseline ...*framework.UpgradeResources) (int64, error) {
+func requestReplicaTransition(ctx context.Context, r replicaClient, ids framework.UpgradeResources, replicas int32, phase framework.UpgradePhase, baseline ...*framework.UpgradeResources) (int64, error) {
 	var expected *framework.UpgradeResources
 	if len(baseline) > 0 {
 		expected = baseline[0]
@@ -143,8 +239,8 @@ func requestReplicaTransition(ctx context.Context, r replicaClient, ids framewor
 	transitionStarted := false
 	var lastErr error
 	err := wait.For(func(ctx context.Context) (bool, error) {
-		server := &mcpv1beta1.MCPServer{}
-		lastErr = r.Get(ctx, ids.Name, ids.Namespace, server)
+		server, readErr := framework.ReadUpgradeMCPServer(ctx, r, ids.Namespace, ids.Name, phase)
+		lastErr = readErr
 		if lastErr != nil {
 			if retryableAPIWrite(lastErr) {
 				return false, nil
@@ -175,7 +271,21 @@ func requestReplicaTransition(ctx context.Context, r replicaClient, ids framewor
 			return true, nil
 		}
 		server.Spec.Runtime.Replicas = &replicas
-		lastErr = r.Update(ctx, server)
+		if phase != framework.PostUpgrade {
+			// PUT the base API explicitly. The v1 representation above is only common fixture data.
+			base := &unstructured.Unstructured{}
+			data, err := json.Marshal(server)
+			if err != nil {
+				return false, err
+			}
+			if err := json.Unmarshal(data, &base.Object); err != nil {
+				return false, err
+			}
+			base.SetGroupVersionKind(schema.FromAPIVersionAndKind(string(phase), "MCPServer"))
+			lastErr = r.Update(ctx, base)
+		} else {
+			lastErr = r.Update(ctx, server)
+		}
 		if lastErr == nil {
 			return true, nil
 		}

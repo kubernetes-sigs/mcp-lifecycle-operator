@@ -21,19 +21,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	mcpcontroller "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller"
 )
 
@@ -61,8 +68,10 @@ type UpgradeResources struct {
 	Namespace          string
 	Name               string
 	Generation         int64
-	Spec               mcpv1beta1.MCPServerSpec
+	Spec               mcpv1.MCPServerSpec
 	MCPServerUID       string
+	Labels             map[string]string
+	Annotations        map[string]string
 	DeploymentUID      string
 	DeploymentReplicas int32
 	DeploymentTemplate corev1.PodTemplateSpec
@@ -71,16 +80,54 @@ type UpgradeResources struct {
 	NetworkPolicyUID   string
 }
 
-// CaptureUpgradeResources records the MCPServer and its operator-managed backing resources.
-func CaptureUpgradeResources(ctx context.Context, r UpgradeReader, namespace, name string) (UpgradeResources, error) {
+// UpgradePhase carries the discovered base API, or selects typed v1 after cutover.
+type UpgradePhase string
+
+const PostUpgrade UpgradePhase = ""
+
+// ReadUpgradeMCPServer reads historical APIs without importing their Go packages.
+// Common fixture JSON is decoded into v1 data, never production conversion code.
+func ReadUpgradeMCPServer(ctx context.Context, r ResourceGetter, namespace, name string, phase UpgradePhase) (*mcpv1.MCPServer, error) {
+	server := &mcpv1.MCPServer{}
+	if phase != PostUpgrade {
+		gv, err := schema.ParseGroupVersion(string(phase))
+		if err != nil || gv.Group != "mcp.x-k8s.io" || len(validation.IsDNS1035Label(gv.Version)) != 0 {
+			return nil, fmt.Errorf("invalid base MCPServer API %q", phase)
+		}
+		base := &unstructured.Unstructured{}
+		base.SetGroupVersionKind(schema.FromAPIVersionAndKind(string(phase), "MCPServer"))
+		if err := r.Get(ctx, name, namespace, base); err != nil {
+			return nil, err
+		}
+		// The fixture uses common JSON fields. Never use production conversion
+		// to manufacture expected migration data.
+		data, err := json.Marshal(base)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, server); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := r.Get(ctx, name, namespace, server); err != nil {
+			return nil, err
+		}
+	}
+	return server, nil
+}
+
+// CaptureUpgradeResources records the pre-upgrade MCPServer and its backing resources.
+func CaptureUpgradeResources(ctx context.Context, r UpgradeReader, namespace, name string, phase UpgradePhase) (UpgradeResources, error) {
 	ids := UpgradeResources{Namespace: namespace, Name: name}
-	server := &mcpv1beta1.MCPServer{}
-	if err := r.Get(ctx, name, namespace, server); err != nil {
+	server, err := ReadUpgradeMCPServer(ctx, r, namespace, name, phase)
+	if err != nil {
 		return ids, fmt.Errorf("get MCPServer: %w", err)
 	}
 	ids.Generation = server.Generation
 	ids.Spec = server.DeepCopy().Spec
 	ids.MCPServerUID = string(server.UID)
+	ids.Labels = server.DeepCopy().Labels
+	ids.Annotations = server.DeepCopy().Annotations
 	dep := &appsv1.Deployment{}
 	if err := r.Get(ctx, name, namespace, dep); err != nil {
 		return ids, fmt.Errorf("get backing Deployment: %w", err)
@@ -120,10 +167,11 @@ func CaptureUpgradeResources(ctx context.Context, r UpgradeReader, namespace, na
 	return ids, nil
 }
 
-// CheckUpgradeSample records failures without stopping a continual sampling window.
+// CheckUpgradeSample checks the post-upgrade v1 CR and backing resources,
+// collecting failures without skipping the MCP probe.
 func CheckUpgradeSample(ctx context.Context, r UpgradeReader, ids UpgradeResources, probe func(context.Context) error) error {
 	var errs []error
-	server := &mcpv1beta1.MCPServer{}
+	server := &mcpv1.MCPServer{}
 	if err := r.Get(ctx, ids.Name, ids.Namespace, server); err != nil {
 		errs = append(errs, fmt.Errorf("get MCPServer: %w", err))
 	} else {
@@ -137,12 +185,20 @@ func CheckUpgradeSample(ctx context.Context, r UpgradeReader, ids UpgradeResourc
 			errs = append(errs, fmt.Errorf("MCPServer observed generation regressed below baseline %d: got %d", ids.Generation, server.Status.ObservedGeneration))
 		}
 		for _, kind := range []string{mcpcontroller.ConditionTypeAvailable, mcpcontroller.ConditionTypeAccepted} {
-			condition := GetMCPServerCondition(server, kind)
+			condition := meta.FindStatusCondition(server.Status.Conditions, kind)
 			if condition == nil || condition.Status != metav1.ConditionTrue {
 				errs = append(errs, fmt.Errorf("MCPServer condition %s is missing or not True", kind))
 			}
 		}
 	}
+	errs = append(errs, CheckUpgradeBackingSample(ctx, r, ids, probe))
+	return errors.Join(errs...)
+}
+
+// CheckUpgradeBackingSample checks workload identity and availability throughout
+// cutover without depending on an MCPServer API that is not served in both phases.
+func CheckUpgradeBackingSample(ctx context.Context, r UpgradeReader, ids UpgradeResources, probe func(context.Context) error) error {
+	var errs []error
 	for _, resource := range []struct {
 		kind string
 		uid  string
@@ -215,9 +271,9 @@ func checkStablePods(ctx context.Context, r UpgradeReader, dep *appsv1.Deploymen
 }
 
 // CheckMutableReplicaState requires a fresh MCPServer generation and a fully ready Deployment.
-func CheckMutableReplicaState(ctx context.Context, r ResourceGetter, ids UpgradeResources, previousGeneration int64, desired int32) error {
-	server := &mcpv1beta1.MCPServer{}
-	if err := r.Get(ctx, ids.Name, ids.Namespace, server); err != nil {
+func CheckMutableReplicaState(ctx context.Context, r ResourceGetter, ids UpgradeResources, previousGeneration int64, desired int32, phase UpgradePhase) error {
+	server, err := ReadUpgradeMCPServer(ctx, r, ids.Namespace, ids.Name, phase)
+	if err != nil {
 		return fmt.Errorf("get mutable MCPServer: %w", err)
 	}
 	if string(server.UID) != ids.MCPServerUID {
@@ -259,12 +315,12 @@ func CheckMutableReplicaState(ctx context.Context, r ResourceGetter, ids Upgrade
 }
 
 // MCPServerReadyAtGeneration rejects stale status left behind by the previous controller.
-func MCPServerReadyAtGeneration(server *mcpv1beta1.MCPServer) bool {
+func MCPServerReadyAtGeneration(server *mcpv1.MCPServer) bool {
 	if server.Status.ObservedGeneration < server.Generation {
 		return false
 	}
 	for _, kind := range []string{mcpcontroller.ConditionTypeAvailable, mcpcontroller.ConditionTypeAccepted} {
-		condition := GetMCPServerCondition(server, kind)
+		condition := meta.FindStatusCondition(server.Status.Conditions, kind)
 		if condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration < server.Generation {
 			return false
 		}
@@ -272,14 +328,87 @@ func MCPServerReadyAtGeneration(server *mcpv1beta1.MCPServer) bool {
 	return true
 }
 
-// CheckUpgradeV1Read verifies that the promoted v1 API reads the same object UID.
-func CheckUpgradeV1Read(ctx context.Context, r ResourceGetter, namespace, name, uid string) error {
+// CheckUpgradeV1Read checks legacy-supported desired data before any post-upgrade write.
+// Use the native typed v1 client without invoking a Go API conversion.
+func CheckUpgradeV1Read(ctx context.Context, r ResourceGetter, ids UpgradeResources) error {
 	server := &mcpv1.MCPServer{}
-	if err := r.Get(ctx, name, namespace, server); err != nil {
+	var lastRefusal error
+	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
+		err := r.Get(ctx, ids.Name, ids.Namespace, server)
+		if err == nil {
+			return true, nil
+		}
+		// API Status serialization loses net.OpError. Match only the observed
+		// conversion transport refusal during Service cutover, not conversion failures.
+		var status apierrors.APIStatus
+		if errors.As(err, &status) {
+			s := status.Status()
+			if s.Code == 500 && s.Reason == metav1.StatusReasonUnknown &&
+				strings.HasPrefix(s.Message, "conversion webhook for ") &&
+				strings.Contains(s.Message, ` failed: Post "https://`) &&
+				strings.Contains(s.Message, `/convert?`) && strings.Contains(s.Message, ": dial tcp ") &&
+				strings.HasSuffix(s.Message, ": connect: connection refused") {
+				lastRefusal = err
+				return false, nil
+			}
+		}
+		return false, err
+	})
+	if err != nil {
+		if wait.Interrupted(err) {
+			err = errors.Join(err, lastRefusal)
+		}
 		return fmt.Errorf("read upgraded MCPServer through v1: %w", err)
 	}
-	if string(server.UID) != uid {
-		return fmt.Errorf("v1 MCPServer UID changed: got %q, want %q", server.UID, uid)
+	if string(server.GetUID()) != ids.MCPServerUID || server.GetName() != ids.Name || server.GetNamespace() != ids.Namespace || server.GetGeneration() != ids.Generation {
+		return fmt.Errorf("v1 MCPServer identity/generation changed for %s/%s", ids.Namespace, ids.Name)
+	}
+	for key, value := range ids.Labels {
+		if got, ok := server.GetLabels()[key]; !ok || got != value {
+			return fmt.Errorf("v1 MCPServer label %q changed", key)
+		}
+	}
+	for key, value := range ids.Annotations {
+		if got, ok := server.GetAnnotations()[key]; !ok || got != value {
+			return fmt.Errorf("v1 MCPServer annotation %q changed", key)
+		}
+	}
+	// These paths have the same documented meaning in alpha, beta and v1.
+	// Compare against the saved, intent-checked baseline, not a v1-to-beta round trip.
+	data, err := json.Marshal(ids.Spec)
+	if err != nil {
+		return fmt.Errorf("encode migration baseline spec: %w", err)
+	}
+	var spec map[string]any
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return err
+	}
+	// Normalize JSON numbers on both sides, independent of the client's decoder.
+	data, err = json.Marshal(server.Spec)
+	if err != nil {
+		return fmt.Errorf("encode v1 spec: %w", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		return err
+	}
+	const (
+		sourceField = "source"
+		configField = "config"
+	)
+	for _, path := range [][]string{
+		{sourceField, "type"}, {sourceField, "containerImage", "ref"}, {sourceField, "containerImage", "pullPolicy"},
+		{configField, "arguments"}, {configField, "port"}, {configField, "path"}, {configField, "env"},
+		{"runtime", "replicas"}, {"extraLabels"}, {"extraAnnotations"},
+	} {
+		want, _, err := unstructured.NestedFieldNoCopy(spec, path...)
+		if err != nil {
+			return err
+		}
+		value, _, err := unstructured.NestedFieldNoCopy(got, path...)
+		if err != nil || !reflect.DeepEqual(value, want) {
+			return fmt.Errorf("v1 MCPServer spec.%s changed: got %v, want %v (read: %v)", strings.Join(path, "."), value, want, err)
+		}
 	}
 	return nil
 }

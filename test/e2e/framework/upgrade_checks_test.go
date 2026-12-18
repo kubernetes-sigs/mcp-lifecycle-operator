@@ -18,27 +18,31 @@ package framework
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/e2e-framework/klient/k8s"
 	"sigs.k8s.io/e2e-framework/klient/k8s/resources"
 
 	mcpv1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1"
-	mcpv1beta1 "github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1beta1"
 	mcpcontroller "github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/controller"
 )
 
 type sampleClient struct {
-	server      mcpv1beta1.MCPServer
-	v1          mcpv1.MCPServer
+	server      mcpv1.MCPServer
+	v1          unstructured.Unstructured
 	dep         appsv1.Deployment
 	svc         corev1.Service
 	netpol      networkingv1.NetworkPolicy
@@ -47,6 +51,7 @@ type sampleClient struct {
 	gets        int
 	pods        corev1.PodList
 	listOptions []metav1.ListOptions
+	mcpAPIs     []schema.GroupVersion
 }
 
 func (c *sampleClient) Get(_ context.Context, name, namespace string, obj k8s.Object) error {
@@ -55,10 +60,21 @@ func (c *sampleClient) Get(_ context.Context, name, namespace string, obj k8s.Ob
 		return c.err
 	}
 	switch out := obj.(type) {
-	case *mcpv1beta1.MCPServer:
-		*out = *c.server.DeepCopy()
 	case *mcpv1.MCPServer:
-		*out = *c.v1.DeepCopy()
+		c.mcpAPIs = append(c.mcpAPIs, mcpv1.SchemeGroupVersion)
+		*out = *c.server.DeepCopy()
+	case *unstructured.Unstructured:
+		gv := out.GroupVersionKind().GroupVersion()
+		c.mcpAPIs = append(c.mcpAPIs, gv)
+		if gv.Version == "v1" {
+			*out = *c.v1.DeepCopy()
+			return nil
+		}
+		data, err := json.Marshal(c.server)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, &out.Object)
 	case *appsv1.Deployment:
 		*out = *c.dep.DeepCopy()
 	case *corev1.Service:
@@ -69,6 +85,22 @@ func (c *sampleClient) Get(_ context.Context, name, namespace string, obj k8s.Ob
 		return errors.New("unexpected object")
 	}
 	return nil
+}
+
+// Feed literal migration wire fixtures to the typed v1 checker.
+type migrationSampleReader struct{ *sampleClient }
+
+func (c migrationSampleReader) Get(ctx context.Context, name, namespace string, obj k8s.Object) error {
+	wire := &unstructured.Unstructured{}
+	wire.SetGroupVersionKind(schema.FromAPIVersionAndKind("mcp.x-k8s.io/v1", "MCPServer"))
+	if err := c.sampleClient.Get(ctx, name, namespace, wire); err != nil {
+		return err
+	}
+	data, err := json.Marshal(wire)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, obj.(*mcpv1.MCPServer))
 }
 
 func (c *sampleClient) List(_ context.Context, obj k8s.ObjectList, options ...resources.ListOption) error {
@@ -104,14 +136,45 @@ func assertPodListSelectors(t *testing.T, options metav1.ListOptions) {
 	}
 }
 
+func TestReadUpgradeMCPServerUsesExplicitPhase(t *testing.T) {
+	for _, tc := range []struct {
+		phase UpgradePhase
+		api   schema.GroupVersion
+	}{{UpgradePhase("mcp.x-k8s.io/v2beta10"), schema.GroupVersion{Group: "mcp.x-k8s.io", Version: "v2beta10"}}, {PostUpgrade, mcpv1.SchemeGroupVersion}} {
+		t.Run(tc.api.Version, func(t *testing.T) {
+			client := &sampleClient{server: mcpv1.MCPServer{
+				Name: "server", Namespace: "ns", UID: "server-uid", Generation: 4,
+				Spec:   mcpv1.MCPServerSpec{Runtime: mcpv1.RuntimeConfig{Replicas: new(int32(2))}},
+				Status: mcpv1.MCPServerStatus{ObservedGeneration: 4},
+			}}
+			got, err := ReadUpgradeMCPServer(t.Context(), client, "ns", "server", tc.phase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(client.mcpAPIs) != 1 || client.mcpAPIs[0] != tc.api || got.UID != "server-uid" || got.Generation != 4 ||
+				got.Spec.Runtime.Replicas == nil || *got.Spec.Runtime.Replicas != 2 || got.Status.ObservedGeneration != 4 {
+				t.Fatalf("phase API or common fields lost: APIs=%v got=%+v", client.mcpAPIs, got)
+			}
+			client.err = errors.New("phase API unavailable")
+			if _, err := ReadUpgradeMCPServer(t.Context(), client, "ns", "server", tc.phase); !errors.Is(err, client.err) {
+				t.Fatalf("phase API failure hidden: %v", err)
+			}
+		})
+	}
+	client := &sampleClient{}
+	if _, err := ReadUpgradeMCPServer(t.Context(), client, "ns", "server", UpgradePhase("invalid")); err == nil || client.gets != 0 {
+		t.Fatalf("unknown phase must fail without an API request: gets=%d err=%v", client.gets, err)
+	}
+}
+
 func TestCheckUpgradeSampleContinuesByReturningErrors(t *testing.T) {
 	client := &sampleClient{
-		server: mcpv1beta1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid"}, Status: mcpv1beta1.MCPServerStatus{Conditions: []metav1.Condition{
+		server: mcpv1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid"}, Status: mcpv1.MCPServerStatus{Conditions: []metav1.Condition{
 			{Type: mcpcontroller.ConditionTypeAvailable, Status: metav1.ConditionTrue},
 			{Type: mcpcontroller.ConditionTypeAccepted, Status: metav1.ConditionTrue},
 			{Type: "Verified", Status: metav1.ConditionTrue},
 		}}},
-		v1:  mcpv1.MCPServer{ObjectMeta: metav1.ObjectMeta{UID: "server-uid"}},
+		v1:  unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "server", "namespace": "ns", "uid": "server-uid"}}},
 		dep: appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", UID: "dep-uid"}, Spec: appsv1.DeploymentSpec{Replicas: new(int32(1)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "server"}}}},
 		pods: corev1.PodList{Items: []corev1.Pod{
 			//nolint:modernize // Keep keyed fields for external Kubernetes API structs.
@@ -122,7 +185,7 @@ func TestCheckUpgradeSampleContinuesByReturningErrors(t *testing.T) {
 		svc:    corev1.Service{ObjectMeta: metav1.ObjectMeta{UID: "svc-uid"}},
 		netpol: networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{UID: "netpol-uid"}},
 	}
-	captured, err := CaptureUpgradeResources(context.Background(), client, "ns", "server")
+	captured, err := CaptureUpgradeResources(context.Background(), client, "ns", "server", PostUpgrade)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,22 +238,22 @@ func TestCheckUpgradeSampleContinuesByReturningErrors(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("availability probe retried an outage: calls=%d", calls)
 	}
-	if err := CheckUpgradeV1Read(context.Background(), client, "ns", "server", "server-uid"); err != nil {
+	if err := CheckUpgradeV1Read(context.Background(), migrationSampleReader{client}, ids); err != nil {
 		t.Fatalf("same object not readable through v1: %v", err)
 	}
-	client.v1.UID = "replacement"
-	if err := CheckUpgradeV1Read(context.Background(), client, "ns", "server", "server-uid"); err == nil {
+	client.v1.SetUID("replacement")
+	if err := CheckUpgradeV1Read(context.Background(), migrationSampleReader{client}, ids); err == nil {
 		t.Fatal("replacement v1 resource was accepted")
 	}
 	client.err = errors.New("API temporarily unavailable")
 	for failAt := 1; failAt <= 4; failAt++ {
 		client.gets, client.failAt = 0, failAt
-		if _, err := CaptureUpgradeResources(context.Background(), client, "ns", "server"); !errors.Is(err, client.err) {
+		if _, err := CaptureUpgradeResources(context.Background(), client, "ns", "server", PostUpgrade); !errors.Is(err, client.err) {
 			t.Fatalf("baseline capture ignored resource lookup %d failure: %v", failAt, err)
 		}
 	}
 	client.failAt = 0
-	if err := CheckUpgradeV1Read(context.Background(), client, "ns", "server", "server-uid"); !errors.Is(err, client.err) {
+	if err := CheckUpgradeV1Read(context.Background(), migrationSampleReader{client}, ids); !errors.Is(err, client.err) {
 		t.Fatalf("v1 API error not returned: %v", err)
 	}
 	if err := CheckUpgradeSample(context.Background(), client, ids, nil); err == nil {
@@ -198,10 +261,136 @@ func TestCheckUpgradeSampleContinuesByReturningErrors(t *testing.T) {
 	}
 }
 
+func TestCheckUpgradeV1ReadPreservesLegacyIntent(t *testing.T) {
+	base := NewMCPServer("server", "ns", WithPath("/mcp"), WithReplicas(2),
+		WithExtraLabels(map[string]string{"fixture": "legacy"}), WithExtraAnnotations(map[string]string{"fixture": "intent"}))
+	data, err := json.Marshal(base.Spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := &mcpv1.MCPServer{}
+	if err := json.Unmarshal(data, &baseline.Spec); err != nil {
+		t.Fatal(err)
+	}
+	baseline.Spec.Source.ContainerImage.Ref = "example.test/server:v1"
+	baseline.Spec.Source.ContainerImage.PullPolicy = corev1.PullIfNotPresent
+	baseline.Spec.Config.Env = []corev1.EnvVar{{Name: "FIXTURE", Value: "legacy"}}
+	ids := UpgradeResources{Name: "server", Namespace: "ns", MCPServerUID: "server-uid", Generation: 2,
+		Spec: baseline.Spec, Labels: map[string]string{"fixture": "legacy", "empty-label": ""}, Annotations: map[string]string{"create-token": "own-token", "empty-annotation": ""}}
+	// A literal v1 wire fixture, not a conversion of the beta baseline.
+	const wire = `{"apiVersion":"mcp.x-k8s.io/v1","kind":"MCPServer","metadata":{"name":"server","namespace":"ns","uid":"server-uid","generation":2,"labels":{"fixture":"legacy","empty-label":"","additional":"allowed"},"annotations":{"create-token":"own-token","empty-annotation":"","additional":"allowed"}},"spec":{"source":{"type":"ContainerImage","containerImage":{"ref":"example.test/server:v1","pullPolicy":"IfNotPresent"}},"config":{"port":8080,"path":"/mcp","arguments":["--port","8080","--read-only"],"env":[{"name":"FIXTURE","value":"legacy"}]},"runtime":{"replicas":2},"extraLabels":{"fixture":"legacy"},"extraAnnotations":{"fixture":"intent"}},"status":{"conditions":[{"type":"Available","status":"True"}]}}`
+	client := &sampleClient{}
+	if err := json.Unmarshal([]byte(wire), &client.v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckUpgradeV1Read(t.Context(), migrationSampleReader{client}, ids); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		path  []string
+		value any
+	}{
+		{"name", []string{"metadata", "name"}, "other"},
+		{"namespace", []string{"metadata", "namespace"}, "other"},
+		{"generation", []string{"metadata", "generation"}, int64(3)},
+		{"labels", []string{"metadata", "labels"}, map[string]any{"fixture": "changed", "empty-label": ""}},
+		{"annotations", []string{"metadata", "annotations"}, map[string]any{"create-token": "changed", "empty-annotation": ""}},
+		{"missing-empty-label", []string{"metadata", "labels"}, map[string]any{"fixture": "legacy"}},
+		{"missing-empty-annotation", []string{"metadata", "annotations"}, map[string]any{"create-token": "own-token"}},
+	} {
+		t.Run("changed-"+tc.name, func(t *testing.T) {
+			changed := &sampleClient{v1: *client.v1.DeepCopy()}
+			if err := unstructured.SetNestedField(changed.v1.Object, tc.value, tc.path...); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckUpgradeV1Read(t.Context(), migrationSampleReader{changed}, ids); err == nil || changed.gets != 1 {
+				t.Fatalf("changed metadata accepted or retried: gets=%d, err=%v", changed.gets, err)
+			}
+		})
+	}
+	for _, path := range [][]string{
+		{"metadata", "uid"}, {"metadata", "name"}, {"metadata", "namespace"}, {"metadata", "generation"},
+		{"metadata", "labels"}, {"metadata", "annotations"},
+		{"spec", "source", "type"}, {"spec", "source", "containerImage", "ref"}, {"spec", "source", "containerImage", "pullPolicy"},
+		{"spec", "config", "port"}, {"spec", "config", "path"}, {"spec", "config", "arguments"}, {"spec", "config", "env"},
+		{"spec", "runtime", "replicas"}, {"spec", "extraLabels"}, {"spec", "extraAnnotations"},
+	} {
+		t.Run(strings.Join(path, "."), func(t *testing.T) {
+			broken := &sampleClient{v1: *client.v1.DeepCopy()}
+			unstructured.RemoveNestedField(broken.v1.Object, path...)
+			if err := CheckUpgradeV1Read(t.Context(), migrationSampleReader{broken}, ids); err == nil || broken.gets != 1 {
+				t.Fatalf("lost migration data accepted or retried: gets=%d, err=%v", broken.gets, err)
+			}
+		})
+	}
+	unstructured.RemoveNestedField(client.v1.Object, "status")
+	if err := CheckUpgradeV1Read(t.Context(), migrationSampleReader{client}, ids); err != nil {
+		t.Fatalf("volatile status must not be compared: %v", err)
+	}
+}
+
+const conversionRefusal = `conversion webhook for mcp.x-k8s.io/v1beta1, Kind=MCPServer failed: Post "https://mcp-lifecycle-operator-webhook-service.mcp-lifecycle-operator-system.svc:443/convert?timeout=30s": dial tcp 10.96.161.241:443: connect: connection refused`
+
+func TestCheckUpgradeV1ReadRetriesOnlyConversionRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantGET int
+	}{
+		{"cutover refusal", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: conversionRefusal}}, 2},
+		{"unsupported kind", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: `conversion webhook for mcp.x-k8s.io/v1beta1, Kind=MCPServer failed: no kind MCPServer is registered for version mcp.x-k8s.io/v1`}}, 1},
+		{"other internal error", apierrors.NewInternalError(errors.New("conversion failed")), 1},
+		{"untyped refusal", errors.New(conversionRefusal), 1},
+		{"wrong status reason", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonInternalError, Message: conversionRefusal}}, 1},
+		{"wrong status code", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 400, Reason: metav1.StatusReasonUnknown, Message: conversionRefusal}}, 1},
+		{"unrelated refusal", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: "other service: connect: connection refused"}}, 1},
+		{"wrong URL scheme", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: strings.Replace(conversionRefusal, `Post "https://`, `Post "http://`, 1)}}, 1},
+		{"wrong URL path", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: strings.Replace(conversionRefusal, `/convert?`, `/other?`, 1)}}, 1},
+		{"not POST", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: strings.Replace(conversionRefusal, `Post "https://`, `Get "https://`, 1)}}, 1},
+		{"different connection error", &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: strings.Replace(conversionRefusal, "connect: connection refused", "connect: network is unreachable", 1)}}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &sampleClient{err: tc.err, failAt: 1, v1: unstructured.Unstructured{Object: map[string]any{}}}
+			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			defer cancel()
+			err := CheckUpgradeV1Read(ctx, migrationSampleReader{client}, UpgradeResources{})
+			if client.gets != tc.wantGET || (tc.wantGET == 2 && err != nil) || (tc.wantGET == 1 && !errors.Is(err, tc.err)) {
+				t.Fatalf("gets=%d, err=%v; want gets=%d and original error unless retried", client.gets, err, tc.wantGET)
+			}
+		})
+	}
+}
+
+func TestCheckUpgradeV1ReadRefusalBoundedByContext(t *testing.T) {
+	for _, cancelEarly := range []bool{false, true} {
+		t.Run(map[bool]string{false: "deadline", true: "cancellation"}[cancelEarly], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+			defer cancel()
+			wantContextErr := context.DeadlineExceeded
+			if cancelEarly {
+				timer := time.AfterFunc(150*time.Millisecond, cancel)
+				defer timer.Stop()
+				wantContextErr = context.Canceled
+			}
+			cause := &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: conversionRefusal}}
+			client := &sampleClient{err: cause}
+			start := time.Now()
+			err := CheckUpgradeV1Read(ctx, migrationSampleReader{client}, UpgradeResources{})
+			if !errors.Is(err, wantContextErr) || !errors.Is(err, cause) || !strings.Contains(err.Error(), conversionRefusal) {
+				t.Fatalf("context and last API cause must survive: %v", err)
+			}
+			if client.gets < 1 || time.Since(start) > time.Second {
+				t.Fatalf("unbounded or skipped GET: gets=%d elapsed=%s", client.gets, time.Since(start))
+			}
+		})
+	}
+}
+
 func TestCheckMutableReplicaStateRequiresFreshGenerationAndReadyDeployment(t *testing.T) {
 	replicas := int32(3)
 	client := &sampleClient{
-		server: mcpv1beta1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid", Generation: 2}, Spec: mcpv1beta1.MCPServerSpec{Runtime: mcpv1beta1.RuntimeConfig{Replicas: &replicas}}, Status: mcpv1beta1.MCPServerStatus{ObservedGeneration: 2, Conditions: []metav1.Condition{
+		server: mcpv1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "server-uid", Generation: 2}, Spec: mcpv1.MCPServerSpec{Runtime: mcpv1.RuntimeConfig{Replicas: &replicas}}, Status: mcpv1.MCPServerStatus{ObservedGeneration: 2, Conditions: []metav1.Condition{
 			{Type: mcpcontroller.ConditionTypeAvailable, Status: metav1.ConditionTrue, ObservedGeneration: 2},
 			{Type: mcpcontroller.ConditionTypeAccepted, Status: metav1.ConditionTrue, ObservedGeneration: 2},
 		}}},
@@ -210,22 +399,22 @@ func TestCheckMutableReplicaStateRequiresFreshGenerationAndReadyDeployment(t *te
 		netpol: networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{UID: "netpol-uid"}},
 	}
 	ids := UpgradeResources{Namespace: "ns", Name: "server", MCPServerUID: "server-uid", DeploymentUID: "dep-uid", ServiceUID: "svc-uid", NetworkPolicyUID: "netpol-uid"}
-	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3); err != nil {
+	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3, PostUpgrade); err != nil {
 		t.Fatal(err)
 	}
 	client.server.Status.ObservedGeneration = 1
-	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3); err == nil {
+	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3, PostUpgrade); err == nil {
 		t.Fatal("stale MCPServer generation was accepted")
 	}
 	client.server.Status.ObservedGeneration = 2
 	client.dep.Status.ReadyReplicas = 2
-	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3); err == nil {
+	if err := CheckMutableReplicaState(context.Background(), client, ids, 1, 3, PostUpgrade); err == nil {
 		t.Fatal("Deployment below desired ready replicas was accepted")
 	}
 }
 
 func TestMCPServerReadyAtGeneration(t *testing.T) {
-	server := &mcpv1beta1.MCPServer{Generation: 3, Status: mcpv1beta1.MCPServerStatus{
+	server := &mcpv1.MCPServer{Generation: 3, Status: mcpv1.MCPServerStatus{
 		ObservedGeneration: 3,
 		Conditions: []metav1.Condition{
 			{Type: mcpcontroller.ConditionTypeAvailable, Status: metav1.ConditionTrue, ObservedGeneration: 3},
@@ -273,7 +462,7 @@ data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"server","version":
 
 func TestCheckUpgradeSampleRejectsLostConditionAndChangedUID(t *testing.T) {
 	client := &sampleClient{
-		server: mcpv1beta1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "replacement"}, Status: mcpv1beta1.MCPServerStatus{Conditions: []metav1.Condition{{Type: mcpcontroller.ConditionTypeAccepted, Status: metav1.ConditionTrue}}}},
+		server: mcpv1.MCPServer{ObjectMeta: metav1.ObjectMeta{Name: "server", Namespace: "ns", UID: "replacement"}, Status: mcpv1.MCPServerStatus{Conditions: []metav1.Condition{{Type: mcpcontroller.ConditionTypeAccepted, Status: metav1.ConditionTrue}}}},
 		dep:    appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{UID: "dep-uid"}},
 		svc:    corev1.Service{ObjectMeta: metav1.ObjectMeta{UID: "svc-uid"}},
 		netpol: networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{UID: "replacement"}},
