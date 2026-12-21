@@ -103,7 +103,12 @@ func (*dispatcherTestGateway) GetCurrentUser(context.Context, *pb.GetCurrentUser
 	return &pb.GetCurrentUserResponse{Subject: "dispatcher"}, nil
 }
 
-func TestBuildDispatcher(t *testing.T) {
+func (*dispatcherTestGateway) ListSandboxes(context.Context, *pb.ListSandboxesRequest) (*pb.ListSandboxesResponse, error) {
+	return &pb.ListSandboxesResponse{}, nil
+}
+
+func configureTestGateway(t *testing.T) {
+	t.Helper()
 	grpcServer := grpc.NewServer()
 	t.Cleanup(grpcServer.Stop)
 	pb.RegisterOpenShellServer(grpcServer, &dispatcherTestGateway{})
@@ -130,6 +135,28 @@ func TestBuildDispatcher(t *testing.T) {
 		}
 	}
 	t.Setenv(codemode.EnvOpenShellConfigDir, dir)
+}
+
+func TestRunToolsetCleanup(t *testing.T) {
+	t.Setenv(envCleanupOnly, "true")
+	t.Setenv(envToolset, "")
+	t.Setenv(envNamespace, "tenant")
+	if err := run(t.Context(), logr.Discard()); err == nil || !strings.Contains(err.Error(), "toolset name and namespace") {
+		t.Fatalf("run error = %v, want the missing scope error", err)
+	}
+
+	configureTestGateway(t)
+	t.Setenv(envToolset, "ops")
+	// Cleanup needs the scope and gateway only.
+	t.Setenv(envEndpoints, "invalid dispatcher endpoints")
+	t.Setenv(envListenAddr, "invalid dispatcher listen address")
+	if err := run(t.Context(), logr.Discard()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBuildDispatcher(t *testing.T) {
+	configureTestGateway(t)
 	t.Setenv(envToolset, "ops")
 	t.Setenv(envNamespace, "tenant")
 	t.Setenv(envRunnerImage, "example.test/runner:v1")

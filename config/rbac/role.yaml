@@ -18,12 +18,14 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - serviceaccounts
   - services
   verbs:
   - create
   - delete
   - get
   - list
+  - patch
   - update
   - watch
 - apiGroups:
@@ -57,10 +59,20 @@ rules:
   - deployments
   verbs:
   - create
+  - delete
   - get
   - list
+  - patch
   - update
   - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - get
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
@@ -116,6 +128,7 @@ rules:
   resources:
   - mcpgatewaybindings/finalizers
   - mcpservers/finalizers
+  - mcptoolsets/finalizers
   verbs:
   - update
 - apiGroups:
@@ -123,6 +136,7 @@ rules:
   resources:
   - mcpgatewaybindings/status
   - mcpservers/status
+  - mcptoolsets/status
   verbs:
   - get
   - patch
@@ -131,6 +145,7 @@ rules:
   - mcp.x-k8s.io
   resources:
   - mcpservers
+  - mcptoolsets
   verbs:
   - get
   - list

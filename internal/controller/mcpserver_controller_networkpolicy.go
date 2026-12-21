@@ -54,10 +54,11 @@ func (r *MCPServerReconciler) ensureNetworkPolicy(
 	logger := log.FromContext(ctx)
 
 	// Compose the derived restricted-posture ingress peers additively: the
-	// operator's own controller pod (so verification can reach the operand) plus
-	// any gateway peer. NetworkPolicy "from" peers are OR'ed, so both sources are
-	// admitted. Both are nil outside the restricted posture or when the server
-	// declares its own ingress source.
+	// operator's own controller pod (so verification can reach the operand), any
+	// gateway peer, and the Code Mode clients of the MCPToolsets that list the
+	// server. NetworkPolicy "from" peers are OR'ed, so all sources are admitted.
+	// All are nil outside the restricted posture or when the server declares its
+	// own ingress source.
 	derivedPeers := r.operatorIngressPeers(ctx, mcpServer)
 	gatewayPeers, gwErr := r.gatewayIngressPeers(ctx, mcpServer)
 	if gwErr != nil {
@@ -65,6 +66,12 @@ func (r *MCPServerReconciler) ensureNetworkPolicy(
 		return nil, gwErr
 	}
 	derivedPeers = append(derivedPeers, gatewayPeers...)
+	codeModePeers, cmErr := r.codeModeIngressPeers(ctx, mcpServer)
+	if cmErr != nil {
+		logger.Error(cmErr, "Failed to resolve Code Mode ingress peers")
+		return nil, cmErr
+	}
+	derivedPeers = append(derivedPeers, codeModePeers...)
 	netpol := r.createNetworkPolicy(mcpServer, derivedPeers)
 	if err := controllerutil.SetControllerReference(mcpServer, netpol, r.Scheme); err != nil {
 		logger.Error(err, "Failed to set controller reference for NetworkPolicy")

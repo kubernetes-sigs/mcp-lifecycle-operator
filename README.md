@@ -186,6 +186,81 @@ For more examples, see the [examples/](./examples/) directory:
 - **[everything-mcp-server](./examples/everything-mcp-server/)** - Deploy the Everything MCP Server
 - **[gateway-integration](./examples/gateway-integration/)** - Expose an MCP server through a gateway
 
+## Code Mode (experimental)
+
+Code mode lets an agent submit a script that composes many MCP tool calls at
+once. The script runs in an isolated sandbox and only the final result is
+returned, instead of the agent round-tripping every individual tool call.
+
+An `MCPToolset` binds a set of `MCPServer` resources and, once reconciled,
+publishes a `status.executeEndpoint`. Kubernetes stays the control plane for
+the MCP servers, and [OpenShell](https://github.com/ai-openshell/openshell) is
+the control plane for code execution. The operator reconciles only the
+long-lived dispatcher. The dispatcher calls the OpenShell gateway API for each
+execution, so the operator is never on the per-execution path.
+
+**Prerequisites:** run an OpenShell gateway that the dispatcher can reach.
+Configure the operator with `--dispatcher-image` and `--runner-image` pointing
+to the images built by `make docker-build-dispatcher` and
+`make docker-build-runner`, respectively. Create a Secret with the gateway
+settings in the code-mode namespace and pass its name in
+`--openshell-config-secret`. The code-mode namespace is the operator namespace
+unless you set `--code-mode-namespace`. See the
+[OpenShell executor notes](./internal/codemode/openshell/README.md) for the
+Secret keys and the sandbox policy.
+
+```bash
+kubectl -n mcp-lifecycle-operator-system create secret generic openshell-gateway \
+  --from-file=address --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
+```
+
+Updating the gateway Secret rolls each dispatcher whose MCP servers are
+resolved and whose endpoints are unchanged. During the rollout, the toolset
+reports `Ready=False` and clears its published execute endpoint until the new
+dispatcher is available. The existing dispatcher may still serve requests
+through its Service during that time. If a server is unresolved when the
+Secret changes, the controller stops the dispatcher and waits for all servers
+to resolve before creating a replacement.
+
+The dispatchers of all toolsets run in the code-mode namespace, because the
+gateway identity in that Secret can create sandboxes with any policy and run
+commands in every sandbox of its OpenShell workspace. Do not grant tenants
+access to that namespace. Toolsets report `Ready=False` with reason
+`OpenShellConfigMissing` while the Secret is not configured or missing. Under
+`--network-policy-default-posture=restricted`, the operator lets the dispatcher
+of a toolset and the OpenShell supervisor pods in the sandbox namespace
+(`--openshell-sandbox-namespace`, default `openshell`) reach the MCP servers that
+the toolset lists when those servers leave `spec.network.ingressFrom` unset. If
+a listed server sets `spec.network.ingressFrom`, include the required dispatcher
+and OpenShell supervisor peers in its ingress rules.
+
+Before moving Code Mode to another namespace or changing the OpenShell gateway
+address or workspace, delete the existing `MCPToolset` objects while the operator
+still uses the original configuration. Keep the old gateway and its Secret
+available until the toolsets finish deleting. Then apply the new configuration
+and re-create the toolsets.
+
+```bash
+kubectl apply -f examples/mcptoolset-ops.yaml
+kubectl -n codemode wait --for=condition=Ready mcptoolset/ops-toolset
+kubectl -n codemode get mcptoolset ops-toolset -o jsonpath='{.status.executeEndpoint}'
+```
+
+- Example: **[mcptoolset-ops.yaml](./examples/mcptoolset-ops.yaml)**
+
+Use this experimental feature in a trusted cluster environment. The dispatcher
+accepts requests from clients that can reach its Service. Use backends that
+accept unauthenticated MCP requests from the dispatcher and runner. OpenShell
+runs each execution in a fresh sandbox with a default-deny network policy that
+allows only the toolset's MCP servers.
+
+Each dispatcher periodically sweeps orphaned sandboxes for its toolset. When a
+toolset is deleted, the controller stops its dispatcher and starts a cleanup Job
+in the code-mode namespace. The Job uses the dispatcher image and gateway Secret
+to remove the toolset's remaining sandboxes. The toolset stays terminating until
+the Job succeeds. If the gateway is unavailable, the controller retries cleanup
+after it recovers.
+
 ## Development
 
 ### Prerequisites

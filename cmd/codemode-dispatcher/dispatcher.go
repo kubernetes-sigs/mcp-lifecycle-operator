@@ -372,15 +372,17 @@ func (d *dispatcher) backendTools(ctx context.Context, ep codemode.Endpoint) ([]
 // authorize via their own ServiceAccount (the kubernetes-mcp pattern)
 // enumerate fine.
 func liveBackendTools(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error) {
-	httpClient, err := codemode.EndpointHTTPClient(ep.URL, backendListTimeout)
+	httpClient, err := codemode.EndpointHTTPClient(ep, backendListTimeout)
 	if err != nil {
 		return nil, err
 	}
-	httpClient.Transport = discoveryTransport{lookup: ctx, base: httpClient.Transport}
+	defer httpClient.CloseIdleConnections()
+	discoveryClient := *httpClient
+	discoveryClient.Transport = discoveryTransport{lookup: ctx, base: httpClient.Transport}
 	client := mcp.NewClient(&mcp.Implementation{Name: dispatcherClientName, Version: dispatcherClientVersion}, nil)
 	transport := &mcp.StreamableClientTransport{
 		Endpoint:             ep.URL,
-		HTTPClient:           httpClient,
+		HTTPClient:           &discoveryClient,
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
 	}
