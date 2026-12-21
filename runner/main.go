@@ -72,27 +72,26 @@ func main() {
 	env.run(context.Background(), os.Stdout)
 }
 
-// envFromDir reads the per-execution inputs from files in dir. Absent files
-// (notably the optional timeout) read as empty, matching env-var
-// mode where an unset variable is "". A genuine read error is returned.
+// envFromDir reads the required code file and the optional endpoints and timeout
+// files. Absent optional files read as empty, matching unset environment variables.
 func envFromDir(dir string) (runnerEnv, error) {
-	code, err := readInputFile(dir, fileNameCode)
+	code, err := os.ReadFile(filepath.Join(dir, fileNameCode))
 	if err != nil {
 		return runnerEnv{}, err
 	}
-	endpoints, err := readInputFile(dir, fileNameEndpoints)
+	endpoints, err := readOptionalInputFile(dir, fileNameEndpoints)
 	if err != nil {
 		return runnerEnv{}, err
 	}
-	timeout, err := readInputFile(dir, fileNameTimeout)
+	timeout, err := readOptionalInputFile(dir, fileNameTimeout)
 	if err != nil {
 		return runnerEnv{}, err
 	}
-	return runnerEnv{endpoints: endpoints, code: code, timeout: timeout}, nil
+	return runnerEnv{endpoints: endpoints, code: string(code), timeout: timeout}, nil
 }
 
-// readInputFile reads dir/name, treating a missing file as empty.
-func readInputFile(dir, name string) (string, error) {
+// readOptionalInputFile reads dir/name, treating a missing file as empty.
+func readOptionalInputFile(dir, name string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

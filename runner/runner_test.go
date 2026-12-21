@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -101,6 +102,56 @@ func TestNonAllowListedServerIsScriptError(t *testing.T) {
 	}
 	if len(caller.calls) != 0 {
 		t.Errorf("containment breached: caller saw %d calls; want 0", len(caller.calls))
+	}
+}
+
+func TestInvalidToolArgumentsAreScriptErrors(t *testing.T) {
+	for _, entry := range []struct {
+		name string
+		call string
+	}{
+		{"dynamic call", "tools.call('ops', 'scale', %s)"},
+		{"named tool", "tools.ops.scale(%s)"},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			for _, value := range []string{"5", "0", "false", "''", "[1, 2]", "function () {}"} {
+				t.Run(value, func(t *testing.T) {
+					caller := &fakeCaller{}
+					code := fmt.Sprintf(entry.call, value)
+					_, err := runEngine(t, caller, []string{"ops"}, code, time.Second)
+					var re *RunnerError
+					if !errors.As(err, &re) || re.Type != ErrorTypeScript || re.Message != "arguments for ops/scale must be an object" {
+						t.Fatalf("Run error = %v, want tool argument ScriptError", err)
+					}
+					if len(caller.calls) != 0 {
+						t.Fatalf("caller received %d calls, want 0", len(caller.calls))
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOmittedNullAndUndefinedToolArguments(t *testing.T) {
+	caller := &fakeCaller{}
+	code := `
+		tools.call('ops', 'scale');
+		tools.call('ops', 'scale', null);
+		tools.call('ops', 'scale', undefined);
+		tools.ops.scale();
+		tools.ops.scale(null);
+		tools.ops.scale(undefined);
+	`
+	if _, err := runEngine(t, caller, []string{"ops"}, code, time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(caller.calls) != 6 {
+		t.Fatalf("caller received %d calls, want 6", len(caller.calls))
+	}
+	for _, call := range caller.calls {
+		if len(call.args) != 0 {
+			t.Errorf("caller received args = %+v, want no arguments", call.args)
+		}
 	}
 }
 
