@@ -21,6 +21,13 @@ import (
 	"fmt"
 )
 
+const (
+	// DispatcherAudience is the audience callers use when requesting a short-lived token.
+	DispatcherAudience = "mcp.x-k8s.io/codemode-dispatcher"
+	// EnvDispatcherTLSDir locates the dispatcher's HTTPS certificate and key.
+	EnvDispatcherTLSDir = "MCPTOOLSET_TLS_DIR"
+)
+
 // Runner wire-contract environment variable names. The OpenShell executor
 // injects these into the sandbox and the runner reads them. Keeping the names
 // here gives the producer and the consumer a single source of truth.

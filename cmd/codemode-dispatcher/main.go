@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -25,13 +26,17 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
@@ -65,6 +70,9 @@ const (
 	// Leave time for final cleanup within Kubernetes' default 30-second grace period.
 	dispatcherShutdownTimeout = 25 * time.Second
 	sweepShutdownTimeout      = time.Second
+	// reviewQPS and reviewBurst bound the access review calls to the API server.
+	reviewQPS   = 50
+	reviewBurst = 100
 )
 
 func main() {
@@ -83,6 +91,25 @@ func run(ctx context.Context, logger logr.Logger) error {
 	if os.Getenv(envCleanupOnly) == "true" {
 		return runToolsetCleanup(ctx, logger)
 	}
+	if os.Getenv(envNamespace) == "" || os.Getenv(envToolset) == "" {
+		return errors.New("dispatcher requires a toolset name and namespace")
+	}
+	tlsConfig, err := dispatcherTLSConfig(ctx, logger, os.Getenv(codemode.EnvDispatcherTLSDir))
+	if err != nil {
+		return err
+	}
+	apiConfig, err := rest.InClusterConfig()
+	if err != nil {
+		return fmt.Errorf("configuring dispatcher access reviews: %w", err)
+	}
+	apiConfig.Timeout = 5 * time.Second
+	// Each MCP request costs a TokenReview and a SubjectAccessReview. The
+	// client-go default of 5 QPS would throttle a few concurrent sessions.
+	apiConfig.QPS, apiConfig.Burst = reviewQPS, reviewBurst
+	reviewer, err := kubernetes.NewForConfig(apiConfig)
+	if err != nil {
+		return fmt.Errorf("creating dispatcher access review client: %w", err)
+	}
 	d, addr, err := buildDispatcher()
 	if err != nil {
 		return fmt.Errorf("building dispatcher: %w", err)
@@ -92,7 +119,26 @@ func run(ctx context.Context, logger logr.Logger) error {
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", addr, err)
 	}
-	return runDispatcher(ctx, d, listener, logger)
+	access := dispatcherAccess(reviewer, d.namespace, d.toolset)
+	return runDispatcher(ctx, d, tls.NewListener(listener, tlsConfig), logger, access)
+}
+
+// dispatcherTLSConfig serves the mounted certificate pair. A watcher reloads
+// the pair when the Secret rotates, so handshakes never parse the key.
+func dispatcherTLSConfig(ctx context.Context, logger logr.Logger, dir string) (*tls.Config, error) {
+	if dir == "" {
+		return nil, errors.New("dispatcher HTTPS certificate directory is required")
+	}
+	watcher, err := certwatcher.New(filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"))
+	if err != nil {
+		return nil, fmt.Errorf("loading dispatcher HTTPS certificate: %w", err)
+	}
+	go func() {
+		if err := watcher.Start(ctx); err != nil {
+			logger.Error(err, "watching the dispatcher HTTPS certificate")
+		}
+	}()
+	return &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: watcher.GetCertificate}, nil
 }
 
 // runToolsetCleanup is the one-shot entry point for the controller's cleanup
@@ -115,7 +161,7 @@ func runToolsetCleanup(ctx context.Context, logger logr.Logger) error {
 	return errors.Join(cleanupErr, gateway.Close())
 }
 
-func runDispatcher(ctx context.Context, d *dispatcher, listener net.Listener, logger logr.Logger) error {
+func runDispatcher(ctx context.Context, d *dispatcher, listener net.Listener, logger logr.Logger, access func(http.Handler) http.Handler) error {
 	sweepCtx, cancelSweep := context.WithCancel(ctx)
 	defer cancelSweep()
 	sweepDone := make(chan struct{})
@@ -134,7 +180,10 @@ func runDispatcher(ctx context.Context, d *dispatcher, listener net.Listener, lo
 	}, &mcp.StreamableHTTPOptions{SessionTimeout: 5 * time.Minute})
 
 	mux := http.NewServeMux()
-	mux.Handle(mcpPath, handler)
+	mux.Handle(mcpPath, access(handler))
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -189,6 +238,12 @@ func buildDispatcher() (*dispatcher, string, error) {
 		return nil, "", fmt.Errorf("configuring OpenShell executor: %w", err)
 	}
 
+	runnerImage := os.Getenv(envRunnerImage)
+	if runnerImage == "" {
+		_ = executor.Close()
+		return nil, "", errors.New("dispatcher requires a runner image")
+	}
+
 	endpoints, err := codemode.UnmarshalEndpoints(os.Getenv(envEndpoints))
 	if err != nil {
 		_ = executor.Close()
@@ -199,7 +254,7 @@ func buildDispatcher() (*dispatcher, string, error) {
 		toolset:        os.Getenv(envToolset),
 		executor:       executor,
 		namespace:      os.Getenv(envNamespace),
-		runnerImage:    os.Getenv(envRunnerImage),
+		runnerImage:    runnerImage,
 		endpoints:      endpoints,
 		defaultTimeout: parseTimeoutSeconds(os.Getenv(envDefaultTimeout), defaultExecTimeout),
 		startBudget:    openshell.SandboxReadyTimeout,

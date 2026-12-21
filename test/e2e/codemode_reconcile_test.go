@@ -28,6 +28,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -190,7 +191,8 @@ func TestCodeModeToolsetMissingServerNotReady(t *testing.T) {
 // authenticate to an OpenShell gateway, so it is opt-in: it requires a
 // reachable gateway, its settings in CODEMODE_OPENSHELL_CONFIG_DIR, an operator
 // started with --openshell-config-secret set to CODEMODE_OPENSHELL_CONFIG_SECRET
-// (default "openshell-gateway"), and the dispatcher image reachable in-cluster.
+// (default "openshell-gateway") and with the dispatcher ServiceAccount and TLS
+// Secret flags, and the dispatcher image reachable in-cluster.
 // The test creates and deletes its own Secret in the dispatcher namespace.
 // It skips when the Secret already exists, as in the scale-to-zero setup.
 func TestCodeModeToolsetBecomesReady(t *testing.T) {
@@ -307,7 +309,14 @@ func TestCodeModeToolsetBecomesReady(t *testing.T) {
 				t.Fatalf("executeEndpoint %q does not name the dispatcher Service %s/%s",
 					ts.Status.ExecuteEndpoint, dep.Namespace, dep.Name)
 			}
-			t.Logf("dispatcher Deployment and Service %s/%s exist", dep.Namespace, dep.Name)
+			netpol := &networkingv1.NetworkPolicy{}
+			if err := r.Get(ctx, dep.Name, dep.Namespace, netpol); err != nil {
+				t.Fatalf("dispatcher NetworkPolicy not created: %v", err)
+			}
+			if len(netpol.Spec.PolicyTypes) != 1 || netpol.Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
+				t.Fatalf("dispatcher NetworkPolicy policyTypes = %v, want Ingress only", netpol.Spec.PolicyTypes)
+			}
+			t.Logf("dispatcher Deployment, Service, and NetworkPolicy %s/%s exist", dep.Namespace, dep.Name)
 
 			assertStopped := func() {
 				t.Helper()

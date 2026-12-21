@@ -10,7 +10,8 @@
 Set `CODEMODE_CREDENTIALS_ALLOWED_DEPLOYMENT` and `CODEMODE_CREDENTIALS_DENIED_DEPLOYMENT` to the two dispatcher Deployment names. The test discovers the operator namespace unless `CODEMODE_DISPATCHER_NAMESPACE` is set.
 
 ```sh
-CODEMODE_CREDENTIALS_E2E=1 go test -tags=e2e ./test/e2e -run '^TestCodeModeBackendCredentials$' -v -kubeconfig "$KUBECONFIG"
+CODEMODE_CREDENTIALS_E2E=1 CODEMODE_DISPATCHER_CA_FILE=/path/to/dispatcher-ca.pem \
+  go test -tags=e2e ./test/e2e -run '^TestCodeModeBackendCredentials$' -v -kubeconfig "$KUBECONFIG"
 ```
 
 On sandboxd, correlate the test interval with the boot and deletion entries in the DaemonSet logs. The test checks the MCP results and credentials. The logs show which runtime served those requests.

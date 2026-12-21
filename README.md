@@ -214,6 +214,51 @@ kubectl -n mcp-lifecycle-operator-system create secret generic openshell-gateway
   --from-file=address --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
 ```
 
+Configure the dispatcher with `--code-mode-dispatcher-service-account=codemode-dispatcher`
+and `--code-mode-dispatcher-tls-secret=codemode-dispatcher-tls`. Create the
+ServiceAccount and TLS Secret in the code-mode namespace. Use a server
+certificate trusted by clients with SANs for the dispatcher Service names,
+such as `*.mcp-lifecycle-operator-system.svc` in the default namespace. Create
+the Secret with `kubectl create secret tls codemode-dispatcher-tls --cert=tls.crt --key=tls.key`
+in that namespace.
+
+Allow the dispatcher to reach the Kubernetes API and grant its ServiceAccount
+permission to create TokenReviews and SubjectAccessReviews. Replace the
+namespace in this example when using a dedicated code-mode namespace.
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: codemode-dispatcher
+  namespace: mcp-lifecycle-operator-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: codemode-dispatcher-reviews
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: codemode-dispatcher-reviews
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: codemode-dispatcher-reviews
+subjects:
+  - kind: ServiceAccount
+    name: codemode-dispatcher
+    namespace: mcp-lifecycle-operator-system
+```
+
 Changing the gateway Secret data or replacing the Secret rolls each dispatcher
 whose MCP servers are resolved and whose endpoints are unchanged. During the
 rollout, the toolset reports `Ready=False` and clears its published execute
@@ -233,9 +278,23 @@ access to that namespace. Toolsets report `Ready=False` with reason
 `--network-policy-default-posture=restricted`, the operator lets the dispatcher
 of a toolset and the OpenShell supervisor pods in the sandbox namespace
 (`--openshell-sandbox-namespace`, default `openshell`) reach the MCP servers that
-the toolset lists when those servers leave `spec.network.ingressFrom` unset. If
-a listed server sets `spec.network.ingressFrom`, include the required dispatcher
-and OpenShell supervisor peers in its ingress rules.
+the toolset lists when those servers leave `spec.network.ingressFrom` unset. An
+explicit `spec.network.ingressFrom` replaces these automatic Code Mode peers, so
+a listed server that sets it must include the dispatcher and OpenShell
+supervisor peers in its own ingress rules. Use a namespace dedicated to OpenShell
+sandboxes, because the supervisor peers match generic OpenShell labels and admit
+any pod in that namespace that carries them.
+
+The controller also creates a NetworkPolicy for each dispatcher in the code-mode
+namespace, with the same name as the dispatcher. It selects the dispatcher pods
+and restricts only ingress, to the dispatcher port. Under the restricted posture
+it admits only pods in the toolset's namespace, so callers must run there and a
+pod in another namespace cannot use the dispatcher to reach the restricted MCP
+servers. Under the open posture it admits any source on that port. The policy
+leaves egress open, because the dispatcher calls the OpenShell gateway, its MCP
+servers, and the Kubernetes API. Enforcement requires a network plugin that
+implements NetworkPolicy. The finalizer deletes the policy after the dispatcher
+pods have stopped.
 
 Before moving Code Mode to another namespace or changing the OpenShell gateway
 address or workspace, delete the existing `MCPToolset` objects while the operator
@@ -251,13 +310,45 @@ kubectl -n codemode get mcptoolset ops-toolset -o jsonpath='{.status.executeEndp
 
 - Example: **[mcptoolset-ops.yaml](./examples/mcptoolset-ops.yaml)**
 
-Use this experimental feature in a trusted cluster environment. The dispatcher
-accepts requests from clients that can reach its Service. Unbound backends must
+Every MCP request, including discovery, requires a valid bearer token for the
+`mcp.x-k8s.io/codemode-dispatcher` audience and permission to `create` on
+`mcptoolsets/execute` for the specific MCPToolset. The dispatcher performs both
+reviews before accepting the request. Permission is expressed through Kubernetes
+RBAC and checked by the dispatcher. Grant it with a Role in the toolset namespace
+and a RoleBinding to the caller. Authorization applies in every NetworkPolicy
+posture, and the dispatcher NetworkPolicy additionally limits where callers can
+connect from. Use these Role rules for the example toolset.
+
+```yaml
+rules:
+  - apiGroups: ["mcp.x-k8s.io"]
+    resources: ["mcptoolsets/execute"]
+    resourceNames: ["ops-toolset"]
+    verbs: ["create"]
+```
+
+The dispatcher checks each HTTP request when it arrives. Removing a caller's
+RoleBinding or letting its token expire takes effect on the next request, not
+on a request or stream that is already open.
+
+For a ServiceAccount caller, request a short-lived token with
+`kubectl -n <caller-namespace> create token <service-account> --audience=mcp.x-k8s.io/codemode-dispatcher`
+and configure the MCP client to send it as a bearer token over HTTPS. Client
+tokens stay in the dispatcher authentication path. Unbound backends must
 accept unauthenticated MCP requests from the dispatcher and runner. For
 authenticated HTTPS backends, configure an
 [OpenShell provider binding](./internal/codemode/openshell/README.md#experimental-backend-credentials).
 OpenShell runs each execution in a fresh sandbox with a default-deny network policy that
 allows only the toolset's MCP servers.
+
+To run the opt-in caller authorization E2E test against a prepared cluster, set
+`CODEMODE_AUTH_E2E=1`, `CODEMODE_DISPATCHER_DEPLOYMENT` to a Ready toolset's
+dispatcher Deployment, and `CODEMODE_DISPATCHER_CA_FILE` to its server CA PEM.
+If the dispatcher is outside the operator namespace, set
+`CODEMODE_DISPATCHER_NAMESPACE` as well. The test creates temporary caller
+ServiceAccounts and RoleBindings and exercises discovery and execution over the
+dispatcher. Run it with
+`go test -tags=e2e ./test/e2e -run '^TestCodeModeDispatcherAuthorization$' -kubeconfig "$KUBECONFIG"`.
 
 Each dispatcher periodically sweeps orphaned sandboxes for its toolset. When a
 toolset is deleted, the controller stops its dispatcher and starts a cleanup Job

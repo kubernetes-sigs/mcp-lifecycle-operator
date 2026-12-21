@@ -51,7 +51,9 @@ const (
 	// dispatcherPortName names the port so the Service can target it by name.
 	dispatcherPortName = "mcp"
 	// dispatcherMCPPath is the HTTP path the dispatcher serves MCP on.
-	dispatcherMCPPath = "/mcp"
+	dispatcherMCPPath   = "/mcp"
+	dispatcherTLSVolume = "dispatcher-tls"
+	dispatcherTLSDir    = "/var/run/mcplo/dispatcher-tls"
 	// dispatcherComponent labels the dispatcher resources.
 	dispatcherComponent = "code-mode-dispatcher"
 )
@@ -117,7 +119,7 @@ func dispatcherName(namespace, toolset string) string {
 // dispatcherEndpointURL is the in-cluster URL callers submit code to. The
 // Service lives in the dispatcher namespace, so the URL names that namespace.
 func dispatcherEndpointURL(dispatcherNamespace string, toolset *mcpv1alpha1.MCPToolset) string {
-	return fmt.Sprintf("http://%s.%s.svc:%d%s",
+	return fmt.Sprintf("https://%s.%s.svc:%d%s",
 		dispatcherName(toolset.Namespace, toolset.Name), dispatcherNamespace, dispatcherPort, dispatcherMCPPath)
 }
 
@@ -233,7 +235,7 @@ func (r *MCPToolsetReconciler) reconcileDispatcher(
 		}
 		previousGatewayVersion = deploy.Spec.Template.Annotations[openShellConfigVersionAnnotation]
 		previous := deploy.Spec.Template.Spec
-		r.mutateDispatcherDeployment(deploy, toolset, name, endpointsJSON, timeout)
+		r.mutateDispatcherDeployment(deploy, toolset, endpointsJSON, timeout)
 		mountOpenShellConfig(&deploy.Spec.Template, r.OpenShellConfigSecret, openShellConfigVersion)
 		preserveDispatcherDefaults(&deploy.Spec.Template.Spec, &previous)
 		deploy.Spec.Template.Annotations[backendIdentitiesAnnotation] = identitiesJSON
@@ -286,6 +288,13 @@ func setDispatcherMetadata(toolset *mcpv1alpha1.MCPToolset, obj client.Object) e
 		return fmt.Errorf("resource %s is not managed by MCPToolset %s/%s: %w",
 			client.ObjectKeyFromObject(obj), toolset.Namespace, toolset.Name, errDispatcherResourceCollision)
 	}
+	applyDispatcherMetadata(toolset, obj)
+	return nil
+}
+
+// applyDispatcherMetadata adds the labels and annotations that mark obj as a
+// dispatcher resource of toolset.
+func applyDispatcherMetadata(toolset *mcpv1alpha1.MCPToolset, obj client.Object) {
 	labels := obj.GetLabels()
 	if labels == nil {
 		labels = map[string]string{}
@@ -298,7 +307,6 @@ func setDispatcherMetadata(toolset *mcpv1alpha1.MCPToolset, obj client.Object) e
 	}
 	maps.Copy(annotations, dispatcherAnnotations(toolset))
 	obj.SetAnnotations(annotations)
-	return nil
 }
 
 // mountOpenShellConfig mounts the operator-level OpenShell gateway Secret into
@@ -348,10 +356,13 @@ func preserveDispatcherDefaults(desired, previous *corev1.PodSpec) {
 		}
 		break
 	}
-	for _, existing := range previous.Volumes {
-		if existing.Name == openShellConfigVolume && existing.Secret != nil {
-			desired.Volumes[0].Secret.DefaultMode = existing.Secret.DefaultMode
-			break
+	for i := range desired.Volumes {
+		volume := &desired.Volumes[i]
+		for _, existing := range previous.Volumes {
+			if existing.Name == volume.Name && existing.Secret != nil && volume.Secret != nil {
+				volume.Secret.DefaultMode = existing.Secret.DefaultMode
+				break
+			}
 		}
 	}
 }
@@ -382,6 +393,11 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 	if !deploy.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
+	if !r.dispatcherHasCurrentAccessConfig(&deploy.Spec.Template.Spec) {
+		// Stop the old workload before rolling from a dispatcher that lacks
+		// caller authentication or the current serving identity.
+		return false, nil
+	}
 	retaining := len(unresolved) > 0 || retryCredentials
 	if retaining {
 		annotations := deploy.Spec.Template.Annotations
@@ -394,17 +410,7 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 			return false, nil
 		}
 	}
-	currentEndpoints := make(map[string]codemode.Endpoint, len(toolset.Spec.Servers))
-	for _, server := range unresolved {
-		// A stale verification belongs to an earlier spec. Keep serving
-		// during a same-generation outage only.
-		if server.Reason == ResolveReasonNotReady {
-			currentEndpoints[server.Server] = codemode.Endpoint{URL: server.credentialURL, CABundle: server.caBundle, Credential: server.credential}
-		}
-	}
-	for _, endpoint := range resolved {
-		currentEndpoints[endpoint.Server] = endpoint
-	}
+	currentEndpoints := currentDispatcherEndpoints(toolset, resolved, unresolved)
 	for _, container := range deploy.Spec.Template.Spec.Containers {
 		if container.Name != "dispatcher" {
 			continue
@@ -442,6 +448,24 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 		}
 	}
 	return false, nil
+}
+
+// currentDispatcherEndpoints maps each server to the endpoint a current
+// dispatcher must serve: the resolved endpoints plus, during a
+// same-generation outage, the last verified endpoint of a not-ready server.
+func currentDispatcherEndpoints(toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer) map[string]codemode.Endpoint {
+	currentEndpoints := make(map[string]codemode.Endpoint, len(toolset.Spec.Servers))
+	for _, server := range unresolved {
+		// A stale verification belongs to an earlier spec. Keep serving
+		// during a same-generation outage only.
+		if server.Reason == ResolveReasonNotReady {
+			currentEndpoints[server.Server] = codemode.Endpoint{URL: server.credentialURL, CABundle: server.caBundle, Credential: server.credential}
+		}
+	}
+	for _, endpoint := range resolved {
+		currentEndpoints[endpoint.Server] = endpoint
+	}
+	return currentEndpoints
 }
 
 // declarativeCredentialRecord is the content of declarativeCredentialsAnnotation.
@@ -542,6 +566,41 @@ func deployedEndpointsCurrent(deployed []codemode.Endpoint, current map[string]c
 	return len(current) == 0
 }
 
+// stopDispatcherWithoutCurrentAccess stops the dispatcher of toolset if it
+// lacks the current access configuration. It reads only the dispatcher
+// Deployment, so it does not depend on the gateway Secret or the backends.
+// A terminating Deployment still passes, so a Service delete that failed
+// earlier is retried.
+func (r *MCPToolsetReconciler) stopDispatcherWithoutCurrentAccess(ctx context.Context, toolset *mcpv1alpha1.MCPToolset) error {
+	if r.DispatcherNamespace == "" {
+		return nil
+	}
+	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: dispatcherName(toolset.Namespace, toolset.Name)}
+	obsolete := func(reader client.Reader) (bool, error) {
+		var deploy appsv1.Deployment
+		if err := reader.Get(ctx, key, &deploy); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		return dispatcherOwnedBy(&deploy, toolset) && !r.dispatcherHasCurrentAccessConfig(&deploy.Spec.Template.Spec), nil
+	}
+	// The cache can still hold a Deployment that a current replacement has
+	// superseded, so confirm with a live read before deleting anything.
+	for _, reader := range []client.Reader{r.Client, r.APIReader} {
+		if stop, err := obsolete(reader); err != nil || !stop {
+			return err
+		}
+	}
+	return r.disableExecution(ctx, toolset)
+}
+
+func (r *MCPToolsetReconciler) dispatcherHasCurrentAccessConfig(pod *corev1.PodSpec) bool {
+	return pod.ServiceAccountName == r.DispatcherServiceAccount &&
+		pod.AutomountServiceAccountToken != nil && *pod.AutomountServiceAccountToken &&
+		slices.ContainsFunc(pod.Volumes, func(volume corev1.Volume) bool {
+			return volume.Name == dispatcherTLSVolume && volume.Secret != nil && volume.Secret.SecretName == r.DispatcherTLSSecret
+		})
+}
+
 // deleteDispatcherWorkload stops the dispatcher from serving by deleting its
 // Deployment and Service. It tolerates already-absent resources so it is
 // idempotent. The ServiceAccount is left in place: it grants no serving
@@ -621,7 +680,7 @@ func dispatcherAvailable(deploy *appsv1.Deployment) bool {
 func (r *MCPToolsetReconciler) mutateDispatcherDeployment(
 	deploy *appsv1.Deployment,
 	toolset *mcpv1alpha1.MCPToolset,
-	name, endpointsJSON string,
+	endpointsJSON string,
 	timeout time.Duration,
 ) {
 	labels := dispatcherLabels(toolset.Namespace, toolset.Name)
@@ -632,11 +691,15 @@ func (r *MCPToolsetReconciler) mutateDispatcherDeployment(
 	deploy.Spec.Selector = &metav1.LabelSelector{MatchLabels: selector}
 	deploy.Spec.Template.Labels = labels
 	deploy.Spec.Template.Spec = corev1.PodSpec{
-		ServiceAccountName: name,
-		// The dispatcher talks only to the OpenShell gateway and the MCP
-		// servers, never to the Kubernetes API.
-		AutomountServiceAccountToken: new(false),
-		SecurityContext:              dispatcherPodSecurityContext(),
+		ServiceAccountName: r.DispatcherServiceAccount,
+		// Only the dispatcher needs the review identity. The cleanup Job
+		// and OpenShell guest use no Kubernetes service account token.
+		AutomountServiceAccountToken: new(true),
+		Volumes: []corev1.Volume{{
+			Name:   dispatcherTLSVolume,
+			Secret: &corev1.SecretVolumeSource{SecretName: r.DispatcherTLSSecret},
+		}},
+		SecurityContext: dispatcherPodSecurityContext(),
 		Containers: []corev1.Container{{
 			Name:  "dispatcher",
 			Image: r.DispatcherImage,
@@ -655,7 +718,9 @@ func (r *MCPToolsetReconciler) mutateDispatcherDeployment(
 			// dispatcher is actually listening; a crash-looping or not-yet-serving
 			// pod then keeps the toolset out of Ready (gated on availability).
 			ReadinessProbe: &corev1.Probe{
-				TCPSocket:           &corev1.TCPSocketAction{Port: intstr.FromString(dispatcherPortName)},
+				HTTPGet: &corev1.HTTPGetAction{
+					Path: "/healthz", Port: intstr.FromString(dispatcherPortName), Scheme: corev1.URISchemeHTTPS,
+				},
 				InitialDelaySeconds: 2,
 				PeriodSeconds:       10,
 			},
@@ -666,7 +731,9 @@ func (r *MCPToolsetReconciler) mutateDispatcherDeployment(
 				{Name: envDispEndpoints, Value: endpointsJSON},
 				{Name: envDispDefaultTimeout, Value: strconv.FormatInt(int64(timeout.Seconds()), 10)},
 				{Name: envDispListenAddr, Value: fmt.Sprintf(":%d", dispatcherPort)},
+				{Name: codemode.EnvDispatcherTLSDir, Value: dispatcherTLSDir},
 			},
+			VolumeMounts:    []corev1.VolumeMount{{Name: dispatcherTLSVolume, MountPath: dispatcherTLSDir, ReadOnly: true}},
 			SecurityContext: dispatcherContainerSecurityContext(),
 		}},
 	}
