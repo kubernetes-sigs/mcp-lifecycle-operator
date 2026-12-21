@@ -426,6 +426,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.MCPToolsetReconciler{
+		Recorder:              mgr.GetEventRecorder("mcptoolset-controller"),
 		Client:                mgr.GetClient(),
 		APIReader:             mgr.GetAPIReader(),
 		Scheme:                mgr.GetScheme(),

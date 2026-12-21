@@ -30,10 +30,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -334,6 +336,8 @@ var _ = Describe("MCPToolset Controller", func() {
 			key := client.ObjectKeyFromObject(toolset)
 			request := reconcile.Request{NamespacedName: key}
 			r := newToolsetReconciler()
+			recorder := events.NewFakeRecorder(testRecorderBuffer)
+			r.Recorder = recorder
 
 			secret := ensureOpenShellConfig(ctx)
 			Expect(r.toolsetsForOpenShellConfig(ctx, secret)).To(ContainElement(request))
@@ -345,7 +349,17 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 			deploy := &appsv1.Deployment{}
 			Expect(k8sClient.Get(ctx, dispatcherKey(name), deploy)).To(Succeed())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal DispatcherDeployed")))
+			initialDeploymentUID := deploy.UID
+			svc := &corev1.Service{}
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), svc)).To(Succeed())
+			initialServiceUID := svc.UID
 			template := deploy.Spec.Template
+			Expect(template.Spec.Containers[0].Resources.Requests).To(Equal(corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("10m"),
+				corev1.ResourceMemory: resource.MustParse("64Mi"),
+			}))
+			Expect(template.Spec.Containers[0].Resources.Limits).To(BeEmpty())
 			Expect(template.Spec.Volumes).To(ContainElement(corev1.Volume{
 				Name: openShellConfigVolume,
 				Secret: &corev1.SecretVolumeSource{
@@ -368,6 +382,13 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(k8sClient.Get(ctx, dispatcherKey(name), deploy)).To(Succeed())
 			Expect(deploy.Spec.Template.Annotations).To(HaveKeyWithValue(openShellConfigVersionAnnotation, secret.ResourceVersion))
 			Expect(deploy.Spec.Template.Spec.Volumes).To(HaveLen(1))
+			Expect(deploy.UID).To(Equal(initialDeploymentUID))
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), svc)).To(Succeed())
+			Expect(svc.UID).To(Equal(initialServiceUID))
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal GatewaySecretChanged")))
+			_, err = r.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive())
 
 			By("stopping the dispatcher when the Secret is deleted")
 			Expect(k8sClient.Delete(ctx, secret)).To(Succeed())
@@ -382,6 +403,7 @@ var _ = Describe("MCPToolset Controller", func() {
 			// envtest has no garbage collector to finish foreground deletion.
 			Expect(k8sClient.Get(ctx, dispatcherKey(name), deploy)).To(Succeed())
 			Expect(deploy.DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal DispatcherStopping")))
 		})
 
 		It("replaces a dispatcher when its backend CA rotates and stops it when the CA disappears", func() {
@@ -469,10 +491,13 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
 			key := client.ObjectKeyFromObject(toolset)
 			r := newToolsetReconciler()
+			recorder := events.NewFakeRecorder(testRecorderBuffer)
+			r.Recorder = recorder
 			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, key, toolset)).To(Succeed())
 			Expect(toolset.Finalizers).To(ContainElement(mcpToolsetFinalizer))
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal DispatcherDeployed")))
 			disp := dispatcherKey(name)
 			Expect(k8sClient.Delete(ctx, toolset)).To(Succeed())
 
@@ -491,6 +516,7 @@ var _ = Describe("MCPToolset Controller", func() {
 				Expect(toolset.Finalizers).To(ContainElement(mcpToolsetFinalizer))
 			}
 			reconcileDeleting()
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal DispatcherStopping")))
 			Expect(k8sClient.Get(ctx, disp, &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed"))
 			Expect(k8sClient.Get(ctx, disp, &batchv1.Job{})).To(MatchError(apierrors.IsNotFound, "wait for old pods"))
 			finishTestForegroundDeletion(ctx, disp, &appsv1.Deployment{})
@@ -498,6 +524,7 @@ var _ = Describe("MCPToolset Controller", func() {
 			By("using the stored gateway configuration even if the manager flags were removed")
 			r.DispatcherImage, r.OpenShellConfigSecret = "", ""
 			reconcileDeleting()
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
 			job := &batchv1.Job{}
 			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
 			Expect(job.Spec.Template.Labels[labelComponent]).To(Equal(cleanupComponent))
@@ -509,6 +536,8 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(pod.Volumes[0].Secret.SecretName).To(Equal(toolsetOpenShellSecret))
 			reconcileDeleting()
 
+			Expect(recorder.Events).NotTo(Receive())
+
 			By("replacing a failed Job while keeping the finalizer")
 			job.Status.StartTime = new(metav1.Now())
 			job.Status.Conditions = []batchv1.JobCondition{
@@ -518,8 +547,10 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
 			failedID := job.UID
 			reconcileDeleting()
+			Expect(recorder.Events).To(Receive(ContainSubstring("Warning CleanupJobFailed")))
 			finishTestForegroundDeletion(ctx, disp, &batchv1.Job{})
 			reconcileDeleting()
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
 			job = &batchv1.Job{}
 			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
 			Expect(job.UID).NotTo(Equal(failedID))
@@ -536,6 +567,7 @@ var _ = Describe("MCPToolset Controller", func() {
 			reconcileDeleting()
 			Expect(k8sClient.Get(ctx, disp, &corev1.ServiceAccount{})).To(MatchError(apierrors.IsNotFound, "account removed"))
 			reconcileDeleting()
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobSucceeded")))
 			finishTestForegroundDeletion(ctx, disp, &batchv1.Job{})
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			Expect(err).NotTo(HaveOccurred())
@@ -798,7 +830,15 @@ var _ = Describe("MCPToolset Controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
 
-			_, err := newToolsetReconciler().Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)})
+			r := newToolsetReconciler()
+			recorder := events.NewFakeRecorder(testRecorderBuffer)
+			r.Recorder = recorder
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			_, err := r.Reconcile(ctx, request)
+			Expect(err).To(MatchError(ContainSubstring("is not managed by MCPToolset")))
+			Expect(recorder.Events).To(Receive(ContainSubstring("Warning ResourceCollision")))
+			_, err = r.Reconcile(ctx, request)
+			Expect(recorder.Events).NotTo(Receive())
 			Expect(err).To(MatchError(ContainSubstring("is not managed by MCPToolset")))
 			Expect(k8sClient.Get(ctx, key, account)).To(Succeed())
 			Expect(account.Annotations).To(BeEmpty())

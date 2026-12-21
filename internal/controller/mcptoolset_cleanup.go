@@ -96,7 +96,9 @@ func (r *MCPToolsetReconciler) cleanUpToolset(ctx context.Context, toolset *mcpv
 		return false, fmt.Errorf("sandbox cleanup requires a dispatcher image and OpenShell gateway Secret")
 	}
 	cleanup := newCleanupJob(toolset, key, image, secret)
-	if err := r.Create(ctx, cleanup); err != nil && !apierrors.IsAlreadyExists(err) {
+	if err := r.Create(ctx, cleanup); err == nil {
+		r.recordToolsetEvent(toolset, corev1.EventTypeNormal, "CleanupJobCreated", "CreateCleanupJob", "Created a Job to clean up toolset sandboxes")
+	} else if !apierrors.IsAlreadyExists(err) {
 		return false, fmt.Errorf("creating sandbox cleanup Job: %w", err)
 	}
 	return false, nil
@@ -132,11 +134,11 @@ func (r *MCPToolsetReconciler) advanceCleanupJob(
 				}
 				return client.IgnoreNotFound(r.Delete(ctx, account, cleanupDeletePreconditions(account)))
 			}
-			return r.deleteFinishedCleanupJob(ctx, job)
+			return r.deleteFinishedCleanupJob(ctx, toolset, job, corev1.EventTypeNormal, "CleanupJobSucceeded", "Sandbox cleanup succeeded")
 		case batchv1.JobFailed:
 			// A fresh Job retries a terminal failure, including a prolonged
 			// gateway outage. Do not retry until its prior pods stop.
-			return r.deleteFinishedCleanupJob(ctx, job)
+			return r.deleteFinishedCleanupJob(ctx, toolset, job, corev1.EventTypeWarning, "CleanupJobFailed", "Sandbox cleanup failed and will be retried")
 		}
 	}
 	return nil
@@ -146,9 +148,14 @@ func cleanupDeletePreconditions(obj client.Object) client.Preconditions {
 	return client.Preconditions{UID: new(obj.GetUID()), ResourceVersion: new(obj.GetResourceVersion())}
 }
 
-func (r *MCPToolsetReconciler) deleteFinishedCleanupJob(ctx context.Context, job *batchv1.Job) error {
-	return client.IgnoreNotFound(r.Delete(ctx, job, cleanupDeletePreconditions(job),
-		client.PropagationPolicy(metav1.DeletePropagationForeground)))
+func (r *MCPToolsetReconciler) deleteFinishedCleanupJob(
+	ctx context.Context, toolset *mcpv1alpha1.MCPToolset, job *batchv1.Job, eventType, reason, message string,
+) error {
+	err := r.Delete(ctx, job, cleanupDeletePreconditions(job), client.PropagationPolicy(metav1.DeletePropagationForeground))
+	if err == nil {
+		r.recordToolsetEvent(toolset, eventType, reason, "DeleteCleanupJob", message)
+	}
+	return client.IgnoreNotFound(err)
 }
 
 func newCleanupJob(toolset *mcpv1alpha1.MCPToolset, key client.ObjectKey, image, secret string) *batchv1.Job {

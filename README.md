@@ -214,6 +214,14 @@ kubectl -n mcp-lifecycle-operator-system create secret generic openshell-gateway
   --from-file=address --from-file=ca.crt --from-file=tls.crt --from-file=tls.key
 ```
 
+Updating the gateway Secret rolls each dispatcher whose MCP servers are
+resolved and whose endpoints are unchanged. During the rollout, the toolset
+reports `Ready=False` and clears its published execute endpoint until the new
+dispatcher is available. The existing dispatcher may still serve requests
+through its Service during that time. If a server is unresolved when the
+Secret changes, the controller stops the dispatcher and waits for all servers
+to resolve before creating a replacement.
+
 The dispatchers of all toolsets run in the code-mode namespace, because the
 gateway identity in that Secret can create sandboxes with any policy and run
 commands in every sandbox of its OpenShell workspace. Do not grant tenants

@@ -30,6 +30,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -177,6 +178,8 @@ func (r *MCPToolsetReconciler) toolsetForDispatcherObject(_ context.Context, obj
 	return []reconcile.Request{{Namespace: namespace, Name: name}}
 }
 
+var errDispatcherResourceCollision = errors.New("dispatcher resource ownership collision")
+
 // reconcileDispatcher creates or updates every resource the dispatcher needs
 // in the dispatcher namespace: a ServiceAccount, the Deployment, and the
 // Service. The MCPToolset finalizer deletes them.
@@ -207,18 +210,29 @@ func (r *MCPToolsetReconciler) reconcileDispatcher(
 	}
 
 	deploy := &appsv1.Deployment{Name: name, Namespace: r.DispatcherNamespace}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
+	var previousGatewayVersion string
+	operation, err := controllerutil.CreateOrUpdate(ctx, r.Client, deploy, func() error {
 		if err := setDispatcherMetadata(toolset, deploy); err != nil {
 			return err
 		}
+		previousGatewayVersion = deploy.Spec.Template.Annotations[openShellConfigVersionAnnotation]
 		previous := deploy.Spec.Template.Spec
 		r.mutateDispatcherDeployment(deploy, toolset, name, endpointsJSON, timeout)
 		mountOpenShellConfig(&deploy.Spec.Template, r.OpenShellConfigSecret, openShellConfigVersion)
 		preserveDispatcherDefaults(&deploy.Spec.Template.Spec, &previous)
 		deploy.Spec.Template.Annotations[backendIdentitiesAnnotation] = identitiesJSON
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("deployment: %w", err)
+	}
+	switch operation {
+	case controllerutil.OperationResultCreated:
+		r.recordToolsetEvent(toolset, corev1.EventTypeNormal, "DispatcherDeployed", "CreateDispatcher", "Created the dispatcher Deployment")
+	case controllerutil.OperationResultUpdated:
+		if previousGatewayVersion != "" && previousGatewayVersion != openShellConfigVersion {
+			r.recordToolsetEvent(toolset, corev1.EventTypeNormal, "GatewaySecretChanged", "RollDispatcher", "Updated the dispatcher Deployment to use the new OpenShell gateway Secret revision")
+		}
 	}
 
 	svc := &corev1.Service{Name: name, Namespace: r.DispatcherNamespace}
@@ -247,8 +261,8 @@ func (r *MCPToolsetReconciler) reconcileDispatcher(
 // someone else.
 func setDispatcherMetadata(toolset *mcpv1alpha1.MCPToolset, obj client.Object) error {
 	if obj.GetResourceVersion() != "" && !dispatcherOwnedBy(obj, toolset) {
-		return fmt.Errorf("resource %s is not managed by MCPToolset %s/%s",
-			client.ObjectKeyFromObject(obj), toolset.Namespace, toolset.Name)
+		return fmt.Errorf("resource %s is not managed by MCPToolset %s/%s: %w",
+			client.ObjectKeyFromObject(obj), toolset.Namespace, toolset.Name, errDispatcherResourceCollision)
 	}
 	labels := obj.GetLabels()
 	if labels == nil {
@@ -416,10 +430,15 @@ func (r *MCPToolsetReconciler) deleteDispatcherObjects(
 			continue
 		}
 		opts := []client.DeleteOption{client.Preconditions{UID: new(obj.GetUID()), ResourceVersion: new(obj.GetResourceVersion())}}
-		if _, ok := obj.(*appsv1.Deployment); ok {
+		_, isDeployment := obj.(*appsv1.Deployment)
+		if isDeployment {
 			opts = append(opts, client.PropagationPolicy(propagation))
 		}
-		if err := r.Delete(ctx, obj, opts...); client.IgnoreNotFound(err) != nil {
+		if err := r.Delete(ctx, obj, opts...); err == nil {
+			if isDeployment {
+				r.recordToolsetEvent(toolset, corev1.EventTypeNormal, "DispatcherStopping", "DeleteDispatcher", "Requested foreground deletion of the dispatcher Deployment")
+			}
+		} else if !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("deleting dispatcher %T: %w", obj, err))
 		}
 	}
@@ -479,6 +498,12 @@ func (r *MCPToolsetReconciler) mutateDispatcherDeployment(
 		Containers: []corev1.Container{{
 			Name:  "dispatcher",
 			Image: r.DispatcherImage,
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("10m"),
+					corev1.ResourceMemory: resource.MustParse("64Mi"),
+				},
+			},
 			Ports: []corev1.ContainerPort{{
 				Name:          dispatcherPortName,
 				ContainerPort: dispatcherPort,
