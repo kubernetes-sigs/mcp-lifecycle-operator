@@ -226,13 +226,16 @@ func (e *Engine) exportResult(value any, seen map[any]any) (any, error) {
 }
 
 func proxyTargetsArray(proxy goja.Proxy) bool {
-	for target := proxy.Target(); target != nil; {
-		if target.ExportType() != reflect.TypeFor[goja.Proxy]() {
-			return target.ClassName() == "Array"
-		}
+	target := proxyTarget(proxy)
+	return target != nil && target.ClassName() == "Array"
+}
+
+func proxyTarget(proxy goja.Proxy) *goja.Object {
+	target := proxy.Target()
+	for target != nil && target.ExportType() == reflect.TypeFor[goja.Proxy]() {
 		target = target.Export().(goja.Proxy).Target()
 	}
-	return false
+	return target
 }
 
 func exportProperty(value goja.Value) any {
@@ -273,9 +276,19 @@ func (e *Engine) hostCall(call goja.FunctionCall) goja.Value {
 	tool := call.Argument(1).String()
 
 	var args map[string]any
+	var exportErr error
 	validArgs := true
 	if a := call.Argument(2); a != nil && !goja.IsUndefined(a) && !goja.IsNull(a) {
-		args, validArgs = a.Export().(map[string]any)
+		exported := a.Export()
+		args, validArgs = exported.(map[string]any)
+		if proxy, ok := exported.(goja.Proxy); ok {
+			target := proxyTarget(proxy)
+			validArgs = target != nil && target.ExportType() == reflect.TypeFor[map[string]any]()
+			if validArgs {
+				// Export the proxy's view of the record, including its traps.
+				exportErr = e.vm.ExportTo(a, &args)
+			}
+		}
 	}
 
 	// Converting strings and exporting arguments can run JavaScript that
@@ -288,6 +301,9 @@ func (e *Engine) hostCall(call goja.FunctionCall) goja.Value {
 	}
 	if !validArgs {
 		e.fail(scriptError("arguments for %s/%s must be an object", server, tool))
+	}
+	if exportErr != nil {
+		e.fail(scriptError("exporting arguments for %s/%s: %v", server, tool, exportErr))
 	}
 
 	result, err := e.caller.Call(e.ctx, server, tool, args)
