@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -122,46 +123,28 @@ func TestEnvFromDirMatchesEnvPath(t *testing.T) {
 	}
 }
 
-// TestEnvFromDirOptionalFilesAbsent confirms a missing optional timeout reads
-// as "" (mirroring an unset env var), while the required code and endpoints are
-// still read.
 func TestEnvFromDirOptionalFilesAbsent(t *testing.T) {
-	dir := writeInputDir(t, map[string]*string{
-		fileNameCode:      new("return 1"),
-		fileNameEndpoints: new("[]"),
-		// timeout intentionally omitted
-	})
-
-	got, err := envFromDir(dir)
-	if err != nil {
-		t.Fatalf("envFromDir: %v", err)
-	}
-
-	if got.timeout != "" {
-		t.Errorf("timeout = %q, want empty", got.timeout)
-	}
-	if got.code != "return 1" {
-		t.Errorf("code = %q, want %q", got.code, "return 1")
-	}
-	if got.endpoints != "[]" {
-		t.Errorf("endpoints = %q, want %q", got.endpoints, "[]")
+	for _, code := range []string{"return 1", ""} {
+		dir := writeInputDir(t, map[string]*string{fileNameCode: &code})
+		got, err := envFromDir(dir)
+		if err != nil {
+			t.Fatalf("envFromDir with code %q: %v", code, err)
+		}
+		if want := (runnerEnv{code: code}); got != want {
+			t.Errorf("envFromDir = %+v, want %+v", got, want)
+		}
 	}
 }
 
-// TestEnvFromDirMissingCode treats an absent required code file as empty rather
-// than erroring; the empty script runs and returns a nil result (parity with the
-// env path where an unset CODEMODE_CODE is "").
 func TestEnvFromDirMissingCode(t *testing.T) {
 	dir := writeInputDir(t, map[string]*string{
 		fileNameEndpoints: new("[]"),
 	})
 
-	got, err := envFromDir(dir)
-	if err != nil {
-		t.Fatalf("envFromDir: %v", err)
-	}
-	if got.code != "" {
-		t.Errorf("code = %q, want empty", got.code)
+	_, err := envFromDir(dir)
+	var pathErr *os.PathError
+	if !errors.Is(err, os.ErrNotExist) || !errors.As(err, &pathErr) || pathErr.Path != filepath.Join(dir, fileNameCode) {
+		t.Fatalf("envFromDir error = %v, want missing %s file", err, fileNameCode)
 	}
 }
 

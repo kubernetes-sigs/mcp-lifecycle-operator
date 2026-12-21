@@ -44,7 +44,7 @@ const bootstrap = `
           return undefined;
         }
         return function (args) {
-          return tools.call(s, tool, args || {});
+          return tools.call(s, tool, args);
         };
       }
     });
@@ -273,10 +273,9 @@ func (e *Engine) hostCall(call goja.FunctionCall) goja.Value {
 	tool := call.Argument(1).String()
 
 	var args map[string]any
+	validArgs := true
 	if a := call.Argument(2); a != nil && !goja.IsUndefined(a) && !goja.IsNull(a) {
-		if m, ok := a.Export().(map[string]any); ok {
-			args = m
-		}
+		args, validArgs = a.Export().(map[string]any)
 	}
 
 	// Converting strings and exporting arguments can run JavaScript that
@@ -286,6 +285,9 @@ func (e *Engine) hostCall(call goja.FunctionCall) goja.Value {
 	}
 	if _, ok := e.allowed[server]; !ok {
 		e.fail(scriptError("server %q is not in this toolset's allow-list", server))
+	}
+	if !validArgs {
+		e.fail(scriptError("arguments for %s/%s must be an object", server, tool))
 	}
 
 	result, err := e.caller.Call(e.ctx, server, tool, args)
