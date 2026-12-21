@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.5
 
 require (
-	github.com/ai-openshell/sdk-go v0.1.11
+	github.com/ai-openshell/sdk-go v0.1.12
 	github.com/dop251/goja v0.0.0-20260926152631-39ec2650adc9
 	github.com/go-logr/logr v1.4.4
 	github.com/google/go-cmp v0.7.0
