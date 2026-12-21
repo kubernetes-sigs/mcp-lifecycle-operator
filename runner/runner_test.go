@@ -114,7 +114,10 @@ func TestInvalidToolArgumentsAreScriptErrors(t *testing.T) {
 		{"named tool", "tools.ops.scale(%s)"},
 	} {
 		t.Run(entry.name, func(t *testing.T) {
-			for _, value := range []string{"5", "0", "false", "''", "[1, 2]", "function () {}"} {
+			for _, value := range []string{
+				"5", "0", "false", "''", "[1, 2]", "function () {}",
+				"new Proxy(new Proxy([], {}), {})", "new Proxy(function () {}, {})",
+			} {
 				t.Run(value, func(t *testing.T) {
 					caller := &fakeCaller{}
 					code := fmt.Sprintf(entry.call, value)
@@ -129,6 +132,30 @@ func TestInvalidToolArgumentsAreScriptErrors(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestProxyWrappedToolArguments(t *testing.T) {
+	caller := &fakeCaller{}
+	code := `
+		var args = new Proxy({replicas: 1}, {
+			get: function (target, key) {
+				return key === 'replicas' ? 3 : target[key];
+			}
+		});
+		tools.call('ops', 'scale', args);
+		tools.ops.scale(new Proxy(args, {}));
+	`
+	if _, err := runEngine(t, caller, []string{"ops"}, code, time.Second); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(caller.calls) != 2 {
+		t.Fatalf("caller received %d calls, want 2", len(caller.calls))
+	}
+	for _, call := range caller.calls {
+		if len(call.args) != 1 || call.args["replicas"] != int64(3) {
+			t.Errorf("caller received args = %+v, want replicas: 3", call.args)
+		}
 	}
 }
 
