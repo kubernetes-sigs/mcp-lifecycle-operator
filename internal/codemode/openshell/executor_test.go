@@ -186,7 +186,8 @@ func TestRunnerEnvCredentialDiscovery(t *testing.T) {
 	}
 	spec.DiscoverTool = "status"
 	env, err := runnerEnv(spec)
-	if err != nil || env[codemode.EnvDiscoverTools] != "1" || env[codemode.EnvDiscoverTool] != "status" {
+	if err != nil || env[codemode.EnvDiscoverTools] != "1" || env[codemode.EnvDiscoverTool] != "status" ||
+		env["GOMEMLIMIT"] != runnerGoMemLimit {
 		t.Fatalf("runnerEnv discovery mode = %v, %v", env, err)
 	}
 	spec.Code = "return 1;"
@@ -271,6 +272,12 @@ func TestCreateSandboxSendsHardenedPolicy(t *testing.T) {
 	}
 	if len(spec.GetEnvironment()) != 0 {
 		t.Fatal("runner inputs must stay out of the persistent sandbox spec")
+	}
+	resources := spec.GetTemplate().GetResources().AsMap()
+	limits, _ := resources["limits"].(map[string]any)
+	if len(resources) != 1 || len(limits) != 2 ||
+		limits["cpu"] != sandboxCPULimit || limits["memory"] != sandboxMemoryLimit {
+		t.Fatalf("unexpected sandbox resources sent to gateway: %v", resources)
 	}
 
 	if _, err := e.createSandbox(ctx, codemode.RunnerSpec{

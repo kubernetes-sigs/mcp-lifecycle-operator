@@ -227,6 +227,16 @@ func (d *dispatcher) run(ctx context.Context, in executeCodeInput) executeCodeOu
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return backendOutput("decoding sandbox result: %v", err)
 	}
+	// A "result" key decodes to a non-nil RawMessage even when its value is
+	// null, so a script that returns null still succeeds. An envelope without
+	// either key, such as {} or null, or an error without a type is a runner
+	// failure.
+	if envelope.Result == nil && envelope.Error == nil {
+		return backendOutput("sandbox returned neither a result nor an error")
+	}
+	if envelope.Error != nil && envelope.Error.Type == "" {
+		return backendOutput("sandbox returned an error without a type")
+	}
 	out := executeCodeOutput{Error: envelope.Error}
 	if envelope.Result != nil {
 		out.Result = envelope.Result
