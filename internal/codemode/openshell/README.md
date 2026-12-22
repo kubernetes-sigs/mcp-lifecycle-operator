@@ -24,9 +24,11 @@ go test ./internal/codemode/openshell -run '^TestOpenShellExecution$' -count=1 -
 
 The executor builds a default-deny network policy from the resolved MCP endpoints and ties access to `/usr/local/bin/runner`. The sandbox requires Landlock at startup. Only configure a trusted gateway.
 
-Scripts call tools synchronously and must return a synchronous value. A JavaScript Promise anywhere in the returned value produces a `ScriptError`.
+Scripts call tools synchronously and must return a synchronous value. A JavaScript Promise, Map, or cycle anywhere in the returned value, or nesting deeper than 9000 levels, produces a `ScriptError`. The runner converts the returned value after the script has finished, so the script cannot catch this error.
 
-A tool call returns MCP `structuredContent` when present. Otherwise the runner joins text blocks in order without a separator and parses the joined text as JSON when possible. For example, text blocks containing `1` and `2` produce the number `12`. Other text is returned as a string. Non-text blocks, including images and audio, are ignored. A result with no text or structured content becomes `null`.
+Tool arguments must be an object, or a Proxy of one, and must be JSON-serializable. Proxies nested anywhere in the arguments are sent with their enumerable properties. Arguments that are not an object, or that contain `NaN`, `Infinity`, a function, a Promise, a Map, a cycle, or nesting deeper than 9000 levels, raise a `ScriptError` that the script can catch. The runner copies the arguments before sending them and does not modify the script's objects. `tools.<server>` serializes to an empty object, also when nested in another value. On it, the property names `then`, `toJSON`, `constructor`, `valueOf`, `toString`, and `toLocaleString` read as `undefined` instead of creating a tool function. Call a backend tool with one of these names through `tools.call(server, name, args)`.
+
+A tool call returns MCP `structuredContent` when present. Otherwise the runner joins text blocks in order without a separator and parses the joined text as JSON when possible. For example, text blocks containing `1` and `2` produce the number `12`. Other text is returned as a string. Non-text blocks, including images and audio, are ignored. A result with no text or structured content becomes `null`. A structured number outside the float64 range is returned as its JSON text in a string.
 
 An MCP tool result with `isError: true` ends the execution with a `ScriptError`, even if the script catches the JavaScript exception. A `ToolUnavailable` exception can be caught so a script can choose a fallback or explicitly retry. Containment failures, execution timeouts, and backend protocol failures end the execution.
 

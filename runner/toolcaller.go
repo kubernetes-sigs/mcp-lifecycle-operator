@@ -329,11 +329,16 @@ func decodeResult(res *mcp.CallToolResult) any {
 }
 
 // structuredValue converts the SDK's JSON number representation at the
-// JavaScript boundary. JSON values returned by the tool call are owned here.
+// JavaScript boundary. JSON values returned by the tool call are owned here. A
+// number outside the float64 range stays its JSON text as a string, because
+// +Inf or -Inf could not be serialized in the final result.
 func structuredValue(value any) any {
 	switch v := value.(type) {
 	case json.Number:
-		number, _ := v.Float64()
+		number, err := v.Float64()
+		if err != nil {
+			return v.String()
+		}
 		return number
 	case json.RawMessage:
 		// The SDK preserves a present structured null as RawMessage("null").
