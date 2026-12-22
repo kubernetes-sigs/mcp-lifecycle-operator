@@ -59,6 +59,10 @@ type UnresolvedServer struct {
 	// caBundle is the current trust material for a temporary outage. A
 	// dispatcher can stay up only while its configured bundle matches it.
 	caBundle string
+	// An approved binding can identify an existing dispatcher during a
+	// temporary outage, but never provisions a new endpoint.
+	credential    *codemode.BackendCredential
+	credentialURL string
 }
 
 // backendIdentity is the MCPServer revision whose endpoint was verified.

@@ -1,0 +1,9 @@
+id: mcplo-test-backend
+display_name: MCPLO test backend
+category: other
+credentials:
+  - name: token
+    env_vars: [MCPLO_TOOL_AUTH]
+    required: true
+    auth_style: bearer
+    header_name: authorization

@@ -302,6 +302,113 @@ func TestListToolsets(t *testing.T) {
 	}
 }
 
+func TestCredentialedDiscoveryUsesSandboxForBoundEndpoint(t *testing.T) {
+	exec := &fakeExecutor{result: []byte(`{"result":[{"name":"search","description":"Search","inputSchema":{"type":"object"}}]}`)}
+	d := testDispatcher(exec)
+	protected := codemode.Endpoint{
+		Server:     "github",
+		URL:        "https://github.demo.svc/mcp",
+		Credential: &codemode.BackendCredential{Provider: "github-tools", TokenEnv: "MCPLO_TOOL_GITHUB_TOKEN"},
+	}
+	d.endpoints[1] = protected
+	d.listBackend = func(_ context.Context, ep codemode.Endpoint) ([]backendTool, error) {
+		if ep.Credential != nil {
+			t.Error("credentialed endpoint reached direct discovery")
+		}
+		return []backendTool{{Name: "pods_list"}}, nil
+	}
+
+	servers := d.listToolsets(t.Context()).Toolsets[0].Servers
+	if tools := servers[0].Tools; len(tools) != 1 || tools[0].Name != "pods_list" {
+		t.Fatalf("direct discovery = %+v, want pods_list", servers[0])
+	}
+	if tools := servers[1].Tools; len(tools) != 1 || tools[0].Name != "search" {
+		t.Fatalf("credentialed discovery = %+v, want search", servers[1])
+	}
+	described := d.describeTool(t.Context(), describeToolInput{Server: "github", Tool: "search"})
+	schema, ok := described.InputSchema.(map[string]any)
+	if described.Error != nil || described.Description != "Search" || !ok || schema["type"] != "object" {
+		t.Fatalf("describe_tool = %+v, want the bound backend schema", described)
+	}
+	if len(exec.executed) != 2 {
+		t.Fatalf("executions = %d, want discovery and describe", len(exec.executed))
+	}
+	if exec.executed[0].DiscoverTool != "" || exec.executed[1].DiscoverTool != "search" {
+		t.Fatal("only describe_tool should select a tool")
+	}
+	for _, spec := range exec.executed {
+		if !spec.DiscoverTools || spec.Code != "" || spec.Timeout != backendListTimeout ||
+			spec.Namespace != d.namespace || spec.Toolset != d.toolset || spec.RunnerImage != d.runnerImage ||
+			len(spec.AllowedEndpoints) != 1 || spec.AllowedEndpoints[0] != protected {
+			t.Fatalf("discovery spec = %+v, want fixed operation for selected endpoint only", spec)
+		}
+	}
+}
+
+func TestCredentialedDiscoverySharesSandboxSlots(t *testing.T) {
+	exec := &fakeExecutor{}
+	d := testDispatcher(exec)
+	d.endpoints[1].Credential = &codemode.BackendCredential{Provider: "github-tools", TokenEnv: "MCPLO_TOOL_GITHUB_TOKEN"}
+	d.sem = make(chan struct{}, 1)
+	d.sem <- struct{}{}
+	t.Cleanup(func() { <-d.sem })
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	got := d.describeTool(ctx, describeToolInput{Server: "github", Tool: "search"})
+	if got.Error == nil || got.Error.Type != errTypeTimeout || len(exec.executed) != 0 {
+		t.Fatalf("describe_tool = %+v; executions = %d, want timeout before sandbox creation", got, len(exec.executed))
+	}
+}
+
+func TestCredentialedCatalogQueuesPastSingleSlotAdmissionWindow(t *testing.T) {
+	d := testDispatcher(executorFunc(func(context.Context, codemode.RunnerSpec) ([]byte, error) {
+		return []byte(`{"result":[{"name":"search"}]}`), nil
+	}))
+	d.sem = make(chan struct{}, 1)
+	for i := range d.endpoints {
+		d.endpoints[i].Credential = &codemode.BackendCredential{Provider: "backend", TokenEnv: "MCPLO_TOOL_BACKEND"}
+	}
+	d.sem <- struct{}{}
+	timer := time.AfterFunc(maxExecutionSlotWait+100*time.Millisecond, func() { <-d.sem })
+	defer timer.Stop()
+	ctx, cancel := context.WithTimeout(t.Context(), maxExecutionSlotWait+5*time.Second)
+	defer cancel()
+	for _, server := range d.listToolsets(ctx).Toolsets[0].Servers {
+		if server.Error != "" || len(server.Tools) != 1 || server.Tools[0].Name != "search" {
+			t.Errorf("server %q got %+v, want catalog after queued slot is released", server.Name, server)
+		}
+	}
+}
+
+func TestCredentialedDiscoveryRedactsFailureAndDoesNotFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, result, want string
+		err                error
+	}{
+		{name: "executor error", err: errors.New("sensitive diagnostic"), want: errTypeBackend},
+		{name: "output too large", err: fmt.Errorf("sensitive diagnostic: %w", codemode.ErrOutputTooLarge), want: errTypeOutputTooLarge},
+		{name: "backend error", result: `{"error":{"type":"BackendError","message":"sensitive diagnostic"}}`, want: errTypeBackend},
+		{name: "timeout", result: `{"error":{"type":"TimeoutError","message":"sensitive diagnostic"}}`, want: errTypeTimeout},
+		{name: "unavailable", result: `{"error":{"type":"ToolUnavailable","message":"sensitive diagnostic"}}`, want: "ToolUnavailable"},
+		{name: "malformed response", result: "sensitive diagnostic", want: errTypeBackend},
+		{name: "missing result", result: `{}`, want: errTypeBackend},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := testDispatcher(&fakeExecutor{result: []byte(tc.result), err: tc.err})
+			d.endpoints[1].Credential = &codemode.BackendCredential{Provider: "github-tools", TokenEnv: "MCPLO_TOOL_GITHUB_TOKEN"}
+			d.listBackend = func(context.Context, codemode.Endpoint) ([]backendTool, error) {
+				t.Fatal("credentialed discovery fell back to a direct backend connection")
+				return nil, nil
+			}
+			out := d.describeTool(t.Context(), describeToolInput{Server: "github", Tool: "search"})
+			if out.Error == nil || out.Error.Type != tc.want || strings.Contains(out.Error.Message, "sensitive diagnostic") {
+				t.Fatalf("describe_tool = %+v, want redacted %s", out, tc.want)
+			}
+		})
+	}
+}
+
 // TestListToolsetsDegradesOnBackendError proves a server whose catalog cannot be
 // fetched is still listed (with its error) rather than dropped or failing the
 // whole call.
@@ -329,6 +436,21 @@ func TestListToolsetsDegradesOnBackendError(t *testing.T) {
 				t.Errorf("github = %+v; want error and no tools", s)
 			}
 		}
+	}
+}
+
+func TestListToolsetsReportsCredentialedCatalogOutputLimit(t *testing.T) {
+	d := testDispatcher(&fakeExecutor{err: fmt.Errorf("private runner diagnostic: %w", codemode.ErrOutputTooLarge)})
+	d.endpoints[1].Credential = &codemode.BackendCredential{Provider: "github-tools", TokenEnv: "MCPLO_TOOL_GITHUB_TOKEN"}
+	d.listBackend = func(context.Context, codemode.Endpoint) ([]backendTool, error) {
+		return []backendTool{{Name: "pods_list"}}, nil
+	}
+	servers := d.listToolsets(t.Context()).Toolsets[0].Servers
+	if servers[0].Error != "" || len(servers[0].Tools) != 1 {
+		t.Fatalf("unbound catalog = %+v, want successful discovery", servers[0])
+	}
+	if got := servers[1]; len(got.Tools) != 0 || got.Error != "credentialed discovery exceeds the sandbox output limit" {
+		t.Fatalf("bound catalog = %+v, want safe output limit error", got)
 	}
 }
 

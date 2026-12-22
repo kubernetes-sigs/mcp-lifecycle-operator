@@ -487,7 +487,7 @@ func TestExecuteBoundsStdout(t *testing.T) {
 			e := &Executor{gateway: client, workspace: defaultWorkspace}
 			got, err := e.Execute(t.Context(), testSpec("return 1;"))
 			if overLimit {
-				if got != nil || err == nil || !strings.Contains(err.Error(), "runner output exceeds") {
+				if got != nil || !errors.Is(err, codemode.ErrOutputTooLarge) {
 					t.Fatalf("got %d output bytes and error %v, want output limit error", len(got), err)
 				}
 			} else if err != nil || len(got) != maxStdoutBytes || !strings.HasSuffix(string(got), end) {
