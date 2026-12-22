@@ -114,6 +114,23 @@ rules:
 - apiGroups:
   - mcp.x-k8s.io
   resources:
+  - mcpbackendcredentialbindings
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - mcp.x-k8s.io
+  resources:
+  - mcpbackendcredentialbindings/status
+  - mcpgatewaybindings/finalizers
+  - mcpservers/finalizers
+  - mcptoolsets/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - mcp.x-k8s.io
+  resources:
   - mcpgatewaybindings
   verbs:
   - create
@@ -123,14 +140,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - mcp.x-k8s.io
-  resources:
-  - mcpgatewaybindings/finalizers
-  - mcpservers/finalizers
-  - mcptoolsets/finalizers
-  verbs:
-  - update
 - apiGroups:
   - mcp.x-k8s.io
   resources:

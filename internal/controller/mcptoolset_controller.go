@@ -85,6 +85,10 @@ const mcpToolsetFinalizer = "mcp.x-k8s.io/code-mode-dispatcher"
 // Available, as a backstop to the owned-Deployment watch.
 const dispatcherRequeueAfter = 15 * time.Second
 
+// credentialLookupRequeueAfter re-checks a toolset whose credential bindings
+// cannot be read because access or the CRD is missing.
+const credentialLookupRequeueAfter = time.Minute
+
 // MCPToolsetReconciler reconciles an MCPToolset: it resolves the referenced
 // servers, checks that OpenShell can build a sandbox policy for them, and
 // deploys the long-lived execute_code dispatcher (ServiceAccount, Deployment,
@@ -126,11 +130,13 @@ type MCPToolsetReconciler struct {
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpbackendcredentialbindings,verbs=get;list;watch
+// +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpbackendcredentialbindings/status,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;create;delete
 
 // Reconcile drives an MCPToolset toward its desired state.
-func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
 	logger := log.FromContext(ctx)
 
 	var toolset mcpv1alpha1.MCPToolset
@@ -191,22 +197,23 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.markNotReady(ctx, &toolset, ReasonDispatcherError,
 			"Code Mode requires both --dispatcher-image and --runner-image")
 	}
-	credentialErr := r.bindBackendCredentials(ctx, &toolset, endpoints, unresolved, identities, gatewayConfig.bindings)
-	if err := credentialErr; err != nil && !errors.Is(err, errRetryBackendCredentialLookup) {
-		if errors.Is(err, errBackendCredentialRevisionChanged) {
-			if stopErr := r.disableExecution(ctx, &toolset); stopErr != nil {
-				err = errors.Join(err, stopErr)
-			}
-			return r.markTransientFailure(ctx, &toolset, ReasonInvalidBackendCredentials, err.Error(), err)
-		}
-		return r.markNotReady(ctx, &toolset, ReasonInvalidBackendCredentials, err.Error())
+	credentials, credentialErr := r.bindBackendCredentials(ctx, &toolset, endpoints, unresolved, identities, gatewayConfig)
+	if credentials.statusErr != nil {
+		// A failed binding status write is retried after the toolset is
+		// reconciled. It never relaxes the credential outcome.
+		defer func() {
+			result, err = ctrl.Result{}, errors.Join(err, credentials.statusErr)
+		}()
+	}
+	if credentialErr != nil && !errors.Is(credentialErr, errRetryBackendCredentialLookup) {
+		return r.markCredentialsDenied(ctx, &toolset, credentialErr)
 	}
 
 	identitiesJSON, err := json.Marshal(identities)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("encoding backend identities: %w", err)
 	}
-	current, err := r.dispatcherHasCurrentEndpoints(ctx, &toolset, endpoints, unresolved, gatewayConfig.revision, string(identitiesJSON), credentialErr != nil)
+	current, err := r.dispatcherHasCurrentEndpoints(ctx, &toolset, endpoints, unresolved, gatewayConfig.revision, string(identitiesJSON), credentialErr != nil, credentials.keep, credentials.declarative)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -231,7 +238,7 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			Type:               ConditionTypeReady,
 			Status:             metav1.ConditionFalse,
 			Reason:             ReasonServersNotResolved,
-			Message:            "one or more referenced servers are missing or not ready",
+			Message:            serversNotResolvedMessage(credentials.pending),
 			ObservedGeneration: toolset.Generation,
 		})
 		// A dispatcher with a current allow-list can keep serving during a
@@ -254,7 +261,7 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// Reconcile the dispatcher infrastructure.
 	timeout := effectiveTimeout(&toolset)
-	deploy, err := r.reconcileDispatcher(ctx, &toolset, endpoints, timeout, gatewayConfig.revision, string(identitiesJSON))
+	deploy, err := r.reconcileDispatcher(ctx, &toolset, endpoints, timeout, gatewayConfig.revision, string(identitiesJSON), credentials.declarative)
 	if err != nil {
 		logger.Error(err, "dispatcher reconcile failed")
 		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
@@ -280,6 +287,35 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	return r.updateStatus(ctx, &toolset)
 }
 
+// markCredentialsDenied withdraws execution when the backend credentials of a
+// toolset cannot be granted.
+func (r *MCPToolsetReconciler) markCredentialsDenied(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, denial error) (ctrl.Result, error) {
+	if errors.Is(denial, errBackendCredentialRevisionChanged) {
+		err := denial
+		if stopErr := r.disableExecution(ctx, toolset); stopErr != nil {
+			err = errors.Join(err, stopErr)
+		}
+		return r.markTransientFailure(ctx, toolset, ReasonInvalidBackendCredentials, err.Error(), err)
+	}
+	result, err := r.markNotReady(ctx, toolset, ReasonInvalidBackendCredentials, denial.Error())
+	if err == nil && errors.Is(denial, errBackendCredentialLookupUnavailable) {
+		// No watch event reports restored access or a restored CRD.
+		result.RequeueAfter = credentialLookupRequeueAfter
+	}
+	return result, err
+}
+
+// serversNotResolvedMessage explains a toolset that is not ready because some
+// servers are unresolved, naming those whose credential binding waits.
+func serversNotResolvedMessage(pending []string) string {
+	const message = "one or more referenced servers are missing or not ready"
+	if len(pending) == 0 {
+		return message
+	}
+	return boundedJoin(message+"; credential bindings wait for a verified endpoint of: ", ", ",
+		pending, "more server(s)", maxConditionMessageBytes)
+}
+
 func (r *MCPToolsetReconciler) dispatcherProgressing(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, message string) (ctrl.Result, error) {
 	toolset.Status.ExecuteEndpoint = ""
 	meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
@@ -297,7 +333,10 @@ func (r *MCPToolsetReconciler) dispatcherProgressing(ctx context.Context, toolse
 
 type openShellGatewayConfig struct {
 	revision string
-	bindings string
+	// bindings and providerNamespaces are operator approvals. They are kept
+	// out of revision so editing them only affects the toolsets they name.
+	bindings           string
+	providerNamespaces string
 }
 
 // openShellConfig reads the named gateway Secret directly. The Secret watch
@@ -327,8 +366,9 @@ func (r *MCPToolsetReconciler) openShellConfig(ctx context.Context) (openShellGa
 		return openShellGatewayConfig{}, "", fmt.Errorf("encoding OpenShell gateway configuration revision: %w", err)
 	}
 	return openShellGatewayConfig{
-		revision: fmt.Sprintf("sha256:%x", digest.Sum(nil)),
-		bindings: secret.Annotations[backendCredentialsAnnotation],
+		revision:           fmt.Sprintf("sha256:%x", digest.Sum(nil)),
+		bindings:           secret.Annotations[backendCredentialsAnnotation],
+		providerNamespaces: secret.Annotations[providerNamespacesAnnotation],
 	}, "", nil
 }
 
@@ -436,12 +476,12 @@ func (r *MCPToolsetReconciler) updateStatus(ctx context.Context, toolset *mcpv1a
 	return ctrl.Result{}, nil
 }
 
+// maxConditionMessageBytes is the metav1.Condition message limit in
+// characters. Messages are measured in bytes, which is conservative.
+const maxConditionMessageBytes = 32768
+
 // unresolvedMessage renders the unresolved servers into a single condition message.
 func unresolvedMessage(unresolved []UnresolvedServer) string {
-	// metav1.Condition limits messages to 32768 characters. Measure bytes
-	// conservatively and append only complete entries.
-	const maxMessageBytes = 32768
-	const prefix = "servers not ready: "
 	parts := make([]string, 0, len(unresolved))
 	for _, u := range unresolved {
 		if u.Reason == ResolveReasonCABundleUnavailable {
@@ -450,19 +490,25 @@ func unresolvedMessage(unresolved []UnresolvedServer) string {
 		}
 		parts = append(parts, fmt.Sprintf("%s (%s)", u.Server, u.Reason))
 	}
-	if full := prefix + strings.Join(parts, ", "); len(full) <= maxMessageBytes {
+	return boundedJoin("servers not ready: ", ", ", parts, "more unresolved server(s)", maxConditionMessageBytes)
+}
+
+// boundedJoin joins parts after prefix within limit bytes. It appends only
+// complete entries and ends a truncated message with the number of omitted
+// entries.
+func boundedJoin(prefix, separator string, parts []string, omitted string, limit int) string {
+	if full := prefix + strings.Join(parts, separator); len(full) <= limit {
 		return full
 	}
-
 	var message strings.Builder
 	message.WriteString(prefix)
 	for i, entry := range parts {
-		summary := fmt.Sprintf("%d more unresolved server(s)", len(unresolved)-i)
+		summary := fmt.Sprintf("%d %s", len(parts)-i, omitted)
 		if i > 0 {
-			entry = ", " + entry
-			summary = ", " + summary
+			entry = separator + entry
+			summary = separator + summary
 		}
-		if message.Len()+len(entry)+len(summary)+2 > maxMessageBytes {
+		if message.Len()+len(entry)+len(summary)+2 > limit {
 			message.WriteString(summary)
 			break
 		}
@@ -491,6 +537,7 @@ func (r *MCPToolsetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&mcpv1.MCPServer{},
 			handler.EnqueueRequestsFromMapFunc(r.toolsetsForServer),
 		).
+		Watches(&mcpv1alpha1.MCPBackendCredentialBinding{}, handler.EnqueueRequestsFromMapFunc(toolsetForBackendCredentialBinding)).
 		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.toolsetsForSecret)).
 		Named("mcptoolset").
 		Complete(r)

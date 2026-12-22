@@ -38,4 +38,12 @@ resources:
   kind: MCPServer
   path: github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1
   version: v1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: x-k8s.io
+  group: mcp
+  kind: MCPBackendCredentialBinding
+  path: github.com/kubernetes-sigs/mcp-lifecycle-operator/api/v1alpha1
+  version: v1alpha1
 version: "3"

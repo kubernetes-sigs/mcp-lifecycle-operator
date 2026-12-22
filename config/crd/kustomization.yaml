@@ -8,6 +8,7 @@ resources:
 - bases/mcp.x-k8s.io_mcpgatewaybindings.yaml
 - bases/mcp.x-k8s.io_mcpservers.yaml
 - bases/mcp.x-k8s.io_mcptoolsets.yaml
+- bases/mcp.x-k8s.io_mcpbackendcredentialbindings.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

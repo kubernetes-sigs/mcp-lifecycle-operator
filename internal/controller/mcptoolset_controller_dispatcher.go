@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -33,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -72,6 +74,14 @@ const (
 	openShellConfigVolume            = "openshell-config"
 	openShellConfigVersionAnnotation = "mcp.x-k8s.io/openshell-config-version"
 	backendIdentitiesAnnotation      = "mcp.x-k8s.io/code-mode-backend-identities"
+	// declarativeCredentialsAnnotation records, as a JSON object, the UID of
+	// the toolset and the servers whose deployed credential comes from an
+	// MCPBackendCredentialBinding rather than from the gateway Secret
+	// annotation. The server UIDs are recorded in backendIdentitiesAnnotation.
+	// Only the operator
+	// writes dispatcher Deployments, which live in the operator-controlled
+	// dispatcher namespace, so tenants cannot forge it.
+	declarativeCredentialsAnnotation = "mcp.x-k8s.io/code-mode-declarative-credentials"
 )
 
 // Dispatcher resources live in the dispatcher namespace, so they cannot carry
@@ -190,6 +200,7 @@ func (r *MCPToolsetReconciler) reconcileDispatcher(
 	endpoints []codemode.Endpoint,
 	timeout time.Duration,
 	openShellConfigVersion, identitiesJSON string,
+	declarativeCredentials []string,
 ) (*appsv1.Deployment, error) {
 	name := dispatcherName(toolset.Namespace, toolset.Name)
 
@@ -209,6 +220,10 @@ func (r *MCPToolsetReconciler) reconcileDispatcher(
 	if err != nil {
 		return nil, fmt.Errorf("encoding endpoints: %w", err)
 	}
+	declarativeJSON, err := json.Marshal(declarativeCredentialRecord{ToolsetUID: toolset.UID, Servers: declarativeCredentials})
+	if err != nil {
+		return nil, fmt.Errorf("encoding declarative credential servers: %w", err)
+	}
 
 	deploy := &appsv1.Deployment{Name: name, Namespace: r.DispatcherNamespace}
 	var previousGatewayVersion string
@@ -222,6 +237,12 @@ func (r *MCPToolsetReconciler) reconcileDispatcher(
 		mountOpenShellConfig(&deploy.Spec.Template, r.OpenShellConfigSecret, openShellConfigVersion)
 		preserveDispatcherDefaults(&deploy.Spec.Template.Spec, &previous)
 		deploy.Spec.Template.Annotations[backendIdentitiesAnnotation] = identitiesJSON
+		// Dispatchers without declarative credentials keep their template.
+		if len(declarativeCredentials) > 0 {
+			deploy.Spec.Template.Annotations[declarativeCredentialsAnnotation] = string(declarativeJSON)
+		} else {
+			delete(deploy.Spec.Template.Annotations, declarativeCredentialsAnnotation)
+		}
 		return nil
 	})
 	if err != nil {
@@ -342,8 +363,10 @@ const dispatcherPropagation = metav1.DeletePropagationForeground
 // dispatcherHasCurrentEndpoints checks whether the existing dispatcher still
 // serves the desired endpoints. When retaining without full backend or
 // credential verification, it also requires a complete rollout of the current
-// backend and gateway revisions and the effective timeout.
-func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer, gatewayVersion, identitiesJSON string, retryCredentials bool) (bool, error) {
+// backend and gateway revisions and the effective timeout. During a credential
+// retry, servers selected by keepCredential keep their deployed credential,
+// because a transient lookup failure must not withdraw a current dispatcher.
+func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer, gatewayVersion, identitiesJSON string, retryCredentials bool, keepCredential keepDeployedCredential, wantDeclarative []string) (bool, error) {
 	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: dispatcherName(toolset.Namespace, toolset.Name)}
 	var deploy appsv1.Deployment
 	reader := client.Reader(r.Client)
@@ -396,21 +419,127 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 				continue
 			}
 			endpoints, err := codemode.UnmarshalEndpoints(env.Value)
-			if err != nil || len(endpoints) != len(currentEndpoints) {
+			if err != nil {
 				return false, nil
 			}
-			for _, endpoint := range endpoints {
-				current, ok := currentEndpoints[endpoint.Server]
-				if !ok || (current.URL != "" && current.URL != endpoint.URL) || current.CABundle != endpoint.CABundle ||
-					!equalBackendCredential(current.Credential, endpoint.Credential) {
-					return false, nil
-				}
-				delete(currentEndpoints, endpoint.Server)
+			keep := keepCredential
+			if !retryCredentials || keep == nil {
+				keep = func(string, *codemode.BackendCredential, bool) bool { return false }
 			}
-			return len(currentEndpoints) == 0, nil
+			declarative, declarativeToolset := deployedDeclarativeCredentials(deploy.Spec.Template.Annotations[declarativeCredentialsAnnotation])
+			// A retained dispatcher keeps its record, so the record must
+			// describe the current credential sources. A retry cannot tell.
+			if !retryCredentials && (!sameServers(declarative, wantDeclarative) || (len(declarative) > 0 && declarativeToolset != toolset.UID)) {
+				return false, nil
+			}
+			if !deployedEndpointsCurrent(endpoints, currentEndpoints, declarative, keep) {
+				return false, nil
+			}
+			if !retryCredentials {
+				return true, nil
+			}
+			return r.retainedCredentialsCurrent(ctx, toolset, &deploy, endpoints, declarative, declarativeToolset, keep, unresolved), nil
 		}
 	}
 	return false, nil
+}
+
+// declarativeCredentialRecord is the content of declarativeCredentialsAnnotation.
+type declarativeCredentialRecord struct {
+	ToolsetUID types.UID `json:"toolsetUID"`
+	Servers    []string  `json:"servers"`
+}
+
+// deployedDeclarativeCredentials parses the declarative credential servers
+// and the toolset UID that a dispatcher recorded. A missing or malformed
+// record, for example on a dispatcher deployed before bindings existed, marks
+// no credential as declarative, so none of them is retained during a binding
+// lookup failure.
+func deployedDeclarativeCredentials(annotation string) (map[string]bool, types.UID) {
+	var record declarativeCredentialRecord
+	if annotation == "" || json.Unmarshal([]byte(annotation), &record) != nil || record.ToolsetUID == "" {
+		return nil, ""
+	}
+	declarative := make(map[string]bool, len(record.Servers))
+	for _, server := range record.Servers {
+		declarative[server] = true
+	}
+	return declarative, record.ToolsetUID
+}
+
+// retainedCredentialsCurrent re-checks the identities behind the deployed
+// declarative credentials that are kept while their bindings cannot be read.
+// The cached toolset and servers can lag behind a replacement, so the toolset
+// and every server whose credential is kept are read live and compared with
+// the UIDs the dispatcher recorded and its endpoint URL. A replacement or a
+// changed endpoint withdraws the dispatcher. So does a failed read: an
+// identity that cannot be confirmed keeps no credential.
+func (r *MCPToolsetReconciler) retainedCredentialsCurrent(
+	ctx context.Context, toolset *mcpv1alpha1.MCPToolset, deploy *appsv1.Deployment, deployed []codemode.Endpoint,
+	declarative map[string]bool, toolsetUID types.UID, keep keepDeployedCredential, unresolved []UnresolvedServer,
+) bool {
+	var identities map[string]backendIdentity
+	checkedToolset := false
+	for _, endpoint := range deployed {
+		if endpoint.Credential == nil || !declarative[endpoint.Server] || !keep(endpoint.Server, endpoint.Credential, true) {
+			continue
+		}
+		if !checkedToolset {
+			checkedToolset = true
+			if toolsetUID != toolset.UID ||
+				json.Unmarshal([]byte(deploy.Spec.Template.Annotations[backendIdentitiesAnnotation]), &identities) != nil {
+				return false
+			}
+			var live mcpv1alpha1.MCPToolset
+			err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(toolset), &live)
+			if err != nil || live.UID != toolsetUID || !live.DeletionTimestamp.IsZero() {
+				return false
+			}
+		}
+		identity, ok := identities[endpoint.Server]
+		if !ok || identity.UID == "" {
+			return false
+		}
+		outage := slices.ContainsFunc(unresolved, func(server UnresolvedServer) bool {
+			return server.Server == endpoint.Server && server.Reason == ResolveReasonNotReady
+		})
+		binding := backendCredentialBinding{Server: endpoint.Server, ServerUID: identity.UID, URL: endpoint.URL}
+		if err := r.verifyBackendCredentialRevision(ctx, toolset.Namespace, binding, identity, outage); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// sameServers reports whether recorded names exactly the servers in want.
+func sameServers(recorded map[string]bool, want []string) bool {
+	if len(recorded) != len(want) {
+		return false
+	}
+	for _, server := range want {
+		if !recorded[server] {
+			return false
+		}
+	}
+	return true
+}
+
+// deployedEndpointsCurrent compares a dispatcher's deployed endpoints with the
+// current ones. A server for which keepCredential is true keeps its deployed
+// credential. It consumes current.
+func deployedEndpointsCurrent(deployed []codemode.Endpoint, current map[string]codemode.Endpoint, declarative map[string]bool, keepCredential keepDeployedCredential) bool {
+	if len(deployed) != len(current) {
+		return false
+	}
+	for _, endpoint := range deployed {
+		want, ok := current[endpoint.Server]
+		if !ok || (want.URL != "" && want.URL != endpoint.URL) || want.CABundle != endpoint.CABundle ||
+			(!keepCredential(endpoint.Server, endpoint.Credential, declarative[endpoint.Server]) && !equalBackendCredential(want.Credential, endpoint.Credential)) {
+			return false
+		}
+		delete(current, endpoint.Server)
+	}
+	return len(current) == 0
 }
 
 // deleteDispatcherWorkload stops the dispatcher from serving by deleting its

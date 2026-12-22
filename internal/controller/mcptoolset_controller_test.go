@@ -19,7 +19,10 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -76,6 +79,139 @@ func (r credentialLookupErrorReader) Get(ctx context.Context, key client.ObjectK
 		return apierrors.NewTimeoutError("temporary credential lookup failure", 1)
 	}
 	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// bindingListErrorReader fails every binding List with err, or with a
+// temporary error when err is nil.
+type bindingListErrorReader struct {
+	client.Reader
+	err error
+}
+
+func (r bindingListErrorReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*mcpv1alpha1.MCPBackendCredentialBindingList); ok {
+		if r.err != nil {
+			return r.err
+		}
+		return apierrors.NewTimeoutError("temporary binding list failure", 1)
+	}
+	return r.Reader.List(ctx, list, opts...)
+}
+
+// serverGetErrorReader also fails every live MCPServer read.
+type serverGetErrorReader struct {
+	bindingListErrorReader
+}
+
+func (r serverGetErrorReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*mcpv1.MCPServer); ok {
+		return apierrors.NewTimeoutError("temporary server read failure", 1)
+	}
+	return r.bindingListErrorReader.Get(ctx, key, obj, opts...)
+}
+
+// toolsetGetErrorReader also fails every live MCPToolset read.
+type toolsetGetErrorReader struct {
+	bindingListErrorReader
+}
+
+func (r toolsetGetErrorReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*mcpv1alpha1.MCPToolset); ok {
+		return apierrors.NewTimeoutError("temporary toolset read failure", 1)
+	}
+	return r.bindingListErrorReader.Get(ctx, key, obj, opts...)
+}
+
+// staleClient serves earlier copies of some objects, like an informer cache
+// that has not caught up with their replacement.
+type staleClient struct {
+	client.Client
+	stale map[client.ObjectKey]client.Object
+}
+
+func (c staleClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if stale, ok := c.stale[key]; ok && reflect.TypeOf(stale) == reflect.TypeOf(obj) {
+		reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(stale.DeepCopyObject()).Elem())
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// bindingStatusErrorClient fails every binding status write.
+type bindingStatusErrorClient struct {
+	client.Client
+}
+
+func (c bindingStatusErrorClient) Status() client.SubResourceWriter {
+	return bindingStatusErrorWriter{SubResourceWriter: c.Client.Status()}
+}
+
+type bindingStatusErrorWriter struct {
+	client.SubResourceWriter
+}
+
+func (w bindingStatusErrorWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if _, ok := obj.(*mcpv1alpha1.MCPBackendCredentialBinding); ok {
+		return apierrors.NewTimeoutError("temporary binding status failure", 1)
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+// setGatewayAnnotation sets an annotation on the OpenShell gateway Secret, or
+// removes it when value is empty, and restores the previous state at cleanup.
+func setGatewayAnnotation(ctx context.Context, key, value string) {
+	secret := ensureOpenShellConfig(ctx)
+	previous, had := secret.Annotations[key]
+	update := func(value string, present bool) {
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
+		if present {
+			if secret.Annotations == nil {
+				secret.Annotations = map[string]string{}
+			}
+			secret.Annotations[key] = value
+		} else {
+			delete(secret.Annotations, key)
+		}
+		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+	}
+	update(value, value != "")
+	DeferCleanup(func() { update(previous, had) })
+}
+
+// markDispatcherAvailable reports a fully rolled out dispatcher, because
+// envtest runs no Deployment controller.
+func markDispatcherAvailable(ctx context.Context, key client.ObjectKey) *appsv1.Deployment {
+	var deploy appsv1.Deployment
+	Expect(k8sClient.Get(ctx, key, &deploy)).To(Succeed())
+	deploy.Status.ObservedGeneration = deploy.Generation
+	deploy.Status.Replicas = 1
+	deploy.Status.UpdatedReplicas = 1
+	deploy.Status.ReadyReplicas = 1
+	deploy.Status.AvailableReplicas = 1
+	deploy.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}}
+	Expect(k8sClient.Status().Update(ctx, &deploy)).To(Succeed())
+	return &deploy
+}
+
+// dispatcherService returns the current Service of a dispatcher.
+func dispatcherService(ctx context.Context, key client.ObjectKey) *corev1.Service {
+	var svc corev1.Service
+	Expect(k8sClient.Get(ctx, key, &svc)).To(Succeed())
+	return &svc
+}
+
+// expectDispatcherRetained checks that the dispatcher was neither replaced nor
+// stopped.
+func expectDispatcherRetained(ctx context.Context, key client.ObjectKey, deploy *appsv1.Deployment, svc *corev1.Service) {
+	var retainedSvc corev1.Service
+	Expect(k8sClient.Get(ctx, key, &retainedSvc)).To(Succeed())
+	Expect(retainedSvc.UID).To(Equal(svc.UID))
+	Expect(retainedSvc.DeletionTimestamp).To(BeNil())
+	var retained appsv1.Deployment
+	Expect(k8sClient.Get(ctx, key, &retained)).To(Succeed())
+	Expect(retained.UID).To(Equal(deploy.UID))
+	Expect(retained.Generation).To(Equal(deploy.Generation))
+	Expect(retained.DeletionTimestamp).To(BeNil())
 }
 
 // dispatcherKey is the key of a toolset's dispatcher resources in the
@@ -643,6 +779,590 @@ var _ = Describe("MCPToolset Controller", func() {
 			Entry("runner image", "missing-runner-image", func(r *MCPToolsetReconciler) { r.RunnerImage = "" }),
 			Entry("dispatcher image", "missing-dispatcher-image", func(r *MCPToolsetReconciler) { r.DispatcherImage = "" }),
 		)
+
+		DescribeTable("pins a declarative credential binding and withdraws obsolete approval", func(change string) {
+			name := "declarative-binding-" + change
+			backendName := name + "-backend"
+			endpointURL := fmt.Sprintf("https://%s.default.svc:8443/mcp", backendName)
+			binding := &mcpv1alpha1.MCPBackendCredentialBinding{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
+					Toolset: name, Server: backendName, URL: endpointURL,
+					Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND",
+				},
+				Status: mcpv1alpha1.MCPBackendCredentialBindingStatus{
+					Approval: &mcpv1alpha1.MCPBackendCredentialBindingApproval{ToolsetUID: "untrusted", ServerUID: "untrusted"},
+				},
+			}
+			Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
+			bindingKey := client.ObjectKeyFromObject(binding)
+			Expect(binding.Status.Approval).To(BeNil())
+			setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["`+toolsetTestNamespace+`"]}`)
+
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName) })
+			toolsetKey := client.ObjectKeyFromObject(toolset)
+			r := newToolsetReconciler()
+			req := reconcile.Request{Namespace: toolsetKey.Namespace, Name: toolsetKey.Name}
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, bindingKey, binding)).To(Succeed())
+			Expect(binding.Status.Approval).To(BeNil())
+
+			createReadyServer(ctx, backendName, endpointURL)
+			var backend mcpv1.MCPServer
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: toolsetTestNamespace, Name: backendName}, &backend)).To(Succeed())
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, bindingKey, binding)).To(Succeed())
+			wantApproval := &mcpv1alpha1.MCPBackendCredentialBindingApproval{ToolsetUID: toolset.UID, ServerUID: backend.UID}
+			Expect(binding.Status.Approval).To(Equal(wantApproval))
+			Expect(meta.IsStatusConditionTrue(binding.Status.Conditions, ConditionTypeApproved)).To(BeTrue())
+			deployment := &appsv1.Deployment{}
+			dispatcher := dispatcherKey(name)
+			Expect(k8sClient.Get(ctx, dispatcher, deployment)).To(Succeed())
+			Expect(deployment.Spec.Template.Spec.Containers[0].Env).To(ContainElement(SatisfyAll(
+				HaveField("Name", envDispEndpoints), HaveField("Value", ContainSubstring(`"provider":"backend-dev"`)),
+			)))
+			edited := binding.DeepCopy()
+			edited.Spec.Provider = "other-provider"
+			Expect(k8sClient.Update(ctx, edited)).To(MatchError(apierrors.IsInvalid, "immutable binding"))
+
+			switch change {
+			case "backend":
+				Expect(k8sClient.Delete(ctx, &backend)).To(Succeed())
+				createReadyServer(ctx, backendName, endpointURL)
+			case "toolset":
+				Expect(k8sClient.Get(ctx, toolsetKey, toolset)).To(Succeed())
+				toolset.Finalizers = nil
+				Expect(k8sClient.Update(ctx, toolset)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, toolset)).To(Succeed())
+				replacement := &mcpv1alpha1.MCPToolset{Name: name, Namespace: toolsetTestNamespace, Spec: toolset.Spec}
+				Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
+			case "revoke":
+				Expect(k8sClient.Delete(ctx, binding)).To(Succeed())
+			case "duplicate":
+				duplicate := &mcpv1alpha1.MCPBackendCredentialBinding{
+					Name: name + "-other", Namespace: toolsetTestNamespace, Spec: binding.Spec,
+				}
+				Expect(k8sClient.Create(ctx, duplicate)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, duplicate) })
+			case "undelegate":
+				setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["other-namespace"]}`)
+			case "url":
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&backend), &backend)).To(Succeed())
+				markToolsetBackendVerified(ctx, &backend, strings.Replace(endpointURL, ":8443", ":9443", 1))
+			case "ca-bundle":
+				// The URL stays the same, but provider authentication cannot
+				// carry a backend CA bundle.
+				secret := &corev1.Secret{
+					Name: name, Namespace: toolsetTestNamespace,
+					Data: map[string][]byte{caBundleKey: generateSelfSignedCAPEMOnly()},
+				}
+				Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, secret) })
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&backend), &backend)).To(Succeed())
+				backend.Spec.Transport = &mcpv1.TransportConfig{TLS: &mcpv1.TLSClientConfig{
+					Enabled: true, CABundleSecret: &mcpv1.SecretReference{Name: name},
+				}}
+				Expect(k8sClient.Update(ctx, &backend)).To(Succeed())
+				markToolsetBackendVerified(ctx, &backend, endpointURL)
+			case "unreferenced", "unreferenced-after-denial":
+				if change == "unreferenced-after-denial" {
+					// An earlier denial is replaced as well.
+					setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["other-namespace"]}`)
+					_, err = r.Reconcile(ctx, req)
+					Expect(err).NotTo(HaveOccurred())
+					Expect(k8sClient.Get(ctx, bindingKey, binding)).To(Succeed())
+					Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(
+						HaveField("Reason", ReasonProviderNotDelegated))
+				}
+				Expect(k8sClient.Get(ctx, toolsetKey, toolset)).To(Succeed())
+				toolset.Spec.Servers = []string{name + "-other-backend"}
+				Expect(k8sClient.Update(ctx, toolset)).To(Succeed())
+			}
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, dispatcher, &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed"))
+			if change != "revoke" {
+				Expect(k8sClient.Get(ctx, bindingKey, binding)).To(Succeed())
+				Expect(binding.Status.Approval).To(Equal(wantApproval))
+			}
+			if change == "backend" || change == "toolset" {
+				Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(SatisfyAll(
+					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonBackendCredentialStale)))
+			}
+			// The pin is kept, but the binding no longer reports approval.
+			if change == "url" || change == "ca-bundle" {
+				Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(SatisfyAll(
+					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonBackendCredentialInvalid)))
+			}
+			if change == "unreferenced" || change == "unreferenced-after-denial" {
+				Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(SatisfyAll(
+					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonBackendCredentialPending)))
+			}
+			if change == "duplicate" {
+				for _, key := range []client.ObjectKey{bindingKey, {Namespace: toolsetTestNamespace, Name: name + "-other"}} {
+					var conflicting mcpv1alpha1.MCPBackendCredentialBinding
+					Expect(k8sClient.Get(ctx, key, &conflicting)).To(Succeed())
+					Expect(meta.FindStatusCondition(conflicting.Status.Conditions, ConditionTypeApproved)).To(SatisfyAll(
+						HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonBackendCredentialConflict)))
+				}
+			}
+			if change == "undelegate" {
+				approved := meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)
+				Expect(approved).To(HaveField("Status", metav1.ConditionFalse))
+				Expect(approved).To(HaveField("Reason", ReasonProviderNotDelegated))
+				Expect(k8sClient.Get(ctx, toolsetKey, toolset)).To(Succeed())
+				Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(
+					HaveField("Reason", ReasonInvalidBackendCredentials))
+			}
+			finishTestForegroundDeletion(ctx, dispatcher, &appsv1.Deployment{})
+			if change == "revoke" {
+				_, err = r.Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, dispatcher, deployment)).To(Succeed())
+				Expect(deployment.Spec.Template.Spec.Containers[0].Env).To(ContainElement(SatisfyAll(
+					HaveField("Name", envDispEndpoints), HaveField("Value", Not(ContainSubstring(`"credential"`))),
+				)))
+			}
+		},
+			Entry("when the backend is recreated", "backend"),
+			Entry("when the toolset is recreated", "toolset"),
+			Entry("when the binding is deleted", "revoke"),
+			Entry("when a conflicting binding is added", "duplicate"),
+			Entry("when the provider delegation is removed", "undelegate"),
+			Entry("when the server verifies a different endpoint", "url"),
+			Entry("when the server verifies a CA bundle for the same endpoint", "ca-bundle"),
+			Entry("when the toolset no longer references the server", "unreferenced"),
+			Entry("when the toolset no longer references the server of a denied binding", "unreferenced-after-denial"),
+		)
+
+		It("reports a binding for a server the toolset never referenced as pending", func() {
+			const name = "never-referenced-binding"
+			backendName := name + "-backend"
+			createReadyServer(ctx, backendName, fmt.Sprintf("http://%s.default.svc:8080/mcp", backendName))
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName) })
+			binding := &mcpv1alpha1.MCPBackendCredentialBinding{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
+					Toolset: name, Server: name + "-other-backend", URL: "https://elsewhere.default.svc:8443/mcp",
+					Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND",
+				},
+			}
+			Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
+			_, err := newToolsetReconciler().Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(binding), binding)).To(Succeed())
+			Expect(binding.Status.Approval).To(BeNil())
+			Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonBackendCredentialPending)))
+		})
+
+		DescribeTable("denies a declarative binding whose provider is not delegated to its namespace", func(name, delegation, reason string) {
+			backendName := name + "-backend"
+			endpointURL := fmt.Sprintf("https://%s.default.svc:8443/mcp", backendName)
+			setGatewayAnnotation(ctx, providerNamespacesAnnotation, delegation)
+			createReadyServer(ctx, backendName, endpointURL)
+			binding := &mcpv1alpha1.MCPBackendCredentialBinding{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
+					Toolset: name, Server: backendName, URL: endpointURL,
+					Provider: "other-tenant-provider", TokenEnv: "MCPLO_TOOL_BACKEND",
+				},
+			}
+			Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName) })
+
+			_, err := newToolsetReconciler().Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), &appsv1.Deployment{})).To(MatchError(apierrors.IsNotFound, "no dispatcher"))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(toolset), toolset)).To(Succeed())
+			ready := meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)
+			Expect(ready).To(HaveField("Status", metav1.ConditionFalse))
+			Expect(ready).To(HaveField("Reason", ReasonInvalidBackendCredentials))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(binding), binding)).To(Succeed())
+			Expect(binding.Status.Approval).To(BeNil())
+			approved := meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)
+			Expect(approved).To(HaveField("Status", metav1.ConditionFalse))
+			Expect(approved).To(HaveField("Reason", reason))
+			if reason == ReasonInvalidProviderDelegation {
+				Expect(approved).To(HaveField("Message", invalidProviderDelegationMessage))
+			}
+			// Status is tenant-visible: it never names delegations of others.
+			for _, message := range []string{approved.Message, ready.Message} {
+				for _, foreign := range []string{"tenant-m", "secret-tenant-provider", "Secret_Tenant"} {
+					Expect(message).NotTo(ContainSubstring(foreign))
+				}
+			}
+		},
+			Entry("without a delegation", "undelegated-binding", "", ReasonProviderNotDelegated),
+			Entry("when delegated to another namespace", "foreign-binding", `{"other-tenant-provider":["tenant-m"]}`, ReasonProviderNotDelegated),
+			Entry("when the delegation is malformed", "malformed-binding", `["other-tenant-provider"]`, ReasonInvalidProviderDelegation),
+			Entry("when another tenant's delegation is invalid", "invalid-foreign-binding",
+				`{"other-tenant-provider":["tenant-m"],"secret-tenant-provider":["Secret_Tenant"]}`, ReasonInvalidProviderDelegation),
+		)
+
+		It("keeps unbound and annotation-bound toolsets serving when the delegation is malformed", func() {
+			const unbound, legacy = "malformed-unbound", "malformed-legacy"
+			const unboundBackend, legacyBackend = unbound + "-backend", legacy + "-backend"
+			legacyURL := fmt.Sprintf("https://%s.default.svc:8443/mcp", legacyBackend)
+			createReadyServer(ctx, unboundBackend, "http://malformed-unbound-backend.default.svc:8080/mcp")
+			createReadyServer(ctx, legacyBackend, legacyURL)
+			DeferCleanup(func() { deleteToolsetResources(ctx, unbound, unboundBackend) })
+			DeferCleanup(func() { deleteToolsetResources(ctx, legacy, legacyBackend) })
+			r := newToolsetReconciler()
+			toolsets := make([]*mcpv1alpha1.MCPToolset, 0, 2)
+			for name, backend := range map[string]string{unbound: unboundBackend, legacy: legacyBackend} {
+				toolset := &mcpv1alpha1.MCPToolset{
+					Name: name, Namespace: toolsetTestNamespace,
+					Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+				}
+				Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+				toolsets = append(toolsets, toolset)
+			}
+			var backend mcpv1.MCPServer
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: toolsetTestNamespace, Name: legacyBackend}, &backend)).To(Succeed())
+			legacyToolset := toolsets[slices.IndexFunc(toolsets, func(t *mcpv1alpha1.MCPToolset) bool { return t.Name == legacy })]
+			annotation, err := json.Marshal([]backendCredentialBinding{{
+				Namespace: toolsetTestNamespace, Toolset: legacy, ToolsetUID: legacyToolset.UID,
+				Server: legacyBackend, ServerUID: backend.UID, URL: legacyURL,
+				Provider: "legacy-provider", TokenEnv: "MCPLO_TOOL_LEGACY",
+			}})
+			Expect(err).NotTo(HaveOccurred())
+			setGatewayAnnotation(ctx, backendCredentialsAnnotation, string(annotation))
+
+			deployments := map[string]*appsv1.Deployment{}
+			services := map[string]*corev1.Service{}
+			for _, toolset := range toolsets {
+				req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+				_, err := r.Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				deployments[toolset.Name] = markDispatcherAvailable(ctx, dispatcherKey(toolset.Name))
+				_, err = r.Reconcile(ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				services[toolset.Name] = dispatcherService(ctx, dispatcherKey(toolset.Name))
+			}
+
+			setGatewayAnnotation(ctx, providerNamespacesAnnotation, "{not json")
+			for _, toolset := range toolsets {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)})
+				Expect(err).NotTo(HaveOccurred())
+				expectDispatcherRetained(ctx, dispatcherKey(toolset.Name), deployments[toolset.Name], services[toolset.Name])
+				Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(toolset), toolset)).To(Succeed())
+				Expect(meta.IsStatusConditionTrue(toolset.Status.Conditions, ConditionTypeReady)).To(BeTrue())
+			}
+		})
+
+		DescribeTable("keeps a credentialed dispatcher when listing bindings fails temporarily", func(declarative bool, change string) {
+			name := "binding-list-retry-annotation"
+			if declarative {
+				name = "binding-list-retry-declarative"
+			}
+			if change != "" {
+				name += "-" + change
+			}
+			backendName := name + "-backend"
+			endpointURL := fmt.Sprintf("https://%s.default.svc:8443/mcp", backendName)
+			createReadyServer(ctx, backendName, endpointURL)
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName) })
+			credential := codemode.BackendCredential{Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND"}
+			if declarative {
+				setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["`+toolsetTestNamespace+`"]}`)
+				binding := &mcpv1alpha1.MCPBackendCredentialBinding{
+					Name: name, Namespace: toolsetTestNamespace,
+					Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
+						Toolset: name, Server: backendName, URL: endpointURL,
+						Provider: credential.Provider, TokenEnv: credential.TokenEnv,
+					},
+				}
+				Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+				DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
+			} else {
+				var backend mcpv1.MCPServer
+				Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: toolsetTestNamespace, Name: backendName}, &backend)).To(Succeed())
+				annotation, err := json.Marshal([]backendCredentialBinding{{
+					Namespace: toolsetTestNamespace, Toolset: name, ToolsetUID: toolset.UID,
+					Server: backendName, ServerUID: backend.UID, URL: endpointURL, BackendCredential: credential,
+				}})
+				Expect(err).NotTo(HaveOccurred())
+				setGatewayAnnotation(ctx, backendCredentialsAnnotation, string(annotation))
+			}
+
+			r := newToolsetReconciler()
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			deploy := markDispatcherAvailable(ctx, dispatcherKey(name))
+			Expect(deploy.Spec.Template.Spec.Containers[0].Env).To(ContainElement(SatisfyAll(
+				HaveField("Name", envDispEndpoints), HaveField("Value", ContainSubstring(`"provider":"backend-dev"`)),
+			)))
+			if declarative {
+				Expect(deploy.Spec.Template.Annotations).To(HaveKeyWithValue(declarativeCredentialsAnnotation,
+					`{"toolsetUID":"`+string(toolset.UID)+`","servers":["`+backendName+`"]}`))
+			} else {
+				Expect(deploy.Spec.Template.Annotations).NotTo(HaveKey(declarativeCredentialsAnnotation))
+			}
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			svc := dispatcherService(ctx, dispatcherKey(name))
+
+			switch change {
+			case "undelegated":
+				// The delegation is read with the gateway Secret, so its
+				// removal applies even though the bindings cannot be read.
+				setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["other-namespace"]}`)
+			case "annotation-removed":
+				// The gateway annotation is read even while bindings cannot
+				// be, so a removed entry is withdrawn. The provider stays
+				// delegated, which must not retain the credential.
+				setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["`+toolsetTestNamespace+`"]}`)
+				setGatewayAnnotation(ctx, backendCredentialsAnnotation, "")
+			case "server-recreated":
+				// The cache still shows the old server, so only the live read
+				// reveals the replacement, which was never approved.
+				var old mcpv1.MCPServer
+				serverKey := client.ObjectKey{Namespace: toolsetTestNamespace, Name: backendName}
+				Expect(k8sClient.Get(ctx, serverKey, &old)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, &old)).To(Succeed())
+				createReadyServer(ctx, backendName, endpointURL)
+				r.Client = staleClient{Client: k8sClient, stale: map[client.ObjectKey]client.Object{serverKey: &old}}
+			case "toolset-recreated":
+				var old mcpv1alpha1.MCPToolset
+				Expect(k8sClient.Get(ctx, req.NamespacedName, &old)).To(Succeed())
+				stripped := old.DeepCopy()
+				stripped.Finalizers = nil
+				Expect(k8sClient.Update(ctx, stripped)).To(Succeed())
+				Expect(k8sClient.Delete(ctx, stripped)).To(Succeed())
+				replacement := &mcpv1alpha1.MCPToolset{Name: name, Namespace: toolsetTestNamespace, Spec: old.Spec}
+				Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
+				r.Client = staleClient{Client: k8sClient, stale: map[client.ObjectKey]client.Object{req.NamespacedName: &old}}
+			}
+			r.APIReader = bindingListErrorReader{Reader: k8sClient}
+			switch change {
+			case "server-unreadable":
+				r.APIReader = serverGetErrorReader{bindingListErrorReader{Reader: k8sClient}}
+			case "toolset-unreadable":
+				r.APIReader = toolsetGetErrorReader{bindingListErrorReader{Reader: k8sClient}}
+			}
+			_, err = r.Reconcile(ctx, req)
+			if change == "toolset-recreated" {
+				// The stale toolset cannot record its status.
+				Expect(err).To(HaveOccurred())
+			} else {
+				Expect(err).To(MatchError(errRetryBackendCredentialLookup))
+			}
+			if change != "" {
+				Expect(k8sClient.Get(ctx, dispatcherKey(name), &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed"))
+				finishTestForegroundDeletion(ctx, dispatcherKey(name), &appsv1.Deployment{})
+				return
+			}
+			expectDispatcherRetained(ctx, dispatcherKey(name), deploy, svc)
+		},
+			Entry("for a gateway annotation binding", false, ""),
+			Entry("for a declarative binding", true, ""),
+			Entry("unless the declarative provider is no longer delegated", true, "undelegated"),
+			Entry("unless the gateway annotation entry was removed", false, "annotation-removed"),
+			Entry("unless the server was recreated", true, "server-recreated"),
+			Entry("unless the toolset was recreated", true, "toolset-recreated"),
+			Entry("unless the server cannot be read either", true, "server-unreadable"),
+			Entry("unless the toolset cannot be read either", true, "toolset-unreadable"),
+		)
+
+		DescribeTable("re-checks a toolset whose bindings cannot be read", func(name string, listErr error) {
+			backendName := name + "-backend"
+			createReadyServer(ctx, backendName, fmt.Sprintf("http://%s.default.svc:8080/mcp", backendName))
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName) })
+			r := newToolsetReconciler()
+			r.APIReader = bindingListErrorReader{Reader: k8sClient, err: listErr}
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(result.RequeueAfter).To(Equal(credentialLookupRequeueAfter))
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), &appsv1.Deployment{})).To(MatchError(apierrors.IsNotFound, "no dispatcher"))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(toolset), toolset)).To(Succeed())
+			Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonInvalidBackendCredentials)))
+		},
+			Entry("without access", "binding-list-forbidden",
+				apierrors.NewForbidden(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpbackendcredentialbindings"}, "", errors.New("denied"))),
+			Entry("after the CRD was removed", "binding-list-not-found",
+				apierrors.NewNotFound(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpbackendcredentialbindings"}, "")),
+		)
+
+		It("keeps other servers serving while a binding waits for its server", func() {
+			const name = "pending-binding"
+			const ready, waiting = name + "-ready", name + "-waiting"
+			readyURL := fmt.Sprintf("https://%s.default.svc:8443/mcp", ready)
+			waitingURL := fmt.Sprintf("https://%s.default.svc:8443/mcp", waiting)
+			createReadyServer(ctx, ready, readyURL)
+			createReadyServer(ctx, waiting, waitingURL)
+			setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["`+toolsetTestNamespace+`"]}`)
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{ready, waiting}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, ready, waiting) })
+			r := newToolsetReconciler()
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			deploy := markDispatcherAvailable(ctx, dispatcherKey(name))
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			svc := dispatcherService(ctx, dispatcherKey(name))
+
+			// The waiting server has an outage, and a binding for it is
+			// created before it recovers.
+			var backend mcpv1.MCPServer
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: toolsetTestNamespace, Name: waiting}, &backend)).To(Succeed())
+			markToolsetBackendUnavailable(ctx, &backend)
+			binding := &mcpv1alpha1.MCPBackendCredentialBinding{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
+					Toolset: name, Server: waiting, URL: waitingURL,
+					Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND",
+				},
+			}
+			Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			expectDispatcherRetained(ctx, dispatcherKey(name), deploy, svc)
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(binding), binding)).To(Succeed())
+			Expect(binding.Status.Approval).To(BeNil())
+			Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonBackendCredentialPending)))
+			Expect(k8sClient.Get(ctx, req.NamespacedName, toolset)).To(Succeed())
+			Expect(toolset.Status.ExecuteEndpoint).To(BeEmpty())
+			Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonServersNotResolved),
+				HaveField("Message", ContainSubstring(waiting))))
+
+			// Once verified, the server is served only with its credential:
+			// the dispatcher is replaced before it serves the new endpoint.
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: toolsetTestNamespace, Name: waiting}, &backend)).To(Succeed())
+			markToolsetBackendVerified(ctx, &backend, waitingURL)
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed"))
+			finishTestForegroundDeletion(ctx, dispatcherKey(name), &appsv1.Deployment{})
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			var replacement appsv1.Deployment
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), &replacement)).To(Succeed())
+			endpoints, err := codemode.UnmarshalEndpoints(replacement.Spec.Template.Spec.Containers[0].Env[slices.IndexFunc(
+				replacement.Spec.Template.Spec.Containers[0].Env, func(env corev1.EnvVar) bool { return env.Name == envDispEndpoints })].Value)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(endpoints).To(ContainElement(SatisfyAll(
+				HaveField("Server", waiting), HaveField("Credential", Not(BeNil())))))
+			Expect(replacement.Spec.Template.Annotations).To(HaveKeyWithValue(declarativeCredentialsAnnotation,
+				`{"toolsetUID":"`+string(toolset.UID)+`","servers":["`+waiting+`"]}`))
+		})
+
+		It("retries a failed binding status write without relaxing the denial", func() {
+			const name = "binding-status-retry"
+			backendName := name + "-backend"
+			endpointURL := fmt.Sprintf("https://%s.default.svc:8443/mcp", backendName)
+			createReadyServer(ctx, backendName, endpointURL)
+			setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["other-namespace"]}`)
+			binding := &mcpv1alpha1.MCPBackendCredentialBinding{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
+					Toolset: name, Server: backendName, URL: endpointURL,
+					Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND",
+				},
+			}
+			Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName) })
+			r := newToolsetReconciler()
+			r.Client = bindingStatusErrorClient{Client: k8sClient}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).To(MatchError(ContainSubstring("temporary binding status failure")))
+			Expect(err).NotTo(MatchError(errRetryBackendCredentialLookup))
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), &appsv1.Deployment{})).To(MatchError(apierrors.IsNotFound, "no dispatcher"))
+			Expect(k8sClient.Get(ctx, req.NamespacedName, toolset)).To(Succeed())
+			Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonInvalidBackendCredentials)))
+
+			// The retry records the denial once the write succeeds.
+			_, err = newToolsetReconciler().Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(binding), binding)).To(Succeed())
+			Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(
+				HaveField("Reason", ReasonProviderNotDelegated))
+		})
+
+		It("withdraws the toolset when a binding does not match a verified endpoint", func() {
+			const name = "mismatched-binding"
+			backendName := name + "-backend"
+			createReadyServer(ctx, backendName, fmt.Sprintf("https://%s.default.svc:8443/mcp", backendName))
+			setGatewayAnnotation(ctx, providerNamespacesAnnotation, `{"backend-dev":["`+toolsetTestNamespace+`"]}`)
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backendName}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backendName) })
+			r := newToolsetReconciler()
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			_, err := r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			markDispatcherAvailable(ctx, dispatcherKey(name))
+			binding := &mcpv1alpha1.MCPBackendCredentialBinding{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
+					Toolset: name, Server: backendName, URL: "https://elsewhere.default.svc:8443/mcp",
+					Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND",
+				},
+			}
+			Expect(k8sClient.Create(ctx, binding)).To(Succeed())
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, binding) })
+			_, err = r.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, dispatcherKey(name), &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed"))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(binding), binding)).To(Succeed())
+			Expect(meta.FindStatusCondition(binding.Status.Conditions, ConditionTypeApproved)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonBackendCredentialInvalid)))
+			Expect(k8sClient.Get(ctx, req.NamespacedName, toolset)).To(Succeed())
+			Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(
+				HaveField("Reason", ReasonInvalidBackendCredentials))
+			finishTestForegroundDeletion(ctx, dispatcherKey(name), &appsv1.Deployment{})
+		})
 
 		DescribeTable("retains a credentialed dispatcher only while its configuration stays current", func(change string) {
 			name := "outage-bound-toolset-" + change
