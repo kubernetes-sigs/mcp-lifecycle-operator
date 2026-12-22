@@ -1,5 +1,7 @@
 # mcp-lifecycle-operator
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-kubernetes-sigs-mcp-lifecycle-operator-9358a51b/badge.svg)](https://www.tensorblock.co/mcp/servers/github-kubernetes-sigs-mcp-lifecycle-operator-9358a51b)
+
 A Kubernetes operator that provides a declarative API to deploy, manage, and safely roll out MCP Servers, handling their full lifecycle with production-grade automation and ecosystem integrations.
 
 `MCPServer` has a GA `mcp.x-k8s.io/v1` API. The older `v1beta1` and `v1alpha1` versions remain served for existing clients; use `v1` for new manifests. `MCPGatewayBinding` remains `v1alpha1`.
