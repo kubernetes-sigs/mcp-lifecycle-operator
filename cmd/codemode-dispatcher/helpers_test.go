@@ -302,9 +302,15 @@ func TestRunDispatcherStopsSweepBeforeClosingGateway(t *testing.T) {
 	served := make(chan error, 1)
 	go func() { served <- runDispatcher(shutdown, testDispatcher(exec), listener, logr.Discard()) }()
 
+	// A dedicated transport lets the test close its idle keep-alive connections.
+	// http.Server.Shutdown treats a connection that never sent a request as idle
+	// only after 5s, which is as long as the whole test may run.
+	transport := &http.Transport{}
+	defer transport.CloseIdleConnections()
 	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "v0"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             "http://" + listener.Addr().String() + mcpPath,
+		HTTPClient:           &http.Client{Transport: transport},
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {
@@ -313,6 +319,7 @@ func TestRunDispatcherStopsSweepBeforeClosingGateway(t *testing.T) {
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
 	}
+	transport.CloseIdleConnections()
 	select {
 	case <-exec.sweepStarted:
 	case <-ctx.Done():
