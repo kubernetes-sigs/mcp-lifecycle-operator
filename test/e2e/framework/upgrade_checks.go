@@ -328,36 +328,18 @@ func MCPServerReadyAtGeneration(server *mcpv1.MCPServer) bool {
 	return true
 }
 
+// Bounds for the post-upgrade v1 read. Each GET gets its own short deadline so
+// one request stuck on the webhook Service cutover cannot use up the window.
+const (
+	upgradeV1ReadAttemptTimeout = 2 * time.Second
+	upgradeV1ReadTimeout        = 30 * time.Second
+)
+
 // CheckUpgradeV1Read checks legacy-supported desired data before any post-upgrade write.
 // Use the native typed v1 client without invoking a Go API conversion.
 func CheckUpgradeV1Read(ctx context.Context, r ResourceGetter, ids UpgradeResources) error {
-	server := &mcpv1.MCPServer{}
-	var lastRefusal error
-	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 5*time.Second, true, func(ctx context.Context) (bool, error) {
-		err := r.Get(ctx, ids.Name, ids.Namespace, server)
-		if err == nil {
-			return true, nil
-		}
-		// API Status serialization loses net.OpError. Match only the observed
-		// conversion transport refusal during Service cutover, not conversion failures.
-		var status apierrors.APIStatus
-		if errors.As(err, &status) {
-			s := status.Status()
-			if s.Code == 500 && s.Reason == metav1.StatusReasonUnknown &&
-				strings.HasPrefix(s.Message, "conversion webhook for ") &&
-				strings.Contains(s.Message, ` failed: Post "https://`) &&
-				strings.Contains(s.Message, `/convert?`) && strings.Contains(s.Message, ": dial tcp ") &&
-				strings.HasSuffix(s.Message, ": connect: connection refused") {
-				lastRefusal = err
-				return false, nil
-			}
-		}
-		return false, err
-	})
+	server, err := readUpgradeV1MCPServer(ctx, r, ids, upgradeV1ReadAttemptTimeout, upgradeV1ReadTimeout)
 	if err != nil {
-		if wait.Interrupted(err) {
-			err = errors.Join(err, lastRefusal)
-		}
 		return fmt.Errorf("read upgraded MCPServer through v1: %w", err)
 	}
 	if string(server.GetUID()) != ids.MCPServerUID || server.GetName() != ids.Name || server.GetNamespace() != ids.Namespace || server.GetGeneration() != ids.Generation {
@@ -411,6 +393,69 @@ func CheckUpgradeV1Read(ctx context.Context, r ResourceGetter, ids UpgradeResour
 		}
 	}
 	return nil
+}
+
+// readUpgradeV1MCPServer reads the MCPServer through v1 within window, giving each
+// GET its own attempt deadline. It retries only GETs that hit that deadline or
+// the conversion webhook Service cutover refusal; every other error is final.
+// When the window or the caller ends, the error keeps the last refusal and the
+// last attempt timeout, so a later timeout cannot hide an earlier refusal.
+func readUpgradeV1MCPServer(ctx context.Context, r ResourceGetter, ids UpgradeResources, attempt, window time.Duration) (*mcpv1.MCPServer, error) {
+	var server *mcpv1.MCPServer
+	var lastRefusal, lastTimeout error
+	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, window, true, func(ctx context.Context) (bool, error) {
+		attemptCtx, cancel := context.WithTimeout(ctx, attempt)
+		defer cancel()
+		got := &mcpv1.MCPServer{}
+		err := r.Get(attemptCtx, ids.Name, ids.Namespace, got)
+		switch {
+		case err == nil:
+			server = got
+			return true, nil
+		case isConversionCutoverRefusal(err):
+			lastRefusal = err
+			return false, nil
+		case ctx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)):
+			// The window or the caller ended mid-GET. Keep the last retryable
+			// causes; the poll reports the interruption.
+			if lastRefusal == nil && lastTimeout == nil {
+				lastTimeout = err
+			}
+			return false, nil
+		case attemptCtx.Err() != nil && errors.Is(err, context.DeadlineExceeded):
+			lastTimeout = fmt.Errorf("v1 GET exceeded its %s attempt deadline: %w", attempt, err)
+			return false, nil
+		default:
+			return false, err
+		}
+	})
+	if err != nil {
+		if wait.Interrupted(err) {
+			if lastRefusal != nil {
+				lastRefusal = fmt.Errorf("last conversion cutover refusal: %w", lastRefusal)
+			}
+			err = errors.Join(err, lastRefusal, lastTimeout)
+		}
+		return nil, err
+	}
+	return server, nil
+}
+
+// isConversionCutoverRefusal reports the conversion webhook transport refusal
+// seen while the webhook Service moves to the new manager pod. API Status
+// serialization loses net.OpError, so match only that observed message and not
+// conversion failures.
+func isConversionCutoverRefusal(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return false
+	}
+	s := status.Status()
+	return s.Code == 500 && s.Reason == metav1.StatusReasonUnknown &&
+		strings.HasPrefix(s.Message, "conversion webhook for ") &&
+		strings.Contains(s.Message, ` failed: Post "https://`) &&
+		strings.Contains(s.Message, `/convert?`) && strings.Contains(s.Message, ": dial tcp ") &&
+		strings.HasSuffix(s.Message, ": connect: connection refused")
 }
 
 // ValidateMCPInitializeResponse validates a JSON-RPC initialize result in JSON or SSE form.

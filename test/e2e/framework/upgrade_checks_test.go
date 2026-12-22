@@ -387,6 +387,124 @@ func TestCheckUpgradeV1ReadRefusalBoundedByContext(t *testing.T) {
 	}
 }
 
+// hangingV1Reader fails the first refusals GETs with err, then blocks the next
+// hangs GETs until their context ends, like a conversion request stuck on a
+// webhook endpoint that is going away.
+type hangingV1Reader struct {
+	migrationSampleReader
+	refusals  int
+	err       error
+	hangs     int
+	calls     int
+	deadlines []time.Duration
+}
+
+func (r *hangingV1Reader) Get(ctx context.Context, name, namespace string, obj k8s.Object) error {
+	r.calls++
+	if deadline, ok := ctx.Deadline(); ok {
+		r.deadlines = append(r.deadlines, time.Until(deadline))
+	}
+	if r.calls <= r.refusals {
+		return r.err
+	}
+	if r.calls <= r.refusals+r.hangs {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return r.migrationSampleReader.Get(ctx, name, namespace, obj)
+}
+
+func TestReadUpgradeV1MCPServerRetriesHungAttempt(t *testing.T) {
+	const attempt = 50 * time.Millisecond
+	reader := &hangingV1Reader{migrationSampleReader: migrationSampleReader{&sampleClient{v1: unstructured.Unstructured{Object: map[string]any{}}}}, hangs: 1}
+	if _, err := readUpgradeV1MCPServer(t.Context(), reader, UpgradeResources{}, attempt, 5*time.Second); err != nil {
+		t.Fatalf("hung attempt was not retried: %v", err)
+	}
+	if reader.calls != 2 || len(reader.deadlines) != reader.calls {
+		t.Fatalf("calls=%d deadlines=%d, want one hung attempt and one retry, each with a deadline", reader.calls, len(reader.deadlines))
+	}
+	for _, remaining := range reader.deadlines {
+		if remaining > attempt {
+			t.Fatalf("attempt deadline %s exceeds per-attempt timeout %s", remaining, attempt)
+		}
+	}
+}
+
+func TestReadUpgradeV1MCPServerHungAttemptsBounded(t *testing.T) {
+	refusal := &apierrors.StatusError{ErrStatus: metav1.Status{Code: 500, Reason: metav1.StatusReasonUnknown, Message: conversionRefusal}}
+	for _, tc := range []struct {
+		name     string
+		refusals int
+		cancel   bool
+		want     error
+		attempt  time.Duration
+	}{
+		{"deadline", 0, false, context.DeadlineExceeded, time.Minute},
+		{"cancellation", 0, true, context.Canceled, time.Minute},
+		{"refusal then deadline", 1, false, context.DeadlineExceeded, time.Minute},
+		{"refusal then cancellation", 1, true, context.Canceled, time.Minute},
+		// Attempt deadlines shorter than the caller deadline: later attempt
+		// timeouts must not hide the earlier refusal.
+		{"refusal then attempt timeouts then deadline", 1, false, context.DeadlineExceeded, 20 * time.Millisecond},
+		{"refusal then attempt timeouts then cancellation", 1, true, context.Canceled, 20 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+			defer cancel()
+			if tc.cancel {
+				timer := time.AfterFunc(250*time.Millisecond, cancel)
+				defer timer.Stop()
+			}
+			reader := &hangingV1Reader{migrationSampleReader: migrationSampleReader{&sampleClient{}}, refusals: tc.refusals, err: refusal, hangs: 1 << 30}
+			start := time.Now()
+			// A one minute attempt deadline makes the caller context end the
+			// read mid-GET; a short one makes GETs time out and retry until
+			// the caller context ends the poll.
+			_, err := readUpgradeV1MCPServer(ctx, reader, UpgradeResources{}, tc.attempt, time.Minute)
+			if !errors.Is(err, tc.want) || time.Since(start) > time.Second {
+				t.Fatalf("hung GETs not bounded by the caller context: calls=%d elapsed=%s err=%v", reader.calls, time.Since(start), err)
+			}
+			if tc.refusals > 0 && (!errors.Is(err, refusal) || !strings.Contains(err.Error(), conversionRefusal)) {
+				t.Fatalf("last refusal lost when the caller ended a hung GET: %v", err)
+			}
+			if tc.attempt < time.Minute && (reader.calls < 2 || !strings.Contains(err.Error(), "attempt deadline")) {
+				t.Fatalf("want the refusal followed by repeated attempt timeouts: calls=%d err=%v", reader.calls, err)
+			}
+		})
+	}
+}
+
+func TestReadUpgradeV1MCPServerAttemptTimeoutsExhaustWindow(t *testing.T) {
+	reader := &hangingV1Reader{migrationSampleReader: migrationSampleReader{&sampleClient{}}, hangs: 1 << 30}
+	_, err := readUpgradeV1MCPServer(t.Context(), reader, UpgradeResources{}, 20*time.Millisecond, 300*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "attempt deadline") || reader.calls < 2 {
+		t.Fatalf("attempt timeouts not retried until the window ended: calls=%d err=%v", reader.calls, err)
+	}
+}
+
+func TestReadUpgradeV1MCPServerTerminalErrorAtAttemptDeadline(t *testing.T) {
+	cause := apierrors.NewNotFound(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpservers"}, "server")
+	reader := &slowErrorReader{err: cause, delay: 50 * time.Millisecond}
+	_, err := readUpgradeV1MCPServer(t.Context(), reader, UpgradeResources{}, 20*time.Millisecond, 5*time.Second)
+	if !errors.Is(err, cause) || reader.calls != 1 {
+		t.Fatalf("terminal error returned after the attempt deadline was retried: calls=%d err=%v", reader.calls, err)
+	}
+}
+
+// slowErrorReader returns err after delay, ignoring its context, like an API
+// response that arrives just after the attempt deadline.
+type slowErrorReader struct {
+	err   error
+	delay time.Duration
+	calls int
+}
+
+func (r *slowErrorReader) Get(context.Context, string, string, k8s.Object) error {
+	r.calls++
+	time.Sleep(r.delay)
+	return r.err
+}
+
 func TestCheckMutableReplicaStateRequiresFreshGenerationAndReadyDeployment(t *testing.T) {
 	replicas := int32(3)
 	client := &sampleClient{
