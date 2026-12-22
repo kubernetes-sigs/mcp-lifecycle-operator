@@ -69,6 +69,49 @@ For bound endpoints, `list_toolsets` and `describe_tool` use a fixed discovery o
 
 Changing or removing a binding replaces the affected dispatcher before it serves the new endpoint configuration. Revoke a backend token at its source when immediate revocation is needed. Use these experimental bindings in an isolated trusted deployment while caller authorization is being developed. [Backend credentials](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/588) · [Caller authorization](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/issues/612)
 
+### Declarative backend credential bindings
+
+Declarative bindings use two levels of approval. The cluster operator first delegates each OpenShell provider to the namespaces that may use it. A namespace-level approver then binds a delegated provider to one backend of one toolset with an `MCPBackendCredentialBinding`.
+
+The delegation is the `mcp.x-k8s.io/code-mode-provider-namespaces` annotation on the operator-controlled OpenShell gateway Secret. It is a JSON object that maps a provider name to the list of namespaces that may reference it. For example:
+
+```json
+{
+  "auth-backend": ["codemode"],
+  "shared-search": ["team-a", "team-b"]
+}
+```
+
+A provider without an entry is not delegated to any namespace. If the annotation is not a valid JSON object of provider names and namespace lists, the operator denies every declarative binding until it is fixed. Toolsets without a declarative binding and entries in the `mcp.x-k8s.io/code-mode-backend-credentials` annotation are not affected, because the operator approved those directly. Changing either annotation does not restart dispatchers that it does not affect. Removing a delegation withdraws every dispatcher that uses a binding for that provider in the namespace.
+
+With the provider delegated, an approver can apply an `MCPBackendCredentialBinding` alongside the toolset and backend. All three resources must be in the same namespace. The binding contains the expected HTTPS URL and the OpenShell provider reference.
+
+```yaml
+apiVersion: mcp.x-k8s.io/v1alpha1
+kind: MCPBackendCredentialBinding
+metadata:
+  namespace: codemode
+  name: ops-auth-backend
+spec:
+  toolset: ops-toolset
+  server: auth-backend
+  url: https://auth-backend.codemode.svc.cluster.local:8443/mcp
+  provider: auth-backend
+  tokenEnv: MCPLO_TOOL_AUTH
+```
+
+Grant binding management only to credential approvers. The default installation provides the `mcp-lifecycle-operator-mcpbackendcredentialbinding-editor-role` ClusterRole. Delegate it with a RoleBinding in the toolset namespace. The operator alone writes binding status. The role cannot widen the set of providers that the cluster operator delegated to the namespace.
+
+When the provider is delegated, both resources exist, and the endpoint is verified, the operator records their UIDs in `status.approval` before configuring the dispatcher. The `Approved` condition reports the outcome.
+
+`Pending` means that the binding waits for its server to be available with a verified endpoint. It affects only that server, which counts as unresolved: the binding grants no credential, the toolset `Ready` message names the server, and no new dispatcher is deployed until it is verified, as for any server that is not ready. A dispatcher deployed earlier keeps serving under the existing rules for unresolved servers, with the configuration it already had. Once the server is verified, the operator approves the binding and replaces the dispatcher, so the server is never newly served without its credential. A race or a failed write while recording the approval is retried in the same way. A binding whose server the toolset no longer references also reports `Pending`; it keeps its approval in case the server is added back.
+
+`ProviderNotDelegated`, `InvalidProviderDelegation` (the delegation annotation is malformed; tenants see a generic message and the details are only in the operator log), `InvalidBinding` (the URL does not match the verified endpoint, also after approval, or the credential cannot be used with it), `ApprovalStale` (a target was recreated), and `Conflict` (more than one binding for a server) mean that no credential is granted. In each of these cases the whole toolset is not ready and serves no executions, because they indicate a revoked approval or a misconfiguration that must be visible rather than silently narrowing the toolset.
+
+The spec is immutable. If either target is recreated, the original approval stops matching. Review the replacement and delete and recreate the binding to approve it. Deleting the binding removes its provider reference from the dispatcher on reconciliation. A temporary failure to read bindings keeps the current dispatcher and the credentials it received from bindings until the lookup succeeds, unless the delegation of a deployed provider to the namespace was removed in the meantime. During such a failure the operator still reads the toolset and each server with a retained credential directly from the API server: if either was recreated, the server no longer verifies the deployed URL, or either read fails, the dispatcher is withdrawn. Credentials from the gateway Secret annotation always follow the current annotation, so removing an entry withdraws its credential even during such a failure. If the operator loses access to bindings, or their CRD is removed while it runs, toolsets are not ready and are re-checked every minute. The CRD must be installed when the operator starts.
+
+Existing gateway Secret annotations remain supported. Remove an annotation entry before switching that server to a binding resource. If both entries are present, the controller withdraws the dispatcher until the conflict is resolved.
+
 ## Dispatcher and manager integration
 
 Set `--dispatcher-image` and `--runner-image` to the corresponding images. Point `--openshell-config-secret` at a Secret in the code-mode namespace. That namespace defaults to the operator namespace and can be set with `--code-mode-namespace`.
