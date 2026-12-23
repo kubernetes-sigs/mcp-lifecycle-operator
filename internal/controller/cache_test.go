@@ -29,7 +29,7 @@ import (
 func TestCacheOptions(t *testing.T) {
 	t.Parallel()
 
-	opts, err := CacheOptions()
+	opts, err := CacheOptions("codemode")
 	if err != nil {
 		t.Fatalf("CacheOptions() unexpected error: %v", err)
 	}
@@ -138,4 +138,34 @@ func TestStripPodForDiagnostics(t *testing.T) {
 			t.Fatalf("expected same object pointer for non-pod input")
 		}
 	})
+}
+
+func TestCacheOptionsScopeServiceAccounts(t *testing.T) {
+	t.Parallel()
+
+	accounts := func(namespace string) cache.ByObject {
+		t.Helper()
+		opts, err := CacheOptions(namespace)
+		if err != nil {
+			t.Fatalf("CacheOptions(%q) unexpected error: %v", namespace, err)
+		}
+		for obj, cfg := range opts.ByObject {
+			if _, ok := obj.(*corev1.ServiceAccount); ok {
+				return cfg
+			}
+		}
+		t.Fatalf("CacheOptions(%q).ByObject missing ServiceAccount entry", namespace)
+		return cache.ByObject{}
+	}
+
+	scoped := accounts("codemode")
+	if _, ok := scoped.Namespaces["codemode"]; !ok || len(scoped.Namespaces) != 1 {
+		t.Fatalf("ServiceAccount namespaces = %v, want only codemode", scoped.Namespaces)
+	}
+
+	unscoped := accounts("")
+	if unscoped.Label == nil || !unscoped.Label.Matches(labels.Set{labelComponent: dispatcherComponent}) ||
+		unscoped.Label.Matches(labels.Set{"app": "other"}) {
+		t.Fatalf("ServiceAccount selector without a namespace = %v, want dispatcher ServiceAccounts only", unscoped.Label)
+	}
 }

@@ -54,7 +54,7 @@ func TestDispatcherAccess(t *testing.T) {
 		{name: "rejected token", token: testToken, rejected: true, want: http.StatusUnauthorized},
 		{name: "wrong audience", token: testToken, audiences: []string{"another-service"}, want: http.StatusUnauthorized},
 		{name: "missing audience", token: testToken, audiences: []string{}, want: http.StatusUnauthorized},
-		{name: "token review unavailable", token: testToken, tokenErr: errors.New(testToken), want: http.StatusInternalServerError},
+		{name: "token review unavailable", token: testToken, tokenErr: errors.New(testToken), want: http.StatusServiceUnavailable},
 		{name: "subject review unavailable", token: testToken, authzErr: errors.New(testToken), want: http.StatusServiceUnavailable, sarCalls: 1},
 		{name: "denied", token: testToken, denied: true, want: http.StatusForbidden, sarCalls: 1},
 		{name: "no decision", token: testToken, want: http.StatusForbidden, sarCalls: 1},
@@ -105,6 +105,9 @@ func TestDispatcherAccess(t *testing.T) {
 			handler := dispatcherAccess(client, "tenant", "ops")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Header.Get("Authorization") != "" || auth.TokenInfoFromContext(r.Context()).UserID == "" {
 					t.Error("expected authenticated identity without bearer in the handler")
+				}
+				if _, wrapped := w.(*reviewWriter); wrapped {
+					t.Error("expected the original response writer in the handler")
 				}
 				w.WriteHeader(http.StatusNoContent)
 			}))

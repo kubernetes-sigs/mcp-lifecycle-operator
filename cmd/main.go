@@ -312,7 +312,7 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	cacheOptions, err := controller.CacheOptions()
+	cacheOptions, err := controller.CacheOptions(codeModeNamespace)
 	if err != nil {
 		setupLog.Error(err, "unable to build cache options")
 		os.Exit(1)

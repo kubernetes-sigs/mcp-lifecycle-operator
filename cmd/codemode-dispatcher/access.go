@@ -45,6 +45,9 @@ func dispatcherAccess(reviewer kubernetes.Interface, namespace, toolset string) 
 			Spec: authenticationv1.TokenReviewSpec{Token: token, Audiences: []string{codemode.DispatcherAudience}},
 		}, metav1.CreateOptions{})
 		if err != nil || review == nil {
+			if w, ok := reviewWriterFrom(ctx); ok {
+				w.unavailable = true
+			}
 			return nil, fmt.Errorf("%s", unavailableReview)
 		}
 		status := review.Status
@@ -59,7 +62,12 @@ func dispatcherAccess(reviewer kubernetes.Interface, namespace, toolset string) 
 	}, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})
 
 	return func(next http.Handler) http.Handler {
-		return verify(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authorize := verify(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Authentication succeeded, so the rest of the request uses the
+			// original writer, which supports streaming.
+			if reviewing, ok := w.(*reviewWriter); ok {
+				w = reviewing.ResponseWriter
+			}
 			token := auth.TokenInfoFromContext(r.Context())
 			user := token.Extra["kubernetesUser"].(authenticationv1.UserInfo)
 			extra := make(map[string]authorizationv1.ExtraValue, len(user.Extra))
@@ -94,5 +102,31 @@ func dispatcherAccess(reviewer kubernetes.Interface, namespace, toolset string) 
 			r.Header.Del("Authorization")
 			next.ServeHTTP(w, r)
 		}))
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reviewing := &reviewWriter{ResponseWriter: w}
+			authorize.ServeHTTP(reviewing, r.WithContext(context.WithValue(r.Context(), reviewWriterKey{}, reviewing)))
+		})
 	}
+}
+
+// reviewWriter reports a TokenReview that could not run as 503, like a failed
+// SubjectAccessReview, so callers retry an API server outage. The bearer
+// middleware answers every verifier error other than an invalid token with 500.
+type reviewWriter struct {
+	http.ResponseWriter
+	unavailable bool
+}
+
+type reviewWriterKey struct{}
+
+func reviewWriterFrom(ctx context.Context) (*reviewWriter, bool) {
+	w, ok := ctx.Value(reviewWriterKey{}).(*reviewWriter)
+	return w, ok
+}
+
+func (w *reviewWriter) WriteHeader(code int) {
+	if w.unavailable && code == http.StatusInternalServerError {
+		code = http.StatusServiceUnavailable
+	}
+	w.ResponseWriter.WriteHeader(code)
 }

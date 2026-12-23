@@ -243,6 +243,18 @@ func ensureOpenShellConfig(ctx context.Context) *corev1.Secret {
 	if err := k8sClient.Create(ctx, secret); err != nil {
 		Expect(apierrors.IsAlreadyExists(err)).To(BeTrue())
 	}
+	// The operator-provided review identity and serving certificate.
+	for _, obj := range []client.Object{
+		&corev1.ServiceAccount{Name: toolsetReviewServiceAccount, Namespace: toolsetDispatcherNS},
+		&corev1.Secret{
+			Name: toolsetDispatcherTLSSecret, Namespace: toolsetDispatcherNS, Type: corev1.SecretTypeTLS,
+			Data: map[string][]byte{corev1.TLSCertKey: []byte("cert"), corev1.TLSPrivateKeyKey: []byte("key")},
+		},
+	} {
+		if err := k8sClient.Create(ctx, obj); err != nil {
+			Expect(apierrors.IsAlreadyExists(err)).To(BeTrue())
+		}
+	}
 	Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(secret), secret)).To(Succeed())
 	return secret
 }
@@ -380,6 +392,113 @@ func (c *failJobDeleteClient) Delete(ctx context.Context, obj client.Object, opt
 		return apierrors.NewServiceUnavailable("injected Job delete failure")
 	}
 	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func TestDispatcherHasCurrentAccessConfig(t *testing.T) {
+	r := newToolsetReconcilerForUnitTest()
+	current := func() *corev1.PodSpec {
+		deploy := &appsv1.Deployment{}
+		r.mutateDispatcherDeployment(deploy, &mcpv1alpha1.MCPToolset{Name: "ops", Namespace: "tenant"}, "[]", time.Minute)
+		return &deploy.Spec.Template.Spec
+	}
+	if !r.dispatcherHasCurrentAccessConfig(current()) {
+		t.Fatal("the desired dispatcher pod lacks the current access configuration")
+	}
+	for name, drift := range map[string]func(*corev1.PodSpec){
+		"service account":   func(pod *corev1.PodSpec) { pod.ServiceAccountName = "default" },
+		"token automount":   func(pod *corev1.PodSpec) { pod.AutomountServiceAccountToken = new(false) },
+		"TLS volume":        func(pod *corev1.PodSpec) { pod.Volumes[0].Secret.SecretName = "other" },
+		"TLS mount":         func(pod *corev1.PodSpec) { pod.Containers[0].VolumeMounts = nil },
+		"TLS mount path":    func(pod *corev1.PodSpec) { pod.Containers[0].VolumeMounts[0].MountPath = "/tmp" },
+		"TLS mount subpath": func(pod *corev1.PodSpec) { pod.Containers[0].VolumeMounts[0].SubPath = "tls.crt" },
+		"TLS directory env": func(pod *corev1.PodSpec) {
+			pod.Containers[0].Env = slices.DeleteFunc(pod.Containers[0].Env, func(env corev1.EnvVar) bool {
+				return env.Name == codemode.EnvDispatcherTLSDir
+			})
+		},
+		"HTTP probe":        func(pod *corev1.PodSpec) { pod.Containers[0].ReadinessProbe.HTTPGet.Scheme = corev1.URISchemeHTTP },
+		"missing probe":     func(pod *corev1.PodSpec) { pod.Containers[0].ReadinessProbe = nil },
+		"renamed container": func(pod *corev1.PodSpec) { pod.Containers[0].Name = "other" },
+	} {
+		pod := current()
+		drift(pod)
+		if r.dispatcherHasCurrentAccessConfig(pod) {
+			t.Errorf("%s drift was not detected", name)
+		}
+	}
+}
+
+func TestPersistentPolicyError(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{fmt.Errorf("policy: %w", errDispatcherResourceCollision), true},
+		{apierrors.NewForbidden(schema.GroupResource{Resource: "networkpolicies"}, "", errors.New("denied")), true},
+		{apierrors.NewInvalid(schema.GroupKind{Kind: "NetworkPolicy"}, "", nil), true},
+		{apierrors.NewTimeoutError("timeout", 1), false},
+		{apierrors.NewConflict(schema.GroupResource{Resource: "networkpolicies"}, "", errors.New("conflict")), false},
+	} {
+		if got := persistentPolicyError(tc.err); got != tc.want {
+			t.Errorf("persistentPolicyError(%v) = %t, want %t", tc.err, got, tc.want)
+		}
+	}
+}
+
+// livePolicyReader returns policy, or err, for every live NetworkPolicy read.
+type livePolicyReader struct {
+	client.Reader
+	policy *networkingv1.NetworkPolicy
+	err    error
+}
+
+func (r livePolicyReader) Get(_ context.Context, _ client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	if r.err != nil {
+		return r.err
+	}
+	r.policy.DeepCopyInto(obj.(*networkingv1.NetworkPolicy))
+	return nil
+}
+
+func TestConfirmPolicyCollision(t *testing.T) {
+	toolset := &mcpv1alpha1.MCPToolset{Name: "ops", Namespace: "team"}
+	owned := &networkingv1.NetworkPolicy{Spec: networkingv1.NetworkPolicySpec{
+		PodSelector: metav1.LabelSelector{MatchLabels: dispatcherSelector(toolset.Namespace, toolset.Name)},
+	}}
+	applyDispatcherMetadata(toolset, owned)
+	stripped := owned.DeepCopy()
+	stripped.Labels, stripped.Annotations = nil, nil
+	foreign := owned.DeepCopy()
+	foreign.Annotations[labelToolset] = "other"
+	collision := fmt.Errorf("policy: %w", errDispatcherResourceCollision)
+	key := client.ObjectKey{Namespace: toolsetDispatcherNS, Name: "dispatcher"}
+	for _, tc := range []struct {
+		name       string
+		reader     livePolicyReader
+		persistent bool
+	}{
+		{"owned live", livePolicyReader{policy: owned}, false},
+		{"recoverable live", livePolicyReader{policy: stripped}, false},
+		{"foreign live", livePolicyReader{policy: foreign}, true},
+		{"live read fails", livePolicyReader{err: apierrors.NewTimeoutError("timeout", 1)}, true},
+		{"live policy gone", livePolicyReader{err: apierrors.NewNotFound(schema.GroupResource{Resource: "networkpolicies"}, key.Name)}, true},
+	} {
+		r := &MCPToolsetReconciler{APIReader: tc.reader}
+		err := r.confirmPolicyCollision(t.Context(), toolset, key, collision)
+		if err == nil || persistentPolicyError(err) != tc.persistent {
+			t.Errorf("%s: confirmPolicyCollision = %v, want persistent %t", tc.name, err, tc.persistent)
+		}
+	}
+}
+
+func newToolsetReconcilerForUnitTest() *MCPToolsetReconciler {
+	return &MCPToolsetReconciler{
+		DispatcherImage:          toolsetDispImage,
+		RunnerImage:              toolsetRunnerImage,
+		DispatcherNamespace:      toolsetDispatcherNS,
+		DispatcherServiceAccount: toolsetReviewServiceAccount,
+		DispatcherTLSSecret:      toolsetDispatcherTLSSecret,
+	}
 }
 
 func TestUnresolvedMessageStaysWithinConditionLimit(t *testing.T) {
@@ -531,10 +650,10 @@ var _ = Describe("MCPToolset Controller", func() {
 			r.Recorder = recorder
 
 			secret := ensureOpenShellConfig(ctx)
-			Expect(r.toolsetsForOpenShellConfig(ctx, secret)).To(ContainElement(request))
+			Expect(r.toolsetsForSecret(ctx, secret)).To(ContainElement(request))
 			other := secret.DeepCopy()
 			other.Name = "unrelated"
-			Expect(r.toolsetsForOpenShellConfig(ctx, other)).To(BeEmpty())
+			Expect(r.toolsetsForSecret(ctx, other)).To(BeEmpty())
 
 			_, err := r.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
@@ -550,7 +669,10 @@ var _ = Describe("MCPToolset Controller", func() {
 				corev1.ResourceCPU:    resource.MustParse("10m"),
 				corev1.ResourceMemory: resource.MustParse("64Mi"),
 			}))
-			Expect(template.Spec.Containers[0].Resources.Limits).To(BeEmpty())
+			Expect(template.Spec.Containers[0].Resources.Limits).To(Equal(corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("500m"),
+				corev1.ResourceMemory: resource.MustParse("256Mi"),
+			}))
 			Expect(template.Spec.Volumes).To(ContainElement(corev1.Volume{
 				Name: openShellConfigVolume,
 				Secret: &corev1.SecretVolumeSource{
@@ -1174,8 +1296,50 @@ var _ = Describe("MCPToolset Controller", func() {
 			Entry("dispatcher image", "missing-dispatcher-image", ReasonDispatcherError, func(r *MCPToolsetReconciler) { r.DispatcherImage = "" }),
 			Entry("review account", "missing-review-account", ReasonDispatcherError, func(r *MCPToolsetReconciler) { r.DispatcherServiceAccount = "" }),
 			Entry("dispatcher TLS", "missing-dispatcher-tls", ReasonDispatcherError, func(r *MCPToolsetReconciler) { r.DispatcherTLSSecret = "" }),
-			Entry("dispatcher TLS Secret changed", "changed-dispatcher-tls", ReasonDispatcherProgressing, func(r *MCPToolsetReconciler) { r.DispatcherTLSSecret = "replacement-tls" }),
+			Entry("dispatcher TLS Secret changed", "changed-dispatcher-tls", ReasonDispatcherProgressing, func(r *MCPToolsetReconciler) {
+				replacement := &corev1.Secret{Name: "replacement-tls", Namespace: toolsetDispatcherNS, Type: corev1.SecretTypeTLS,
+					Data: map[string][]byte{corev1.TLSCertKey: []byte("cert"), corev1.TLSPrivateKeyKey: []byte("key")}}
+				if err := k8sClient.Create(ctx, replacement); err != nil {
+					Expect(apierrors.IsAlreadyExists(err)).To(BeTrue())
+				}
+				r.DispatcherTLSSecret = replacement.Name
+			}),
+			Entry("review account does not exist", "absent-review-account", ReasonDispatcherPrerequisiteMissing, func(r *MCPToolsetReconciler) { r.DispatcherServiceAccount = "absent-reviews" }),
+			Entry("dispatcher TLS Secret does not exist", "absent-dispatcher-tls", ReasonDispatcherPrerequisiteMissing, func(r *MCPToolsetReconciler) { r.DispatcherTLSSecret = "absent-tls" }),
 		)
+
+		It("names the missing dispatcher prerequisite and re-reconciles when it appears", func() {
+			const name, backend = "prerequisite-toolset", "prerequisite-backend"
+			createReadyServer(ctx, backend, "http://prerequisite-backend.default.svc:8080/mcp")
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			key := client.ObjectKeyFromObject(toolset)
+			r := newToolsetReconciler()
+			r.DispatcherServiceAccount, r.DispatcherTLSSecret = "late-reviews", "late-tls"
+
+			for _, missing := range []string{"ServiceAccount " + toolsetDispatcherNS + "/late-reviews", "TLS Secret " + toolsetDispatcherNS + "/late-tls"} {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				Expect(err).NotTo(HaveOccurred())
+				Expect(k8sClient.Get(ctx, key, toolset)).To(Succeed())
+				Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(SatisfyAll(
+					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonDispatcherPrerequisiteMissing),
+					HaveField("Message", ContainSubstring(missing))))
+				Expect(k8sClient.Get(ctx, dispatcherKey(name), &appsv1.Deployment{})).To(MatchError(apierrors.IsNotFound, "no dispatcher"))
+				if strings.HasPrefix(missing, "ServiceAccount") {
+					account := &corev1.ServiceAccount{Name: "late-reviews", Namespace: toolsetDispatcherNS}
+					Expect(r.toolsetsForServiceAccount(ctx, account)).To(ContainElement(reconcile.Request{NamespacedName: key}))
+					Expect(k8sClient.Create(ctx, account)).To(Succeed())
+					DeferCleanup(func() { _ = k8sClient.Delete(ctx, account) })
+				}
+			}
+			secret := &corev1.Secret{Name: "late-tls", Namespace: toolsetDispatcherNS}
+			Expect(r.toolsetsForSecret(ctx, secret)).To(ContainElement(reconcile.Request{NamespacedName: key}))
+			Expect(r.toolsetsForServiceAccount(ctx, &corev1.ServiceAccount{Name: "late-reviews", Namespace: "elsewhere"})).To(BeEmpty())
+		})
 
 		DescribeTable("pins a declarative credential binding and withdraws obsolete approval", func(change string) {
 			name := "declarative-binding-" + change
@@ -1557,6 +1721,15 @@ var _ = Describe("MCPToolset Controller", func() {
 				Expect(k8sClient.Create(ctx, replacement)).To(Succeed())
 				r.Client = staleClient{Client: k8sClient, stale: map[client.ObjectKey]client.Object{req.NamespacedName: &old}}
 			}
+			if change == "" {
+				// An outdated outcome that the retry must replace.
+				var outdated mcpv1alpha1.MCPToolset
+				Expect(k8sClient.Get(ctx, req.NamespacedName, &outdated)).To(Succeed())
+				meta.SetStatusCondition(&outdated.Status.Conditions, metav1.Condition{
+					Type: ConditionTypeReady, Status: metav1.ConditionFalse, Reason: ReasonDispatcherProgressing, Message: "outdated",
+				})
+				Expect(k8sClient.Status().Update(ctx, &outdated)).To(Succeed())
+			}
 			r.APIReader = bindingListErrorReader{Reader: k8sClient}
 			switch change {
 			case "server-unreadable":
@@ -1577,6 +1750,11 @@ var _ = Describe("MCPToolset Controller", func() {
 				return
 			}
 			expectDispatcherRetained(ctx, dispatcherKey(name), deploy, svc)
+			var got mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, req.NamespacedName, &got)).To(Succeed())
+			Expect(meta.FindStatusCondition(got.Status.Conditions, ConditionTypeReady)).To(SatisfyAll(
+				HaveField("Status", metav1.ConditionTrue), HaveField("Reason", ReasonDispatcherAvailable)))
+			Expect(got.Status.ExecuteEndpoint).NotTo(BeEmpty())
 		},
 			Entry("for a gateway annotation binding", false, ""),
 			Entry("for a declarative binding", true, ""),
@@ -1991,6 +2169,9 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(container.Env).To(ContainElement(corev1.EnvVar{Name: envDispNamespace, Value: toolsetTestNamespace}))
 			Expect(deploy.Spec.Template.Spec.ServiceAccountName).To(Equal(toolsetReviewServiceAccount))
 			Expect(deploy.Spec.Template.Spec.AutomountServiceAccountToken).To(HaveValue(BeTrue()))
+			Expect(deploy.Spec.Template.Spec.TerminationGracePeriodSeconds).To(HaveValue(BeEquivalentTo(dispatcherTerminationGracePeriodSeconds)))
+			Expect(container.Resources.Limits.Cpu().String()).To(Equal("500m"))
+			Expect(container.Resources.Limits.Memory().String()).To(Equal("256Mi"))
 			Expect(deploy.OwnerReferences).To(BeEmpty())
 			Expect(deploy.Labels).To(HaveKeyWithValue(labelToolset, toolsetName))
 			Expect(deploy.Labels).To(HaveKeyWithValue(labelToolsetNamespace, toolsetTestNamespace))
@@ -2332,6 +2513,184 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(netpol.Spec.Ingress[0].From).To(Equal([]networkingv1.NetworkPolicyPeer{NamespaceNamePeer(toolsetTestNamespace)}))
 		})
 
+		It("keeps a current dispatcher when the cache still shows an obsolete allow-list", func() {
+			const name, backend = "stale-endpoints-toolset", "stale-endpoints-backend"
+			createReadyServer(ctx, backend, "http://stale-endpoints-backend.default.svc:8080/mcp")
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			disp := dispatcherKey(name)
+			_, err := newToolsetReconciler().Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			deploy := markDispatcherAvailable(ctx, disp)
+			svc := dispatcherService(ctx, disp)
+
+			wrapped, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			stale := newToolsetReconciler()
+			stale.Client = interceptor.NewClient(wrapped, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if cached, ok := obj.(*appsv1.Deployment); ok && key == disp {
+						// An earlier dispatcher with a different allow-list.
+						for i, env := range cached.Spec.Template.Spec.Containers[0].Env {
+							if env.Name == envDispEndpoints {
+								cached.Spec.Template.Spec.Containers[0].Env[i].Value = "[]"
+							}
+						}
+					}
+					return nil
+				},
+			})
+			_, err = stale.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			expectDispatcherRetained(ctx, disp, deploy, svc)
+		})
+
+		It("repairs the NetworkPolicy of a serving dispatcher while backend reads fail", func() {
+			const name, backend = "netpol-outage-toolset", "netpol-outage-backend"
+			createReadyServer(ctx, backend, "http://netpol-outage-backend.default.svc:8080/mcp")
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			disp := dispatcherKey(name)
+			r := newToolsetReconciler()
+			r.NetworkPolicyDefaultPosture = PostureRestricted
+			_, err := r.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			deploy := markDispatcherAvailable(ctx, disp)
+			svc := dispatcherService(ctx, disp)
+
+			netpol := &networkingv1.NetworkPolicy{}
+			Expect(k8sClient.Get(ctx, disp, netpol)).To(Succeed())
+			netpol.Spec.Ingress[0].From = nil
+			Expect(k8sClient.Update(ctx, netpol)).To(Succeed())
+
+			wrapped, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			failing := newToolsetReconciler()
+			failing.NetworkPolicyDefaultPosture = PostureRestricted
+			failing.Client = interceptor.NewClient(wrapped, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*mcpv1.MCPServer); ok {
+						return apierrors.NewTimeoutError("simulated MCPServer outage", 1)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			_, err = failing.Reconcile(ctx, request)
+			Expect(err).To(MatchError(ContainSubstring("simulated MCPServer outage")))
+			Expect(k8sClient.Get(ctx, disp, netpol)).To(Succeed())
+			Expect(netpol.Spec.Ingress[0].From).To(Equal([]networkingv1.NetworkPolicyPeer{NamespaceNamePeer(toolsetTestNamespace)}))
+			expectDispatcherRetained(ctx, disp, deploy, svc)
+		})
+
+		It("applies a repaired NetworkPolicy once when the cache has not seen the repair", func() {
+			const name, backend = "netpol-lagging-toolset", "netpol-lagging-backend"
+			createReadyServer(ctx, backend, "http://netpol-lagging-backend.default.svc:8080/mcp")
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			disp := dispatcherKey(name)
+			r := newToolsetReconciler()
+			r.NetworkPolicyDefaultPosture = PostureRestricted
+			_, err := r.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			markDispatcherAvailable(ctx, disp)
+
+			drifted := &networkingv1.NetworkPolicy{}
+			Expect(k8sClient.Get(ctx, disp, drifted)).To(Succeed())
+			drifted.Spec.Ingress[0].From = nil
+			Expect(k8sClient.Update(ctx, drifted)).To(Succeed())
+
+			// The cache keeps serving the drifted policy after the repair.
+			r.Client = staleClient{Client: k8sClient, stale: map[client.ObjectKey]client.Object{disp: drifted.DeepCopy()}}
+			_, err = r.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, disp, drifted)).To(Succeed())
+			Expect(drifted.Spec.Ingress[0].From).To(Equal([]networkingv1.NetworkPolicyPeer{NamespaceNamePeer(toolsetTestNamespace)}))
+			Expect(k8sClient.Get(ctx, request.NamespacedName, toolset)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(toolset.Status.Conditions, ConditionTypeReady)).To(BeTrue())
+		})
+
+		DescribeTable("handles a NetworkPolicy write error on a current dispatcher by its persistence",
+			func(name string, writeErr error, withdrawn bool) {
+				backend := name + "-backend"
+				createReadyServer(ctx, backend, fmt.Sprintf("http://%s.default.svc:8080/mcp", backend))
+				DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+				toolset := &mcpv1alpha1.MCPToolset{
+					Name: name, Namespace: toolsetTestNamespace,
+					Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+				}
+				Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+				request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+				disp := dispatcherKey(name)
+				r := newToolsetReconciler()
+				r.NetworkPolicyDefaultPosture = PostureRestricted
+				_, err := r.Reconcile(ctx, request)
+				Expect(err).NotTo(HaveOccurred())
+				deploy := markDispatcherAvailable(ctx, disp)
+				svc := dispatcherService(ctx, disp)
+
+				// Strip the ownership metadata, so the repair also adopts the policy.
+				netpol := &networkingv1.NetworkPolicy{}
+				Expect(k8sClient.Get(ctx, disp, netpol)).To(Succeed())
+				netpol.Labels, netpol.Annotations = nil, nil
+				netpol.Spec.Ingress[0].From = nil
+				Expect(k8sClient.Update(ctx, netpol)).To(Succeed())
+
+				wrapped, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+				Expect(err).NotTo(HaveOccurred())
+				failing := newToolsetReconciler()
+				failing.NetworkPolicyDefaultPosture = PostureRestricted
+				recorder := events.NewFakeRecorder(testRecorderBuffer)
+				failing.Recorder = recorder
+				failing.Client = interceptor.NewClient(wrapped, interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if _, ok := obj.(*networkingv1.NetworkPolicy); ok {
+							return writeErr
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+				})
+				_, err = failing.Reconcile(ctx, request)
+				Expect(err).To(MatchError(writeErr))
+				for len(recorder.Events) > 0 {
+					Expect(<-recorder.Events).NotTo(ContainSubstring("NetworkPolicyAdopted"), "the policy was not adopted")
+				}
+				Expect(k8sClient.Get(ctx, request.NamespacedName, toolset)).To(Succeed())
+				Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(SatisfyAll(
+					HaveField("Status", metav1.ConditionFalse), HaveField("Reason", ReasonDispatcherError)))
+				if !withdrawn {
+					expectDispatcherRetained(ctx, disp, deploy, svc)
+					return
+				}
+				Expect(k8sClient.Get(ctx, disp, &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed"))
+				Expect(k8sClient.Get(ctx, disp, deploy)).To(Succeed())
+				Expect(deploy.DeletionTimestamp.IsZero()).To(BeFalse())
+				Expect(toolset.Status.ExecuteEndpoint).To(BeEmpty())
+			},
+			Entry("keeps serving after a transient error", "netpol-transient", apierrors.NewTimeoutError("simulated policy timeout", 1), false),
+			Entry("withdraws after a denied write", "netpol-forbidden",
+				apierrors.NewForbidden(schema.GroupResource{Group: "networking.k8s.io", Resource: "networkpolicies"}, "", errors.New("denied by admission")), true),
+			Entry("withdraws after an invalid write", "netpol-invalid",
+				apierrors.NewInvalid(schema.GroupKind{Group: "networking.k8s.io", Kind: "NetworkPolicy"}, "", nil), true),
+		)
+
 		DescribeTable("refuses a same-name NetworkPolicy that is not its dispatcher policy",
 			func(name string, mutate func(*networkingv1.NetworkPolicy)) {
 				createReadyServer(ctx, serverName, "http://backend.default.svc:8080/mcp")
@@ -2406,6 +2765,81 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(account.Annotations).To(BeEmpty())
 			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key, &appsv1.Deployment{}))).To(BeTrue())
 		})
+
+		It("keeps a toolset not ready while a credential retry meets an unmanaged Deployment with its dispatcher name", func() {
+			const name, backend = "deploy-collision-retry-toolset", "deploy-collision-retry-backend"
+			createReadyServer(ctx, backend, "http://deploy-collision-retry-backend.default.svc:8080/mcp")
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+			key := dispatcherKey(name)
+			labels := map[string]string{"app": "unmanaged"}
+			foreign := &appsv1.Deployment{
+				Name: key.Name, Namespace: key.Namespace,
+				Spec: appsv1.DeploymentSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: labels},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: labels},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "example.com/unmanaged:1"}}},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+
+			r := newToolsetReconciler()
+			r.APIReader = bindingListErrorReader{Reader: k8sClient}
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)})
+			Expect(err).To(MatchError(errRetryBackendCredentialLookup))
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(toolset), toolset)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(toolset.Status.Conditions, ConditionTypeReady)).To(BeFalse())
+			Expect(toolset.Status.ExecuteEndpoint).To(BeEmpty())
+			var kept appsv1.Deployment
+			Expect(k8sClient.Get(ctx, key, &kept)).To(Succeed())
+			Expect(kept.UID).To(Equal(foreign.UID))
+			Expect(kept.DeletionTimestamp).To(BeNil())
+		})
+
+		It("keeps a serving dispatcher when only the cache shows another owner of its NetworkPolicy", func() {
+			const name, backend = "netpol-stale-owner-toolset", "netpol-stale-owner-backend"
+			createReadyServer(ctx, backend, "http://netpol-stale-owner-backend.default.svc:8080/mcp")
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(toolset)}
+			disp := dispatcherKey(name)
+			_, err := newToolsetReconciler().Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			deploy := markDispatcherAvailable(ctx, disp)
+			svc := dispatcherService(ctx, disp)
+
+			// The cache still shows the policy as another toolset's, while the
+			// live policy is the dispatcher policy of this toolset.
+			var cached networkingv1.NetworkPolicy
+			Expect(k8sClient.Get(ctx, disp, &cached)).To(Succeed())
+			cached.Annotations[labelToolset] = "other-toolset"
+			stale := newToolsetReconciler()
+			stale.Client = staleClient{Client: k8sClient, stale: map[client.ObjectKey]client.Object{disp: &cached}}
+			_, err = stale.Reconcile(ctx, request)
+			Expect(err).To(MatchError(ContainSubstring("outdated owner")))
+			Expect(err).NotTo(MatchError(errDispatcherResourceCollision))
+			expectDispatcherRetained(ctx, disp, deploy, svc)
+
+			// A collision that the live read confirms still withdraws the dispatcher.
+			var live networkingv1.NetworkPolicy
+			Expect(k8sClient.Get(ctx, disp, &live)).To(Succeed())
+			live.Annotations[labelToolset] = "other-toolset"
+			Expect(k8sClient.Update(ctx, &live)).To(Succeed())
+			_, err = newToolsetReconciler().Reconcile(ctx, request)
+			Expect(err).To(MatchError(errDispatcherResourceCollision))
+			Expect(k8sClient.Get(ctx, disp, &corev1.Service{})).To(MatchError(apierrors.IsNotFound, "service removed"))
+			finishTestForegroundDeletion(ctx, disp, &appsv1.Deployment{})
+		})
 	})
 
 	Context("When a toolset cannot become ready", func() {
@@ -2468,8 +2902,10 @@ var _ = Describe("MCPToolset Controller", func() {
 			}
 			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
 			key := client.ObjectKeyFromObject(toolset)
+			// Retrying the same endpoints cannot succeed, so the MCPServer
+			// watch drives the next reconcile.
 			_, err := newToolsetReconciler().Reconcile(ctx, reconcile.Request{NamespacedName: key})
-			Expect(err).To(HaveOccurred())
+			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, key, toolset)).To(Succeed())
 			ready := meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)
 			Expect(ready).NotTo(BeNil())

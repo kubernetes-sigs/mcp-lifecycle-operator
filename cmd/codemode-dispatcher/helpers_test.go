@@ -28,6 +28,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -401,5 +403,168 @@ func TestSweepOrphansSkipsCanceledContext(t *testing.T) {
 	sweepOrphans(ctx, logr.Discard(), sweeper, "tenant", "ops")
 	if len(sweeper.toolsets) != 0 {
 		t.Fatalf("sweeps = %v; want none after cancellation", sweeper.toolsets)
+	}
+}
+
+func TestServeDispatcherInterruptsRequestsAfterDrainTimeout(t *testing.T) {
+	previous := dispatcherShutdownTimeout
+	dispatcherShutdownTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { dispatcherShutdownTimeout = previous })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	shutdown, stop := context.WithCancel(ctx)
+	defer stop()
+	var config net.ListenConfig
+	listener, err := config.Listen(ctx, "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+
+	started, interrupted := make(chan struct{}), make(chan struct{})
+	server := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+		close(interrupted)
+	})}
+	served := make(chan error, 1)
+	go func() { served <- serveDispatcher(shutdown, server, listener) }()
+	go func() {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+listener.Addr().String(), nil)
+		if err != nil {
+			return
+		}
+		if response, err := http.DefaultClient.Do(req); err == nil {
+			_ = response.Body.Close()
+		}
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("request did not start")
+	}
+	stop()
+	select {
+	case err := <-served:
+		if !errors.Is(err, errDrainTimeout) {
+			t.Fatalf("serveDispatcher error = %v, want the drain timeout", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("dispatcher did not stop after the drain timeout")
+	}
+	select {
+	case <-interrupted:
+	case <-ctx.Done():
+		t.Fatal("the remaining request was not interrupted")
+	}
+}
+
+// cleanupExecutor blocks until its execution is interrupted and then spends
+// cleanupDelay deleting its sandbox.
+type cleanupExecutor struct {
+	started      chan struct{}
+	cleanupDelay time.Duration
+	cleaned      atomic.Bool
+}
+
+func (e *cleanupExecutor) Execute(ctx context.Context, _ codemode.RunnerSpec) ([]byte, error) {
+	close(e.started)
+	<-ctx.Done()
+	time.Sleep(e.cleanupDelay)
+	e.cleaned.Store(true)
+	return nil, ctx.Err()
+}
+
+func TestWaitForExecutionsWaitsForSandboxCleanup(t *testing.T) {
+	exec := &cleanupExecutor{started: make(chan struct{}), cleanupDelay: 100 * time.Millisecond}
+	d := testDispatcher(exec)
+	if !d.waitForExecutions(time.Millisecond) {
+		t.Fatal("an idle dispatcher must not wait")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = d.executeInSandbox(ctx, codemode.RunnerSpec{Timeout: time.Second}, time.Second)
+	}()
+	<-exec.started
+	if d.waitForExecutions(10 * time.Millisecond) {
+		t.Fatal("waitForExecutions returned while an execution was running")
+	}
+	cancel()
+	if !d.waitForExecutions(5*time.Second) || !exec.cleaned.Load() {
+		t.Fatal("waitForExecutions returned before the sandbox cleanup finished")
+	}
+	<-done
+}
+
+// gatedExecutor reports each execution on started and blocks it until a value
+// arrives on release.
+type gatedExecutor struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (e *gatedExecutor) Execute(ctx context.Context, _ codemode.RunnerSpec) ([]byte, error) {
+	select {
+	case e.started <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-e.release:
+		return []byte(`{"result":"ok"}`), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestWaitForExecutionsCountsRequestsQueuedForASlot(t *testing.T) {
+	exec := &gatedExecutor{started: make(chan struct{}), release: make(chan struct{})}
+	d := testDispatcher(exec)
+	d.sem = make(chan struct{}, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var finished sync.WaitGroup
+	execute := func() {
+		finished.Go(func() {
+			_, _ = d.executeInSandbox(ctx, codemode.RunnerSpec{Timeout: time.Second}, 5*time.Second)
+		})
+	}
+	defer finished.Wait()
+	defer cancel()
+
+	execute()
+	<-exec.started
+	// The second request waits for the only slot.
+	execute()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		d.executions.mu.Lock()
+		running := d.executions.running
+		d.executions.mu.Unlock()
+		if running == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("tracked operations = %d, want the queued request counted too", running)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Shutdown starts waiting. The first execution then finishes and hands
+	// its slot to the queued one, which shutdown must still wait for.
+	waited := make(chan bool, 1)
+	go func() { waited <- d.waitForExecutions(5 * time.Second) }()
+	exec.release <- struct{}{}
+	<-exec.started
+	select {
+	case <-waited:
+		t.Fatal("waitForExecutions returned while the queued request ran in its sandbox")
+	case <-time.After(50 * time.Millisecond):
+	}
+	exec.release <- struct{}{}
+	if !<-waited {
+		t.Fatal("waitForExecutions did not return after every execution finished")
 	}
 }
