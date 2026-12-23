@@ -37,12 +37,21 @@ import (
 //     LabelKeyMCPServer, and
 //   - trimmed to the fields the diagnostics actually read.
 //
+// Only the MCPToolset controller reads ServiceAccounts, and only in the Code
+// Mode namespace, so their informer is scoped to codeModeNamespace whether or
+// not Code Mode is enabled. Without a namespace no dispatcher can run, and the
+// informer holds only dispatcher ServiceAccounts.
+//
 // Tests should build their manager from this function rather than duplicating the
 // configuration, otherwise they validate a copy instead of what production runs.
-func CacheOptions() (cache.Options, error) {
+func CacheOptions(codeModeNamespace string) (cache.Options, error) {
 	managedPods, err := labels.NewRequirement(LabelKeyMCPServer, selection.Exists, nil)
 	if err != nil {
 		return cache.Options{}, fmt.Errorf("building managed pod selector: %w", err)
+	}
+	accounts := cache.ByObject{Label: labels.SelectorFromSet(labels.Set{labelComponent: dispatcherComponent})}
+	if codeModeNamespace != "" {
+		accounts = cache.ByObject{Namespaces: map[string]cache.Config{codeModeNamespace: {}}}
 	}
 
 	return cache.Options{
@@ -51,6 +60,7 @@ func CacheOptions() (cache.Options, error) {
 				Label:     labels.NewSelector().Add(*managedPods),
 				Transform: stripPodForDiagnostics,
 			},
+			&corev1.ServiceAccount{}: accounts,
 		},
 	}, nil
 }

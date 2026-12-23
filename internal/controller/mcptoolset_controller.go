@@ -75,6 +75,9 @@ const (
 	ReasonDispatcherProgressing     = "DispatcherProgressing"
 	ReasonInvalidEndpoints          = "InvalidEndpoints"
 	ReasonDispatcherError           = "DispatcherError"
+	// ReasonDispatcherPrerequisiteMissing reports a missing operator-provided
+	// dispatcher ServiceAccount or TLS Secret.
+	ReasonDispatcherPrerequisiteMissing = "DispatcherPrerequisiteMissing"
 )
 
 // mcpToolsetFinalizer lets the controller delete the dispatcher resources of a
@@ -171,6 +174,12 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
 			fmt.Sprintf("stopping dispatcher without current access configuration: %v", err), err)
 	}
+	// Repair the ingress policy of a serving dispatcher before the backend
+	// reads below, which return early during a backend outage.
+	policyRepaired, err := r.repairServingDispatcherPolicy(ctx, &toolset)
+	if err != nil {
+		return r.stopDispatcherForPolicyError(ctx, &toolset, err)
+	}
 
 	// Resolve each referenced server to a reachable endpoint.
 	endpoints, unresolved, identities, resolveErr := ResolveServers(ctx, r.Client, r.APIReader, toolset.Namespace, toolset.Spec.Servers)
@@ -212,8 +221,12 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if resolveErr != nil {
 		return ctrl.Result{}, resolveErr
 	}
-	if missing := r.missingDispatcherSettings(); missing != "" {
-		return r.markNotReady(ctx, &toolset, ReasonDispatcherError, missing)
+	reason, missing, err := r.missingDispatcherConfiguration(ctx)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if missing != "" {
+		return r.markNotReady(ctx, &toolset, reason, missing)
 	}
 	credentials, credentialErr := r.bindBackendCredentials(ctx, &toolset, endpoints, unresolved, identities, gatewayConfig)
 	if credentials.statusErr != nil {
@@ -247,29 +260,20 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// leave a dispatcher serving, including during a backend outage. It runs
 	// after an obsolete dispatcher is stopped, so a policy error cannot keep
 	// an obsolete dispatcher serving, and before any replacement is created.
-	if err := r.reconcileDispatcherNetworkPolicy(ctx, &toolset); err != nil {
-		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
-			fmt.Sprintf("reconciling dispatcher NetworkPolicy: %v", err), err)
+	// A policy repaired above is current, and applying it again through a
+	// cache that has not seen the repair yet would only conflict.
+	if !policyRepaired {
+		if err := r.reconcileDispatcherNetworkPolicy(ctx, &toolset); err != nil {
+			return r.dispatcherPolicyFailed(ctx, &toolset, err)
+		}
 	}
 
 	if credentialErr != nil {
-		if !current {
-			return r.markTransientFailure(ctx, &toolset, ReasonDispatcherProgressing, "waiting to verify backend credentials for the replacement dispatcher", credentialErr)
-		}
-		return ctrl.Result{}, credentialErr
+		return r.retryCredentialLookup(ctx, &toolset, current, len(unresolved) > 0, credentials.pending, credentialErr)
 	}
 
 	if len(unresolved) > 0 {
-		meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
-			Type:               ConditionTypeReady,
-			Status:             metav1.ConditionFalse,
-			Reason:             ReasonServersNotResolved,
-			Message:            serversNotResolvedMessage(credentials.pending),
-			ObservedGeneration: toolset.Generation,
-		})
-		// A dispatcher with a current allow-list can keep serving during a
-		// temporary backend outage. The MCPServer watch handles recovery.
-		toolset.Status.ExecuteEndpoint = ""
+		setServersNotResolved(&toolset, credentials.pending)
 		return r.updateStatus(ctx, &toolset)
 	}
 
@@ -279,10 +283,12 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// OpenShell must be able to build a sandbox network policy for every
 	// endpoint, otherwise every execution would fail.
+	// The endpoints only change with the MCPServers, whose watch triggers the
+	// next reconcile, so retrying the same endpoints cannot succeed.
 	if err := openshell.ValidateEndpoints(endpoints); err != nil {
-		logger.Error(err, "invalid sandbox endpoints")
-		return r.markTransientFailure(ctx, &toolset, ReasonInvalidEndpoints,
-			fmt.Sprintf("building the OpenShell sandbox policy: %v", err), err)
+		logger.Info("Invalid sandbox endpoints", "error", err.Error())
+		return r.markNotReady(ctx, &toolset, ReasonInvalidEndpoints,
+			fmt.Sprintf("building the OpenShell sandbox policy: %v", err))
 	}
 
 	// Reconcile the dispatcher infrastructure.
@@ -302,15 +308,57 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	// Publish the endpoint and Ready=True.
-	toolset.Status.ExecuteEndpoint = dispatcherEndpointURL(r.DispatcherNamespace, &toolset)
+	setDispatcherAvailable(&toolset, r.DispatcherNamespace, "dispatcher available and execute endpoint published")
+	return r.updateStatus(ctx, &toolset)
+}
+
+// setServersNotResolved records a toolset that waits for some of its servers.
+// A dispatcher with a current allow-list can keep serving during a temporary
+// backend outage, but the endpoint is not published. The MCPServer watch
+// handles recovery.
+func setServersNotResolved(toolset *mcpv1alpha1.MCPToolset, pending []string) {
+	meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+		Type:               ConditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             ReasonServersNotResolved,
+		Message:            serversNotResolvedMessage(pending),
+		ObservedGeneration: toolset.Generation,
+	})
+	toolset.Status.ExecuteEndpoint = ""
+}
+
+// setDispatcherAvailable publishes the execute endpoint with Ready=True.
+func setDispatcherAvailable(toolset *mcpv1alpha1.MCPToolset, dispatcherNamespace, message string) {
+	toolset.Status.ExecuteEndpoint = dispatcherEndpointURL(dispatcherNamespace, toolset)
 	meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
 		Type:               ConditionTypeReady,
 		Status:             metav1.ConditionTrue,
 		Reason:             ReasonDispatcherAvailable,
-		Message:            "dispatcher available and execute endpoint published",
+		Message:            message,
 		ObservedGeneration: toolset.Generation,
 	})
-	return r.updateStatus(ctx, &toolset)
+}
+
+// retryCredentialLookup handles a toolset whose credential bindings cannot be
+// read yet. A replacement dispatcher waits for them. A current dispatcher
+// keeps serving while the lookup is retried, and the status records that
+// state, so it does not keep an outdated outcome.
+func (r *MCPToolsetReconciler) retryCredentialLookup(
+	ctx context.Context, toolset *mcpv1alpha1.MCPToolset, current, unresolved bool, pending []string, credentialErr error,
+) (ctrl.Result, error) {
+	if !current {
+		return r.markTransientFailure(ctx, toolset, ReasonDispatcherProgressing, "waiting to verify backend credentials for the replacement dispatcher", credentialErr)
+	}
+	if unresolved {
+		setServersNotResolved(toolset, pending)
+	} else {
+		setDispatcherAvailable(toolset, r.DispatcherNamespace,
+			"dispatcher available with its verified backend credentials; retrying the credential binding lookup")
+	}
+	if _, err := r.updateStatus(ctx, toolset); err != nil {
+		return ctrl.Result{}, errors.Join(credentialErr, err)
+	}
+	return ctrl.Result{}, credentialErr
 }
 
 // markCredentialsDenied withdraws execution when the backend credentials of a
@@ -352,6 +400,50 @@ func (r *MCPToolsetReconciler) missingDispatcherSettings() string {
 		return "Code Mode requires --code-mode-dispatcher-service-account and --code-mode-dispatcher-tls-secret"
 	}
 	return ""
+}
+
+// missingDispatcherConfiguration returns the Ready reason and a description
+// of the operator settings or objects that a dispatcher requires but that are
+// missing, or an empty description.
+func (r *MCPToolsetReconciler) missingDispatcherConfiguration(ctx context.Context) (string, string, error) {
+	if missing := r.missingDispatcherSettings(); missing != "" {
+		return ReasonDispatcherError, missing, nil
+	}
+	missing, err := r.missingDispatcherPrerequisites(ctx)
+	return ReasonDispatcherPrerequisiteMissing, missing, err
+}
+
+// missingDispatcherPrerequisites describes the review ServiceAccount or the
+// serving certificate Secret when either is missing from the dispatcher
+// namespace, or returns the empty string. Without them a dispatcher pod
+// cannot start, so the toolset would otherwise wait forever. The Secret is
+// read as metadata only, so its key never reaches the operator.
+func (r *MCPToolsetReconciler) missingDispatcherPrerequisites(ctx context.Context) (string, error) {
+	secret := &metav1.PartialObjectMetadata{}
+	secret.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
+	for _, prerequisite := range []struct {
+		obj        client.Object
+		name, what string
+	}{
+		{&corev1.ServiceAccount{}, r.DispatcherServiceAccount, "ServiceAccount %s/%s (--code-mode-dispatcher-service-account)"},
+		{secret, r.DispatcherTLSSecret, "TLS Secret %s/%s (--code-mode-dispatcher-tls-secret)"},
+	} {
+		key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: prerequisite.name}
+		what := fmt.Sprintf(prerequisite.what, key.Namespace, key.Name)
+		// Read the cache first. A missing object withdraws the dispatcher,
+		// so confirm that with a live read.
+		err := r.Get(ctx, key, prerequisite.obj)
+		if apierrors.IsNotFound(err) {
+			err = r.APIReader.Get(ctx, key, prerequisite.obj)
+		}
+		if apierrors.IsNotFound(err) {
+			return "dispatcher " + what + " is missing", nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("reading dispatcher %s: %w", what, err)
+		}
+	}
+	return "", nil
 }
 
 func (r *MCPToolsetReconciler) dispatcherProgressing(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, message string) (ctrl.Result, error) {
@@ -570,7 +662,7 @@ func (r *MCPToolsetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		))).
 		Watches(&appsv1.Deployment{}, toDispatcherOwner).
 		Watches(&corev1.Service{}, toDispatcherOwner).
-		Watches(&corev1.ServiceAccount{}, toDispatcherOwner).
+		Watches(&corev1.ServiceAccount{}, handler.EnqueueRequestsFromMapFunc(r.toolsetsForServiceAccount)).
 		Watches(&networkingv1.NetworkPolicy{}, toDispatcherOwner).
 		Watches(
 			&mcpv1.MCPServer{},
@@ -596,17 +688,36 @@ func deletionStartedPredicate() predicate.Funcs {
 	}
 }
 
-// toolsetsForOpenShellConfig reacts to the creation, rotation, and deletion of
-// the OpenShell gateway Secret. Every toolset uses it, so every toolset
-// re-reconciles.
-func (r *MCPToolsetReconciler) toolsetsForOpenShellConfig(ctx context.Context, obj client.Object) []reconcile.Request {
-	if r.OpenShellConfigSecret == "" || obj.GetNamespace() != r.DispatcherNamespace ||
-		obj.GetName() != r.OpenShellConfigSecret {
-		return nil
+// sharedDispatcherObject reports whether obj is an operator-provided object
+// that every dispatcher uses: the OpenShell gateway Secret, the review
+// ServiceAccount, or the serving certificate Secret.
+func (r *MCPToolsetReconciler) sharedDispatcherObject(obj client.Object, names ...string) bool {
+	if r.DispatcherNamespace == "" || obj.GetNamespace() != r.DispatcherNamespace {
+		return false
 	}
+	for _, name := range names {
+		if name != "" && obj.GetName() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// toolsetsForServiceAccount maps a dispatcher ServiceAccount to its toolset,
+// and the review ServiceAccount, which every dispatcher uses, to every toolset.
+func (r *MCPToolsetReconciler) toolsetsForServiceAccount(ctx context.Context, obj client.Object) []reconcile.Request {
+	if r.sharedDispatcherObject(obj, r.DispatcherServiceAccount) {
+		return r.allToolsets(ctx)
+	}
+	return r.toolsetForDispatcherObject(ctx, obj)
+}
+
+// allToolsets reacts to the creation, rotation, and deletion of an object
+// that every toolset uses, so every toolset re-reconciles.
+func (r *MCPToolsetReconciler) allToolsets(ctx context.Context) []reconcile.Request {
 	var toolsets mcpv1alpha1.MCPToolsetList
 	if err := r.List(ctx, &toolsets); err != nil {
-		log.FromContext(ctx).Error(err, "listing MCPToolsets for the OpenShell gateway Secret")
+		log.FromContext(ctx).Error(err, "listing MCPToolsets for a shared dispatcher object")
 		return nil
 	}
 	requests := make([]reconcile.Request, 0, len(toolsets.Items))
@@ -616,11 +727,12 @@ func (r *MCPToolsetReconciler) toolsetsForOpenShellConfig(ctx context.Context, o
 	return requests
 }
 
-// toolsetsForSecret handles gateway configuration and per-backend CA bundles.
+// toolsetsForSecret handles gateway configuration, the dispatcher serving
+// certificate, and per-backend CA bundles.
 // The MCPServer controller registers the existing Secret reference index.
 func (r *MCPToolsetReconciler) toolsetsForSecret(ctx context.Context, obj client.Object) []reconcile.Request {
-	if obj.GetNamespace() == r.DispatcherNamespace && obj.GetName() == r.OpenShellConfigSecret {
-		return r.toolsetsForOpenShellConfig(ctx, obj)
+	if r.sharedDispatcherObject(obj, r.OpenShellConfigSecret, r.DispatcherTLSSecret) {
+		return r.allToolsets(ctx)
 	}
 	var servers mcpv1.MCPServerList
 	if err := r.List(ctx, &servers, client.InNamespace(obj.GetNamespace()), client.MatchingFields{secretIndexKey: obj.GetName()}); err != nil {

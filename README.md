@@ -220,7 +220,8 @@ ServiceAccount and TLS Secret in the code-mode namespace. Use a server
 certificate trusted by clients with SANs for the dispatcher Service names,
 such as `*.mcp-lifecycle-operator-system.svc` in the default namespace. Create
 the Secret with `kubectl create secret tls codemode-dispatcher-tls --cert=tls.crt --key=tls.key`
-in that namespace.
+in that namespace. Toolsets report `Ready=False` with reason
+`DispatcherPrerequisiteMissing` while either of them is missing.
 
 Allow the dispatcher to reach the Kubernetes API and grant its ServiceAccount
 permission to create TokenReviews and SubjectAccessReviews. Replace the

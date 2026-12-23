@@ -75,7 +75,16 @@ const (
 	dispatcherClientName    = "mcp-code-mode-dispatcher"
 	dispatcherClientVersion = "v0.1.0"
 	backendListTimeout      = 15 * time.Second
+	// maxConcurrentDiscoveries bounds the direct catalog lookups of unbound
+	// backends across all requests, so concurrent list_toolsets calls on a
+	// toolset with many servers cannot open an unbounded number of
+	// backend sessions.
+	maxConcurrentDiscoveries = 16
 )
+
+// directDiscoveryTimeout bounds one direct catalog lookup of an unbound
+// backend. Variable so tests can shorten it.
+var directDiscoveryTimeout = backendListTimeout
 
 // executor runs a script or discovers tools in a fresh sandbox and returns the
 // runner's stdout envelope (JSON: {"result":...} or {"error":{...}}). The
@@ -110,6 +119,59 @@ type dispatcher struct {
 	// channel disables the bound (used by unit tests that drive run directly);
 	// buildDispatcher installs a buffered channel of maxConcurrentExecutions.
 	sem chan struct{}
+	// discoverySem bounds the direct discovery of unbound backends. A nil
+	// channel disables the bound.
+	discoverySem chan struct{}
+
+	// executions tracks running sandbox operations, including the sandbox
+	// cleanup, so shutdown can wait for it.
+	executions executionTracker
+}
+
+// executionTracker counts running sandbox operations. Unlike a WaitGroup, it
+// allows an operation to start while shutdown waits.
+type executionTracker struct {
+	mu      sync.Mutex
+	running int
+	idle    chan struct{}
+}
+
+func (t *executionTracker) start() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.running == 0 {
+		t.idle = make(chan struct{})
+	}
+	t.running++
+}
+
+func (t *executionTracker) done() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.running--
+	if t.running == 0 {
+		close(t.idle)
+	}
+}
+
+// waitForExecutions waits up to timeout for every running sandbox operation
+// to return and reports whether they all did.
+func (d *dispatcher) waitForExecutions(timeout time.Duration) bool {
+	d.executions.mu.Lock()
+	idle := d.executions.idle
+	running := d.executions.running
+	d.executions.mu.Unlock()
+	if running == 0 {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-idle:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // backendLister fetches one backend server's tool catalog over MCP.
@@ -249,6 +311,12 @@ var errExecutionSlotTimeout = errors.New("timed out waiting for an execution slo
 // executeInSandbox applies the same sandbox capacity and time budgets to
 // scripts and credentialed discovery.
 func (d *dispatcher) executeInSandbox(ctx context.Context, spec codemode.RunnerSpec, slotWait time.Duration) ([]byte, error) {
+	// Track the operation before it waits for a slot. A request still queued
+	// when shutdown interrupts the drain can otherwise take a slot after
+	// waitForExecutions saw no running operation, and run while the executor
+	// closes.
+	d.executions.start()
+	defer d.executions.done()
 	if d.sem != nil {
 		waitCtx, cancel := context.WithTimeout(ctx, slotWait)
 		select {
@@ -321,6 +389,7 @@ func (d *dispatcher) listToolsets(ctx context.Context) listToolsetsOutput {
 	// Dial the backends concurrently: the lookups are independent and each is
 	// bounded, and credentialed requests share the sandbox concurrency limit.
 	// Each goroutine writes its own slice index, preserving endpoint order.
+	directWait := d.directDiscoverySlotWait()
 	servers := make([]serverInfo, len(d.endpoints))
 	var wg sync.WaitGroup
 	for i, ep := range d.endpoints {
@@ -328,7 +397,11 @@ func (d *dispatcher) listToolsets(ctx context.Context) listToolsetsOutput {
 		go func(i int, ep codemode.Endpoint) {
 			defer wg.Done()
 			si := serverInfo{Name: ep.Server}
-			tools, err := d.backendTools(ctx, ep, "", budget)
+			slotWait := directWait
+			if ep.Credential != nil {
+				slotWait = budget
+			}
+			tools, err := d.backendTools(ctx, ep, "", slotWait)
 			if err != nil {
 				// Degrade gracefully: list the server so the agent knows it exists,
 				// but surface why its catalog is unavailable.
@@ -351,6 +424,14 @@ func (d *dispatcher) listToolsets(ctx context.Context) listToolsetsOutput {
 // must belong to this dispatcher's toolset.
 func (d *dispatcher) describeTool(ctx context.Context, in describeToolInput) describeToolOutput {
 	out := describeToolOutput{Server: in.Server, Tool: in.Tool}
+	if !validToolName(in.Tool) {
+		// Reject the name before discovery spends a backend call or a
+		// sandbox slot, and do not echo an unbounded value back.
+		out.Tool = ""
+		out.Error = &toolError{Type: errTypeInvalid, Message: fmt.Sprintf(
+			"tool name must be 1 to %d printable ASCII characters without spaces", maxToolNameBytes)}
+		return out
+	}
 
 	ep, found := d.endpointFor(in.Server)
 	if !found {
@@ -360,7 +441,11 @@ func (d *dispatcher) describeTool(ctx context.Context, in describeToolInput) des
 		return out
 	}
 
-	tools, err := d.backendTools(ctx, ep, in.Tool, maxExecutionSlotWait)
+	slotWait := directDiscoveryTimeout
+	if ep.Credential != nil {
+		slotWait = maxExecutionSlotWait
+	}
+	tools, err := d.backendTools(ctx, ep, in.Tool, slotWait)
 	if err != nil {
 		kind := errTypeBackend
 		if failure, ok := errors.AsType[*discoveryFailure](err); ok {
@@ -381,6 +466,25 @@ func (d *dispatcher) describeTool(ctx context.Context, in describeToolInput) des
 	return out
 }
 
+// maxToolNameBytes is the tool name length limit of the MCP specification.
+const maxToolNameBytes = 128
+
+// validToolName bounds a describe_tool name. The MCP specification limits
+// tool names to letters, digits, '_', '-', and '.', but backends are not
+// required to follow it, so any printable ASCII character except a space is
+// accepted.
+func validToolName(name string) bool {
+	if name == "" || len(name) > maxToolNameBytes {
+		return false
+	}
+	for i := range len(name) {
+		if name[i] <= ' ' || name[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
+
 // endpointFor returns the allow-listed endpoint for a server name.
 func (d *dispatcher) endpointFor(server string) (codemode.Endpoint, bool) {
 	for _, ep := range d.endpoints {
@@ -393,6 +497,8 @@ func (d *dispatcher) endpointFor(server string) (codemode.Endpoint, bool) {
 
 // backendTools fetches one backend server's tool catalog, applying the per-lookup
 // timeout and falling back to the live MCP lister when none is injected.
+// slotWait bounds the wait for a sandbox slot or, for an unbound backend, a
+// discovery slot.
 func (d *dispatcher) backendTools(ctx context.Context, ep codemode.Endpoint, tool string, slotWait time.Duration) ([]backendTool, error) {
 	if ep.Credential != nil {
 		return d.discoverInSandbox(ctx, ep, tool, slotWait)
@@ -401,9 +507,45 @@ func (d *dispatcher) backendTools(ctx context.Context, ep codemode.Endpoint, too
 	if lister == nil {
 		lister = liveBackendTools
 	}
-	ctx, cancel := context.WithTimeout(ctx, backendListTimeout)
+	if d.discoverySem != nil {
+		// Queueing for a slot has its own bound, so it does not consume
+		// the listing budget of the backend.
+		waitCtx, cancelWait := context.WithTimeout(ctx, slotWait)
+		select {
+		case d.discoverySem <- struct{}{}:
+			cancelWait()
+			defer func() { <-d.discoverySem }()
+		case <-waitCtx.Done():
+			cancelWait()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, &discoveryFailure{errTypeTimeout, "timed out waiting for a discovery slot"}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, directDiscoveryTimeout)
 	defer cancel()
 	return lister(ctx, ep)
+}
+
+// directDiscoverySlotWait bounds how long a list_toolsets lookup of an
+// unbound backend queues for a discovery slot. A toolset with more unbound
+// backends than slots discovers them in waves, so the wait covers one lookup
+// timeout per wave and the request's last wave can still start: at most four
+// waves for the 64-server toolset limit, plus the lookup's own timeout once
+// it holds a slot. The slots are shared by all requests, so concurrent
+// requests that fill the slots beyond one toolset's waves can still time
+// out queued lookups.
+func (d *dispatcher) directDiscoverySlotWait() time.Duration {
+	direct := 0
+	for _, ep := range d.endpoints {
+		if ep.Credential == nil {
+			direct++
+		}
+	}
+	slots := max(1, cap(d.discoverySem))
+	waves := max(1, (direct+slots-1)/slots)
+	return time.Duration(waves) * directDiscoveryTimeout
 }
 
 // discoveryFailure carries only a stable error category and a dispatcher-owned
@@ -464,7 +606,7 @@ func (d *dispatcher) discoverInSandbox(ctx context.Context, ep codemode.Endpoint
 // liveBackendTools connects directly to an unauthenticated backend and returns
 // its tools/list.
 func liveBackendTools(ctx context.Context, ep codemode.Endpoint) ([]backendTool, error) {
-	httpClient, err := codemode.EndpointHTTPClient(ep, backendListTimeout)
+	httpClient, err := codemode.EndpointHTTPClient(ep, directDiscoveryTimeout)
 	if err != nil {
 		return nil, err
 	}

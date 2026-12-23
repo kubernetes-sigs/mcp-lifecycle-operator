@@ -43,7 +43,7 @@ var _ = Describe("MCPServer Predicate Filtering", Ordered, func() {
 		var mgrCtx context.Context
 		mgrCtx, mgrCancel = context.WithCancel(ctx)
 
-		cacheOptions, err := CacheOptions()
+		cacheOptions, err := CacheOptions(toolsetDispatcherNS)
 		Expect(err).NotTo(HaveOccurred())
 
 		mgr, err := ctrl.NewManager(cfg, ctrl.Options{

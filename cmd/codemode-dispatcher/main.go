@@ -65,15 +65,27 @@ const (
 	readHeaderTimeoutSec = 10
 	// orphanSweepInterval is how often the dispatcher deletes execution
 	// sandboxes of its toolset that an earlier dispatcher left behind.
-	orphanSweepInterval = 5 * time.Minute
-	orphanSweepTimeout  = time.Minute
-	// Leave time for final cleanup within Kubernetes' default 30-second grace period.
-	dispatcherShutdownTimeout = 25 * time.Second
-	sweepShutdownTimeout      = time.Second
+	orphanSweepInterval  = 5 * time.Minute
+	orphanSweepTimeout   = time.Minute
+	sweepShutdownTimeout = time.Second
 	// reviewQPS and reviewBurst bound the access review calls to the API server.
 	reviewQPS   = 50
 	reviewBurst = 100
 )
+
+// The dispatcher drains in-flight requests, then waits for the sandbox
+// cleanup of executions it had to interrupt. The MCPToolset controller sets
+// the pod's terminationGracePeriodSeconds above the sum of both budgets.
+// Variables so tests can shorten them.
+var (
+	dispatcherShutdownTimeout = 25 * time.Second
+	// sandboxCleanupWait covers the executor's detached sandbox deletion.
+	sandboxCleanupWait = 35 * time.Second
+)
+
+// errDrainTimeout reports in-flight requests that did not finish within
+// dispatcherShutdownTimeout and were interrupted.
+var errDrainTimeout = errors.New("in-flight requests did not finish before the shutdown deadline")
 
 func main() {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
@@ -191,8 +203,15 @@ func runDispatcher(ctx context.Context, d *dispatcher, listener net.Listener, lo
 		ReadTimeout:       30 * time.Second,
 	}
 	logger.Info("serving execute_code", "toolset", d.toolset, "addr", listener.Addr().String())
-	if err := serveDispatcher(ctx, srv, listener); err != nil {
+	if err := serveDispatcher(ctx, srv, listener); errors.Is(err, errDrainTimeout) {
+		// Interrupted executions still delete their sandboxes below, so an
+		// incomplete drain is not a failure of the dispatcher.
+		logger.Info("Interrupted in-flight requests at shutdown", "reason", err.Error())
+	} else if err != nil {
 		return err
+	}
+	if !d.waitForExecutions(sandboxCleanupWait) {
+		logger.Info("Sandbox cleanup of interrupted executions did not finish before shutdown; the orphan sweep of the next dispatcher deletes the rest")
 	}
 
 	timer := time.NewTimer(sweepShutdownTimeout)
@@ -221,7 +240,12 @@ func serveDispatcher(ctx context.Context, srv *http.Server, listener net.Listene
 	drain, cancel := context.WithTimeout(context.Background(), dispatcherShutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(drain); err != nil {
-		return errors.Join(fmt.Errorf("draining dispatcher: %w", err), srv.Close())
+		// Closing the connections cancels the remaining requests, so their
+		// executions return and delete their sandboxes.
+		if closeErr := srv.Close(); closeErr != nil {
+			return errors.Join(fmt.Errorf("draining dispatcher: %w", err), closeErr)
+		}
+		return errDrainTimeout
 	}
 	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -259,6 +283,7 @@ func buildDispatcher() (*dispatcher, string, error) {
 		defaultTimeout: parseTimeoutSeconds(os.Getenv(envDefaultTimeout), defaultExecTimeout),
 		startBudget:    openshell.SandboxReadyTimeout,
 		sem:            make(chan struct{}, maxConcurrentExecutions),
+		discoverySem:   make(chan struct{}, maxConcurrentDiscoveries),
 	}
 
 	addr := os.Getenv(envListenAddr)

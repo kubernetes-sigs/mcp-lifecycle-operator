@@ -505,6 +505,72 @@ func TestDescribeTool(t *testing.T) {
 	}
 }
 
+func TestListToolsetsBoundsDirectDiscovery(t *testing.T) {
+	d := testDispatcher(&fakeExecutor{})
+	d.discoverySem = make(chan struct{}, 2)
+	d.endpoints = nil
+	for i := range 6 {
+		d.endpoints = append(d.endpoints, codemode.Endpoint{Server: fmt.Sprintf("server-%d", i), URL: fmt.Sprintf("http://server-%d.demo.svc/mcp", i)})
+	}
+	var mu sync.Mutex
+	running, peak := 0, 0
+	d.listBackend = func(context.Context, codemode.Endpoint) ([]backendTool, error) {
+		mu.Lock()
+		running++
+		peak = max(peak, running)
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return []backendTool{{Name: "tool"}}, nil
+	}
+	servers := d.listToolsets(t.Context()).Toolsets[0].Servers
+	for _, server := range servers {
+		if server.Error != "" || len(server.Tools) != 1 {
+			t.Fatalf("server %s = %+v, want its catalog", server.Name, server)
+		}
+	}
+	if peak > 2 {
+		t.Errorf("concurrent direct discoveries = %d, want at most 2", peak)
+	}
+}
+
+func TestDirectDiscoveryReportsCancellationWhileQueued(t *testing.T) {
+	d := testDispatcher(&fakeExecutor{})
+	d.discoverySem = make(chan struct{}, 1)
+	d.discoverySem <- struct{}{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := d.backendTools(ctx, d.endpoints[0], "", 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("queued discovery error = %v, want the caller's cancellation", err)
+	}
+}
+
+func TestDescribeToolRejectsInvalidNamesBeforeDiscovery(t *testing.T) {
+	exec := &fakeExecutor{}
+	d := testDispatcher(exec)
+	d.endpoints[1].Credential = &codemode.BackendCredential{Provider: "github-tools", TokenEnv: "MCPLO_TOOL_GITHUB_TOKEN"}
+	d.listBackend = func(context.Context, codemode.Endpoint) ([]backendTool, error) {
+		t.Error("an invalid tool name reached direct discovery")
+		return nil, nil
+	}
+	for _, name := range []string{"", strings.Repeat("a", maxToolNameBytes+1), "pods list", "pods\nlist", "pods\u00e9"} {
+		for _, server := range []string{"kubernetes", "github"} {
+			out := d.describeTool(t.Context(), describeToolInput{Server: server, Tool: name})
+			if out.Error == nil || out.Error.Type != errTypeInvalid || out.Tool != "" {
+				t.Errorf("describe_tool(%q, %q) = %+v, want InvalidRequest without the name", server, name, out)
+			}
+		}
+	}
+	if len(exec.executed) != 0 {
+		t.Errorf("sandbox executions = %d, want none", len(exec.executed))
+	}
+	if !validToolName(strings.Repeat("a", maxToolNameBytes)) || !validToolName("ns/pods.list_v2-x") {
+		t.Error("valid tool names were rejected")
+	}
+}
+
 // TestTimeoutForCapsBothPaths proves maxTimeout bounds both a caller-supplied
 // timeout and the dispatcher default, and that smaller values pass through.
 func TestTimeoutForCapsBothPaths(t *testing.T) {
@@ -772,4 +838,66 @@ func remarshal(v any, target any) error {
 		return err
 	}
 	return json.Unmarshal(b, target)
+}
+
+// TestListToolsetsQueuesDirectDiscoveryWaves proves a toolset larger than the
+// direct discovery limit gets its catalogs from every reachable backend: a
+// lookup queued behind the toolset's own earlier waves must not time out
+// before it starts.
+func TestListToolsetsQueuesDirectDiscoveryWaves(t *testing.T) {
+	saved := directDiscoveryTimeout
+	directDiscoveryTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { directDiscoveryTimeout = saved })
+	for _, n := range []int{33, 64} {
+		t.Run(fmt.Sprintf("%d servers", n), func(t *testing.T) {
+			d := testDispatcher(&fakeExecutor{})
+			d.discoverySem = make(chan struct{}, maxConcurrentDiscoveries)
+			d.endpoints = nil
+			for i := range n {
+				d.endpoints = append(d.endpoints, codemode.Endpoint{Server: fmt.Sprintf("server-%d", i), URL: fmt.Sprintf("http://server-%d.demo.svc/mcp", i)})
+			}
+			d.listBackend = func(ctx context.Context, _ codemode.Endpoint) ([]backendTool, error) {
+				// Each lookup takes most of its own budget, so a third wave
+				// starts after one lookup timeout has passed.
+				select {
+				case <-time.After(directDiscoveryTimeout * 3 / 5):
+					return []backendTool{{Name: "tool"}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			servers := d.listToolsets(t.Context()).Toolsets[0].Servers
+			if len(servers) != n {
+				t.Fatalf("servers = %d, want %d", len(servers), n)
+			}
+			for _, server := range servers {
+				if server.Error != "" || len(server.Tools) != 1 {
+					t.Errorf("server %s = %+v, want its catalog", server.Name, server)
+				}
+			}
+		})
+	}
+}
+
+// TestDescribeToolKeepsShortDirectSlotWait proves describe_tool on an unbound
+// server waits for one lookup timeout, not a large toolset's discovery waves,
+// and reports a full queue as a timeout.
+func TestDescribeToolKeepsShortDirectSlotWait(t *testing.T) {
+	saved := directDiscoveryTimeout
+	directDiscoveryTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { directDiscoveryTimeout = saved })
+	d := testDispatcher(&fakeExecutor{})
+	for i := range 62 {
+		d.endpoints = append(d.endpoints, codemode.Endpoint{Server: fmt.Sprintf("server-%d", i), URL: fmt.Sprintf("http://server-%d.demo.svc/mcp", i)})
+	}
+	d.discoverySem = make(chan struct{}, 1)
+	d.discoverySem <- struct{}{}
+	start := time.Now()
+	out := d.describeTool(t.Context(), describeToolInput{Server: "kubernetes", Tool: "pods_list"})
+	if out.Error == nil || out.Error.Type != errTypeTimeout {
+		t.Fatalf("describe_tool = %+v, want a TimeoutError", out)
+	}
+	if elapsed := time.Since(start); elapsed > 3*directDiscoveryTimeout {
+		t.Errorf("describe_tool queued for %v, want about one lookup timeout", elapsed)
+	}
 }

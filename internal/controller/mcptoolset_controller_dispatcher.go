@@ -56,6 +56,12 @@ const (
 	dispatcherTLSDir    = "/var/run/mcplo/dispatcher-tls"
 	// dispatcherComponent labels the dispatcher resources.
 	dispatcherComponent = "code-mode-dispatcher"
+	// dispatcherContainer names the dispatcher container in its pod.
+	dispatcherContainer = "dispatcher"
+	// dispatcherTerminationGracePeriodSeconds lets a stopping dispatcher drain
+	// requests for 25 seconds and then wait up to 35 seconds for the sandbox
+	// cleanup of interrupted executions (cmd/codemode-dispatcher), with margin.
+	dispatcherTerminationGracePeriodSeconds = 75
 )
 
 // Dispatcher configuration wire contract. These env var names MUST match the
@@ -334,7 +340,6 @@ func preserveDispatcherDefaults(desired, previous *corev1.PodSpec) {
 	desired.RestartPolicy = previous.RestartPolicy
 	desired.DNSPolicy = previous.DNSPolicy
 	desired.SchedulerName = previous.SchedulerName
-	desired.TerminationGracePeriodSeconds = previous.TerminationGracePeriodSeconds
 	desired.EnableServiceLinks = previous.EnableServiceLinks
 	if previous.DeprecatedServiceAccount != "" {
 		desired.DeprecatedServiceAccount = desired.ServiceAccountName
@@ -377,18 +382,38 @@ const dispatcherPropagation = metav1.DeletePropagationForeground
 // backend and gateway revisions and the effective timeout. During a credential
 // retry, servers selected by keepCredential keep their deployed credential,
 // because a transient lookup failure must not withdraw a current dispatcher.
+//
+// The caller deletes a dispatcher that is not current. The cache can still
+// hold a Deployment that a current replacement has superseded, so a cached
+// "not current" is confirmed with a live read. A credential retry reads live
+// from the start.
 func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer, gatewayVersion, identitiesJSON string, retryCredentials bool, keepCredential keepDeployedCredential, wantDeclarative []string) (bool, error) {
+	readers := []client.Reader{r.Client, r.APIReader}
+	if retryCredentials {
+		readers = readers[1:]
+	}
+	for _, reader := range readers {
+		current, err := r.dispatcherCurrentIn(ctx, reader, toolset, resolved, unresolved, gatewayVersion, identitiesJSON, retryCredentials, keepCredential, wantDeclarative)
+		if err != nil || current {
+			return current, err
+		}
+	}
+	return false, nil
+}
+
+// dispatcherCurrentIn checks the dispatcher Deployment that reader returns.
+func (r *MCPToolsetReconciler) dispatcherCurrentIn(ctx context.Context, reader client.Reader, toolset *mcpv1alpha1.MCPToolset, resolved []codemode.Endpoint, unresolved []UnresolvedServer, gatewayVersion, identitiesJSON string, retryCredentials bool, keepCredential keepDeployedCredential, wantDeclarative []string) (bool, error) {
 	key := client.ObjectKey{Namespace: r.DispatcherNamespace, Name: dispatcherName(toolset.Namespace, toolset.Name)}
 	var deploy appsv1.Deployment
-	reader := client.Reader(r.Client)
-	if retryCredentials {
-		reader = r.APIReader
-	}
 	if err := reader.Get(ctx, key, &deploy); err != nil {
 		return !retryCredentials && apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 	}
 	if !dispatcherOwnedBy(&deploy, toolset) {
-		return true, nil
+		// Reporting a foreign Deployment as current keeps it from being
+		// deleted, and reconcileDispatcher reports the collision. A credential
+		// retry returns before that point and would publish a current
+		// dispatcher as available, so it must not see one.
+		return !retryCredentials, nil
 	}
 	if !deploy.DeletionTimestamp.IsZero() {
 		return false, nil
@@ -412,7 +437,7 @@ func (r *MCPToolsetReconciler) dispatcherHasCurrentEndpoints(ctx context.Context
 	}
 	currentEndpoints := currentDispatcherEndpoints(toolset, resolved, unresolved)
 	for _, container := range deploy.Spec.Template.Spec.Containers {
-		if container.Name != "dispatcher" {
+		if container.Name != dispatcherContainer {
 			continue
 		}
 		if retaining && !slices.ContainsFunc(container.Env, func(env corev1.EnvVar) bool {
@@ -593,12 +618,29 @@ func (r *MCPToolsetReconciler) stopDispatcherWithoutCurrentAccess(ctx context.Co
 	return r.disableExecution(ctx, toolset)
 }
 
+// dispatcherHasCurrentAccessConfig reports whether a dispatcher pod
+// authenticates callers with the review identity and serves HTTPS with the
+// current certificate: the volume, its mount, the directory the dispatcher
+// reads, and an HTTPS readiness probe.
 func (r *MCPToolsetReconciler) dispatcherHasCurrentAccessConfig(pod *corev1.PodSpec) bool {
-	return pod.ServiceAccountName == r.DispatcherServiceAccount &&
-		pod.AutomountServiceAccountToken != nil && *pod.AutomountServiceAccountToken &&
-		slices.ContainsFunc(pod.Volumes, func(volume corev1.Volume) bool {
+	if pod.ServiceAccountName != r.DispatcherServiceAccount ||
+		pod.AutomountServiceAccountToken == nil || !*pod.AutomountServiceAccountToken ||
+		!slices.ContainsFunc(pod.Volumes, func(volume corev1.Volume) bool {
 			return volume.Name == dispatcherTLSVolume && volume.Secret != nil && volume.Secret.SecretName == r.DispatcherTLSSecret
-		})
+		}) {
+		return false
+	}
+	index := slices.IndexFunc(pod.Containers, func(container corev1.Container) bool { return container.Name == dispatcherContainer })
+	if index < 0 {
+		return false
+	}
+	container := &pod.Containers[index]
+	probe := container.ReadinessProbe
+	return slices.Contains(container.Env, corev1.EnvVar{Name: codemode.EnvDispatcherTLSDir, Value: dispatcherTLSDir}) &&
+		slices.ContainsFunc(container.VolumeMounts, func(mount corev1.VolumeMount) bool {
+			return mount.Name == dispatcherTLSVolume && mount.MountPath == dispatcherTLSDir && mount.SubPath == "" && mount.SubPathExpr == ""
+		}) &&
+		probe != nil && probe.HTTPGet != nil && probe.HTTPGet.Scheme == corev1.URISchemeHTTPS
 }
 
 // deleteDispatcherWorkload stops the dispatcher from serving by deleting its
@@ -630,7 +672,9 @@ func (r *MCPToolsetReconciler) deleteDispatcherObjects(
 		if !dispatcherOwnedBy(obj, toolset) || !obj.GetDeletionTimestamp().IsZero() {
 			continue
 		}
-		opts := []client.DeleteOption{client.Preconditions{UID: new(obj.GetUID()), ResourceVersion: new(obj.GetResourceVersion())}}
+		// The UID keeps the delete on the object read above. A resource
+		// version precondition would fail on every status update.
+		opts := []client.DeleteOption{client.Preconditions{UID: new(obj.GetUID())}}
 		_, isDeployment := obj.(*appsv1.Deployment)
 		if isDeployment {
 			opts = append(opts, client.PropagationPolicy(propagation))
@@ -694,19 +738,24 @@ func (r *MCPToolsetReconciler) mutateDispatcherDeployment(
 		ServiceAccountName: r.DispatcherServiceAccount,
 		// Only the dispatcher needs the review identity. The cleanup Job
 		// and OpenShell guest use no Kubernetes service account token.
-		AutomountServiceAccountToken: new(true),
+		AutomountServiceAccountToken:  new(true),
+		TerminationGracePeriodSeconds: new(int64(dispatcherTerminationGracePeriodSeconds)),
 		Volumes: []corev1.Volume{{
 			Name:   dispatcherTLSVolume,
 			Secret: &corev1.SecretVolumeSource{SecretName: r.DispatcherTLSSecret},
 		}},
 		SecurityContext: dispatcherPodSecurityContext(),
 		Containers: []corev1.Container{{
-			Name:  "dispatcher",
+			Name:  dispatcherContainer,
 			Image: r.DispatcherImage,
 			Resources: corev1.ResourceRequirements{
 				Requests: corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("10m"),
 					corev1.ResourceMemory: resource.MustParse("64Mi"),
+				},
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("500m"),
+					corev1.ResourceMemory: resource.MustParse("256Mi"),
 				},
 			},
 			Ports: []corev1.ContainerPort{{
