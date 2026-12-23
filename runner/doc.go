@@ -22,18 +22,23 @@ limitations under the License.
 // and returns only the final synchronous result or a typed error.
 //
 // Tool arguments must be an object, or a Proxy of one, and must be
-// JSON-serializable. Nested proxies are sent with their enumerable properties.
-// Other arguments, and NaN, Infinity, functions, Promises, Maps, cycles, or
-// nesting deeper than 9000 levels in the arguments, raise a catchable
-// ScriptError. A Promise, Map, cycle, or such nesting in the final result,
-// which is converted after the script returns, ends the run with a ScriptError
-// the script cannot catch.
+// JSON-serializable. Nested proxies of objects and arrays are sent with their
+// enumerable properties. Other arguments, and NaN, Infinity, functions,
+// Promises, Maps, Sets, typed arrays, ArrayBuffers, DataViews, proxies of
+// other objects, cycles, nesting deeper than 9000 levels, or a JSON encoding
+// above 8 MiB in the arguments, raise a catchable ScriptError. The same values in the final result, which is
+// converted after the script returns, end the run with a ScriptError the
+// script cannot catch. The result budget keeps the whole result envelope
+// within the 1 MiB stdout limit of the OpenShell executor. The encoded size
+// counts a shared object once per reference, as JSON writes it, and every
+// element of an array up to its length, including holes.
 // On tools.<server>, the names then, toJSON, constructor, valueOf, toString,
 // and toLocaleString read as undefined; a tool with such a name is reachable
 // through tools.call.
 //
 // The value seen by JavaScript is the tool's structured content when present,
-// with JSON numbers converted to JavaScript numbers. A number outside the
+// with JSON numbers converted to JavaScript numbers. Every key, including
+// __proto__, becomes an own property. A number outside the
 // float64 range stays its JSON text as a string. Otherwise, text blocks
 // are concatenated in response order with no separator and decoded as one JSON
 // value if possible. If the combined text is not JSON, it is returned as a
