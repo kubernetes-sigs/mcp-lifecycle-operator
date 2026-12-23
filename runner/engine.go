@@ -18,8 +18,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"reflect"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/dop251/goja"
@@ -29,8 +34,18 @@ import (
 // tools.<server>.<tool>(args) resolves to tools.call(server, tool, args). The
 // Proxy resolves tool names at call time, so the runner needs no generated
 // code per tool.
+//
+// Names that JavaScript built-ins probe on ordinary objects (then, toJSON,
+// constructor, valueOf, toString, toLocaleString) resolve to undefined, so
+// JSON.stringify(tools.<server>) or Promise.resolve(tools.<server>) does not
+// call a tool. A backend tool with one of these names stays reachable through
+// tools.call(server, name, args).
 const bootstrap = `
 (function (servers) {
+  var reserved = Object.create(null);
+  ['then', 'toJSON', 'constructor', 'valueOf', 'toString', 'toLocaleString'].forEach(function (name) {
+    reserved[name] = true;
+  });
   servers.forEach(function (s) {
     if (s === 'call') {
       // 'call' is the reserved low-level entrypoint (tools.call(server, tool,
@@ -40,7 +55,7 @@ const bootstrap = `
     }
     tools[s] = new Proxy({}, {
       get: function (_target, tool) {
-        if (typeof tool !== 'string') {
+        if (typeof tool !== 'string' || reserved[tool] === true) {
           return undefined;
         }
         return function (args) {
@@ -126,7 +141,8 @@ func (e *Engine) Run(ctx context.Context, code string) (any, error) {
 		// Export can execute JavaScript getters. Use Goja's callable boundary
 		// so it returns both JavaScript exceptions and runtime interrupts as errors.
 		err = e.withRuntime(func() {
-			result, resultErr = e.exportResult(val.Export(), make(map[any]any))
+			result, resultErr = e.newExporter("result", scriptError("scripts must return a synchronous value")).
+				export(val, 0)
 		})
 	}
 	if fatal := e.runFailure(err); fatal != nil {
@@ -153,96 +169,174 @@ func (e *Engine) Run(ctx context.Context, code string) (any, error) {
 	return nil, scriptError("%v", err)
 }
 
-type resultContainer struct {
-	kind reflect.Kind
-	data uintptr
-	size int
+// maxExportDepth bounds how deeply an exported value may nest. Getters and
+// proxy traps can return a fresh object on every read, so this depth must be
+// bounded separately from cycle detection. It stays below the nesting limit of
+// 10000 in the encoding/json decoder, leaving room for the JSON-RPC request
+// and the result envelope that wrap the value.
+const maxExportDepth = 9000
+
+var (
+	exportTypeProxy   = reflect.TypeFor[goja.Proxy]()
+	exportTypePromise = reflect.TypeFor[*goja.Promise]()
+	exportTypeMap     = reflect.TypeFor[[][2]any]()
+	exportTypeObject  = reflect.TypeFor[map[string]any]()
+	exportTypeArray   = reflect.TypeFor[[]any]()
+)
+
+// exporter converts a JavaScript value into plain Go data that encoding/json
+// can serialize. It walks the value itself instead of calling Goja's
+// Value.Export, which recurses without cycle detection through Maps and Sets.
+// It builds new maps and slices, so the script's own objects are never
+// modified.
+type exporter struct {
+	e     *Engine
+	label string
+	// promiseErr is returned for a Promise anywhere in the value.
+	promiseErr *RunnerError
+	// objects keeps one converted value per JavaScript object, so a shared
+	// object is read once and becomes one shared Go value.
+	objects map[*goja.Object]any
+	// active holds the objects being converted, so a cycle is reported
+	// instead of being walked forever.
+	active map[*goja.Object]struct{}
 }
 
-// exportResult walks Goja's exported containers and materializes proxies
-// through their enumerable properties. Keep shared references and cycles so
-// serialization still treats them the same way as other exported data.
-func (e *Engine) exportResult(value any, seen map[any]any) (any, error) {
-	if err := e.ctx.Err(); err != nil {
-		return nil, backendError("exporting result: %v", err)
-	}
+func (e *Engine) newExporter(label string, promiseErr *RunnerError) *exporter {
+	return &exporter{e: e, label: label, promiseErr: promiseErr,
+		objects: make(map[*goja.Object]any), active: make(map[*goja.Object]struct{})}
+}
 
-	var key any
-	switch v := value.(type) {
-	case *goja.Promise:
-		return nil, scriptError("scripts must return a synchronous value")
-	case goja.Proxy:
-		key = v
-	case map[string]any, []any:
-		container := reflect.ValueOf(v)
-		key = resultContainer{kind: container.Kind(), data: container.Pointer(), size: container.Len()}
-	default:
-		return value, nil
+// export converts value and materializes proxies, at any depth, through their
+// enumerable properties. Getters and proxy traps run as JavaScript and may
+// throw; the exception propagates unchanged to the caller.
+func (x *exporter) export(value goja.Value, depth int) (any, error) {
+	if err := x.e.ctx.Err(); err != nil {
+		return nil, backendError("exporting %s: %v", x.label, err)
 	}
-	if previous, ok := seen[key]; ok {
+	object, ok := value.(*goja.Object)
+	if !ok {
+		if value == nil {
+			return nil, nil
+		}
+		return value.Export(), nil
+	}
+	if previous, ok := x.objects[object]; ok {
 		return previous, nil
 	}
-	seen[key] = value
-
-	switch v := value.(type) {
-	case goja.Proxy:
-		object := e.vm.ToValue(v).(*goja.Object)
-		if proxyTargetsArray(v) {
-			var items []any
-			if err := e.vm.ExportTo(object, &items); err != nil {
-				return nil, scriptError("exporting array result: %v", err)
-			}
-			seen[key] = items
-			return e.exportResult(items, seen)
-		}
-		values := make(map[string]any)
-		seen[key] = values
-		for _, name := range object.Keys() {
-			child, err := e.exportResult(exportProperty(object.Get(name)), seen)
-			if err != nil {
-				return nil, err
-			}
-			values[name] = child
-		}
-		return values, nil
-	case map[string]any:
-		for name, child := range v {
-			result, err := e.exportResult(child, seen)
-			if err != nil {
-				return nil, err
-			}
-			v[name] = result
-		}
-	case []any:
-		for i, child := range v {
-			result, err := e.exportResult(child, seen)
-			if err != nil {
-				return nil, err
-			}
-			v[i] = result
-		}
+	if _, ok := x.active[object]; ok {
+		return nil, scriptError("%s must not contain a cycle", x.label)
 	}
-	return value, nil
+	if depth >= maxExportDepth {
+		return nil, scriptError("%s is nested more than %d levels deep", x.label, maxExportDepth)
+	}
+	x.active[object] = struct{}{}
+	result, err := x.exportObjectValue(object, depth)
+	if err != nil {
+		return nil, err
+	}
+	delete(x.active, object)
+	x.objects[object] = result
+	return result, nil
 }
 
-func proxyTargetsArray(proxy goja.Proxy) bool {
-	target := proxyTarget(proxy)
-	return target != nil && target.ClassName() == "Array"
+func (x *exporter) exportObjectValue(object *goja.Object, depth int) (any, error) {
+	switch object.ExportType() {
+	case exportTypeProxy:
+		return x.exportProxy(object, depth)
+	case exportTypePromise:
+		return nil, x.promiseErr
+	case exportTypeMap:
+		// Goja exports a Map as key/value pairs, which JSON.stringify would
+		// drop and encoding/json would turn into nested arrays.
+		return nil, scriptError("%s must not contain a Map", x.label)
+	}
+	if _, callable := goja.AssertFunction(object); callable {
+		// A function exports as a Go func, which json.Marshal rejects.
+		return object.Export(), nil
+	}
+	switch {
+	case object.ClassName() == "Array":
+		return x.exportArray(object, depth)
+	case object.ExportType() == exportTypeArray:
+		// Apart from arrays, only a Set exports as []any: an array of its
+		// values. Read the values without exporting them, so they are walked
+		// here.
+		var items []goja.Value
+		if err := x.e.vm.ExportTo(object, &items); err != nil {
+			return nil, scriptError("exporting Set in %s: %v", x.label, err)
+		}
+		values := make([]any, len(items))
+		for i, item := range items {
+			child, err := x.export(item, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			values[i] = child
+		}
+		return values, nil
+	case object.ExportType() == exportTypeObject:
+		return x.exportObject(object, depth)
+	}
+	// Other objects, such as dates, export to values without nested objects.
+	return object.Export(), nil
+}
+
+func (x *exporter) exportProxy(object *goja.Object, depth int) (any, error) {
+	if target := proxyTarget(object.Export().(goja.Proxy)); target != nil {
+		if target.ExportType() == exportTypePromise {
+			return nil, x.promiseErr
+		}
+		if target.ExportType() == exportTypeMap {
+			return nil, scriptError("%s must not contain a Map", x.label)
+		}
+		if _, callable := goja.AssertFunction(target); callable {
+			return nil, scriptError("%s must not contain a function", x.label)
+		}
+		if target.ClassName() == "Array" {
+			return x.exportArray(object, depth)
+		}
+	}
+	return x.exportObject(object, depth)
+}
+
+// exportObject reads the enumerable own properties of a plain object or a
+// proxy. Each property is read once.
+func (x *exporter) exportObject(object *goja.Object, depth int) (any, error) {
+	values := make(map[string]any)
+	for _, name := range object.Keys() {
+		child, err := x.export(object.Get(name), depth+1)
+		if err != nil {
+			return nil, err
+		}
+		values[name] = child
+	}
+	return values, nil
+}
+
+// exportArray reads the elements of an array or array proxy by index. Holes
+// become nil, as in Goja's own export.
+func (x *exporter) exportArray(object *goja.Object, depth int) (any, error) {
+	length := object.Get("length").ToInteger()
+	// Grow the slice while reading instead of allocating a length that a
+	// proxy trap may have made up.
+	values := make([]any, 0, max(0, min(length, 1024)))
+	for i := range max(0, length) {
+		child, err := x.export(object.Get(strconv.FormatInt(i, 10)), depth+1)
+		if err != nil {
+			return nil, err
+		}
+		values = append(values, child)
+	}
+	return values, nil
 }
 
 func proxyTarget(proxy goja.Proxy) *goja.Object {
 	target := proxy.Target()
-	for target != nil && target.ExportType() == reflect.TypeFor[goja.Proxy]() {
+	for target != nil && target.ExportType() == exportTypeProxy {
 		target = target.Export().(goja.Proxy).Target()
 	}
 	return target
-}
-
-func exportProperty(value goja.Value) any {
-	if value == nil {
-		return nil
-	}
-	return value.Export()
 }
 
 func (e *Engine) withRuntime(fn func()) error {
@@ -275,35 +369,54 @@ func (e *Engine) hostCall(call goja.FunctionCall) goja.Value {
 	server := call.Argument(0).String()
 	tool := call.Argument(1).String()
 
-	var args map[string]any
-	var exportErr error
-	validArgs := true
-	if a := call.Argument(2); a != nil && !goja.IsUndefined(a) && !goja.IsNull(a) {
-		exported := a.Export()
-		args, validArgs = exported.(map[string]any)
-		if proxy, ok := exported.(goja.Proxy); ok {
-			target := proxyTarget(proxy)
-			validArgs = target != nil && target.ExportType() == reflect.TypeFor[map[string]any]()
-			if validArgs {
-				// Export the proxy's view of the record, including its traps.
-				exportErr = e.vm.ExportTo(a, &args)
-			}
-		}
-	}
+	a := call.Argument(2)
+	hasArgs := a != nil && !goja.IsUndefined(a) && !goja.IsNull(a)
 
-	// Converting strings and exporting arguments can run JavaScript that
-	// enters another host call and records a fatal error.
+	// Converting strings can run JavaScript that enters another host call and
+	// records a fatal error.
 	if e.hostErr != nil {
 		e.fail(e.hostErr)
 	}
 	if _, ok := e.allowed[server]; !ok {
 		e.fail(scriptError("server %q is not in this toolset's allow-list", server))
 	}
-	if !validArgs {
-		e.fail(scriptError("arguments for %s/%s must be an object", server, tool))
-	}
-	if exportErr != nil {
-		e.fail(scriptError("exporting arguments for %s/%s: %v", server, tool, exportErr))
+
+	var args map[string]any
+	if hasArgs {
+		object, _ := a.(*goja.Object)
+		if object != nil && object.ExportType() == exportTypeProxy && proxyTarget(object.Export().(goja.Proxy)) == nil {
+			e.throwScriptError(scriptError("arguments proxy for %s/%s has been revoked", server, tool))
+		}
+		if !toolArgumentsObject(object) {
+			e.throwScriptError(scriptError("arguments for %s/%s must be an object", server, tool))
+		}
+		// Materialize proxies at any depth. A throwing getter or trap
+		// propagates to the script as its own exception and stays catchable.
+		label := fmt.Sprintf("arguments for %s/%s", server, tool)
+		converted, err := e.newExporter(label, scriptError("%s must not contain a Promise", label)).export(object, 0)
+		if e.hostErr != nil {
+			e.fail(e.hostErr)
+		}
+		if err != nil {
+			re, ok := errors.AsType[*RunnerError](err)
+			if !ok {
+				e.fail(backendError("%v", err))
+			}
+			if re.Type != ErrorTypeScript {
+				e.fail(re)
+			}
+			e.throwScriptError(re)
+		}
+		var ok bool
+		if args, ok = converted.(map[string]any); !ok {
+			e.throwScriptError(scriptError("arguments for %s/%s must be an object", server, tool))
+		}
+		// Reject values JSON cannot encode (NaN, Infinity, functions) here,
+		// so the script can catch it instead of the MCP client failing the
+		// run while marshaling the request.
+		if _, err := json.Marshal(args); err != nil {
+			e.throwScriptError(scriptError("%s are not JSON-serializable: %v", label, err))
+		}
 	}
 
 	result, err := e.caller.Call(e.ctx, server, tool, args)
@@ -321,7 +434,53 @@ func (e *Engine) hostCall(call goja.FunctionCall) goja.Value {
 		}
 		e.fail(backendError("%v", err))
 	}
-	return e.vm.ToValue(result)
+	return e.scriptValue(result)
+}
+
+// scriptValue copies a decoded tool result into plain JavaScript objects and
+// arrays. Goja would otherwise wrap the Go maps and slices, and assigning a
+// value to a wrapped property runs Goja's Value.Export on it, which overflows
+// the stack on a Map or Set that contains itself.
+func (e *Engine) scriptValue(value any) goja.Value {
+	switch v := value.(type) {
+	case map[string]any:
+		object := e.vm.NewObject()
+		for _, name := range slices.Sorted(maps.Keys(v)) {
+			_ = object.Set(name, e.scriptValue(v[name]))
+		}
+		return object
+	case []any:
+		items := make([]any, len(v))
+		for i, child := range v {
+			items[i] = e.scriptValue(child)
+		}
+		return e.vm.NewArray(items...)
+	}
+	return e.vm.ToValue(value)
+}
+
+// toolArgumentsObject reports whether object is an acceptable tool argument: a
+// plain object, or a proxy whose innermost target is a plain object.
+func toolArgumentsObject(object *goja.Object) bool {
+	if object == nil {
+		return false
+	}
+	switch object.ExportType() {
+	case exportTypeObject:
+		return true
+	case exportTypeProxy:
+		target := proxyTarget(object.Export().(goja.Proxy))
+		return target != nil && target.ExportType() == exportTypeObject
+	}
+	return false
+}
+
+// throwScriptError throws a catchable JavaScript TypeError. If the script does
+// not catch it, Run returns re with its type and message unchanged.
+func (e *Engine) throwScriptError(re *RunnerError) {
+	exception := e.vm.NewTypeError("%s", re.Message)
+	e.toolErrors[exception] = re
+	panic(exception)
 }
 
 // fail records the typed error and throws a JS exception to abort the script.
