@@ -387,6 +387,10 @@ docker-build-dispatcher: ## Build the code-mode dispatcher (execute_code) image.
 docker-build-runner: ## Build the code-mode runner image that OpenShell starts for each execution.
 	$(CONTAINER_TOOL) build --target runner -t $(RUNNER_IMG) .
 
+.PHONY: docker-push-dispatcher
+docker-push-dispatcher: ## Push the code-mode dispatcher (execute_code) image.
+	$(CONTAINER_TOOL) push $(DISPATCHER_IMG)
+
 .PHONY: docker-push-runner
 docker-push-runner: ## Push the Code Mode runner image.
 	$(CONTAINER_TOOL) push $(RUNNER_IMG)
@@ -409,9 +413,25 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	$(CONTAINER_TOOL) buildx build --push --target production --platform=$(PLATFORMS) --tag ${IMG} $(foreach tag,$(EXTRA_TAGS),-t $(IMAGE_TAG_BASE):$(tag)) .
 	- $(CONTAINER_TOOL) buildx rm mcp-lifecycle-operator-builder
 
+# Podman's --manifest appends to an existing local manifest list, so the
+# podman branches remove the list first to keep a rerun from pushing stale
+# entries.
+.PHONY: docker-buildx-dispatcher
+docker-buildx-dispatcher: ## Build and push the code-mode dispatcher (execute_code) image for multiple platforms.
+ifeq ($(notdir $(CONTAINER_TOOL)),podman)
+	-$(CONTAINER_TOOL) manifest rm $(DISPATCHER_IMG) >/dev/null 2>&1
+	$(CONTAINER_TOOL) build --target dispatcher --platform=$(PLATFORMS) --manifest $(DISPATCHER_IMG) .
+	$(CONTAINER_TOOL) manifest push --all $(DISPATCHER_IMG) docker://$(DISPATCHER_IMG)
+else
+	@builder=$$($(CONTAINER_TOOL) buildx create) && \
+		trap '$(CONTAINER_TOOL) buildx rm "$$builder" >/dev/null' EXIT && \
+		$(CONTAINER_TOOL) buildx build --builder "$$builder" --push --target dispatcher --platform=$(PLATFORMS) --tag $(DISPATCHER_IMG) .
+endif
+
 .PHONY: docker-buildx-runner
 docker-buildx-runner: ## Build and push the Code Mode runner image for multiple platforms.
 ifeq ($(notdir $(CONTAINER_TOOL)),podman)
+	-$(CONTAINER_TOOL) manifest rm $(RUNNER_IMG) >/dev/null 2>&1
 	$(CONTAINER_TOOL) build --target runner --platform=$(PLATFORMS) --manifest $(RUNNER_IMG) .
 	$(CONTAINER_TOOL) manifest push --all $(RUNNER_IMG) docker://$(RUNNER_IMG)
 else

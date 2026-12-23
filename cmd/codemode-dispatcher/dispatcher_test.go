@@ -131,6 +131,26 @@ func TestRunExecutorFailureIsBackendError(t *testing.T) {
 	}
 }
 
+func TestRunEmptyEnvelopeIsBackendError(t *testing.T) {
+	for _, raw := range []string{`{}`, `null`, `{"error":null}`, `{"error":{}}`} {
+		t.Run(raw, func(t *testing.T) {
+			d := testDispatcher(&fakeExecutor{result: []byte(raw)})
+			out := d.run(context.Background(), executeCodeInput{Code: "return 1;", Toolset: "ops-toolset"})
+			if out.Error == nil || out.Error.Type != errTypeBackend || out.Result != nil {
+				t.Fatalf("out = %+v; want BackendError", out)
+			}
+		})
+	}
+}
+
+func TestRunNullResultSucceeds(t *testing.T) {
+	d := testDispatcher(&fakeExecutor{result: []byte(`{"result":null}`)})
+	out := d.run(context.Background(), executeCodeInput{Code: "return null;", Toolset: "ops-toolset"})
+	if raw, ok := out.Result.(json.RawMessage); out.Error != nil || !ok || string(raw) != "null" {
+		t.Fatalf("out = %+v; want a successful null result", out)
+	}
+}
+
 func TestRunScriptErrorPassesThrough(t *testing.T) {
 	// A ScriptError originates in the sandbox; the dispatcher forwards it verbatim.
 	fp := &fakeExecutor{result: []byte(`{"error":{"type":"ScriptError","message":"server \"x\" not allowed"}}`)}

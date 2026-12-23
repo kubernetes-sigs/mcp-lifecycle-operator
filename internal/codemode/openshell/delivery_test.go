@@ -465,6 +465,16 @@ func TestExecuteReportsStderrTail(t *testing.T) {
 	}
 }
 
+func TestExecuteReportsMemoryLimitKill(t *testing.T) {
+	client := newTestClient(t, nil)
+	client.exec.stream = &testExecStream{exitCode: oomKilledExitCode}
+	e := &Executor{gateway: client, workspace: defaultWorkspace}
+	_, err := e.Execute(t.Context(), testSpec("return 1;"))
+	if err == nil || !strings.Contains(err.Error(), "sandbox memory limit of "+sandboxMemoryLimit) {
+		t.Fatalf("Execute error = %v; want a hint about the sandbox memory limit", err)
+	}
+}
+
 func TestExecuteBoundsStdout(t *testing.T) {
 	for _, overLimit := range []bool{false, true} {
 		name := "at limit"
@@ -635,6 +645,10 @@ func TestSweepOrphansDeletesOnlyOldOwnSandboxes(t *testing.T) {
 			Name: name, Workspace: defaultWorkspace, Labels: sandbox.labels, CreatedAt: now.Add(-sandbox.age),
 		})
 	}
+	// The SDK reports a missing creation time as the zero time.
+	client.AddSandbox(defaultWorkspace, &openv1.Sandbox{
+		Name: "own-no-created-time", Workspace: defaultWorkspace, Labels: own("60"),
+	})
 
 	deleted, err := e.SweepOrphans(t.Context(), "tenant", "ops")
 	if err != nil {
@@ -651,7 +665,9 @@ func TestSweepOrphansDeletesOnlyOldOwnSandboxes(t *testing.T) {
 	if deleted != 2 || remaining["own-old"] || remaining["own-no-timeout-old"] {
 		t.Fatalf("deleted %d sandboxes, remaining %v; want own-old and own-no-timeout-old deleted", deleted, remaining)
 	}
-	for _, name := range []string{"own-young", "own-long-timeout", "own-no-timeout-young", "other-toolset", "unlabelled"} {
+	for _, name := range []string{
+		"own-young", "own-long-timeout", "own-no-timeout-young", "own-no-created-time", "other-toolset", "unlabelled",
+	} {
 		if !remaining[name] {
 			t.Errorf("sweep deleted %s", name)
 		}

@@ -47,3 +47,15 @@ jobs:
 
       - name: Build the runner image
         run: make docker-build-runner RUNNER_IMG=example.com/mcplo-runner:verify
+
+  verify-dispatcher-image:
+    name: Verify Code Mode dispatcher image builds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the dispatcher image
+        run: make docker-build-dispatcher DISPATCHER_IMG=example.com/mcplo-dispatcher:verify

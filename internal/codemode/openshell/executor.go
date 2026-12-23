@@ -50,6 +50,28 @@ const (
 	deletionPollInterval = 500 * time.Millisecond
 )
 
+// Sandbox resource limits. The runner's JavaScript engine has no heap limit,
+// so a script that allocates without bound would otherwise grow until the node
+// runs out of memory. The memory limit makes the kernel stop such a process
+// instead, and the execution fails. The CPU limit keeps a busy loop from
+// starving other workloads on the node until the execution timeout stops it.
+//
+// Only limits are set. The Kubernetes driver uses them as the requests, and
+// the Docker driver rejects explicit requests.
+const (
+	sandboxCPULimit    = "500m"
+	sandboxMemoryLimit = "512Mi"
+	// runnerGoMemLimit is the runner's GOMEMLIMIT. It makes the Go garbage
+	// collector work harder as the heap approaches the sandbox memory limit,
+	// so a script with a large but bounded live heap is not killed only
+	// because collection was deferred. The remainder covers the runner's
+	// non-heap memory and the other processes in the sandbox container.
+	runnerGoMemLimit = "384MiB"
+	// oomKilledExitCode is the exit code of a process stopped by SIGKILL,
+	// which is how the kernel ends a process at the memory limit.
+	oomKilledExitCode = 137
+)
+
 // SandboxReadyTimeout bounds sandbox creation and readiness. It is separate
 // from the execution timeout, so a cold start of the sandbox does not consume
 // the time budget of the submitted code.
@@ -277,11 +299,15 @@ func readinessError(ctx, readyCtx context.Context, err error) error {
 // exitError describes a non-zero exit and includes the end of stderr, which
 // usually holds the reason.
 func exitError(what string, result *openv1.ExecResult) error {
+	status := fmt.Sprintf("%s exited with code %d", what, result.ExitCode)
+	if result.ExitCode == oomKilledExitCode {
+		status += " (killed, possibly for exceeding the sandbox memory limit of " + sandboxMemoryLimit + ")"
+	}
 	tail := strings.TrimSpace(strings.ToValidUTF8(string(result.Stderr), ""))
 	if tail == "" {
-		return fmt.Errorf("%s exited with code %d", what, result.ExitCode)
+		return errors.New(status)
 	}
-	return fmt.Errorf("%s exited with code %d: %s", what, result.ExitCode, tail)
+	return fmt.Errorf("%s: %s", status, tail)
 }
 
 // runnerEnv builds the exec environment of the run call. The runner inputs
@@ -300,6 +326,7 @@ func runnerEnv(spec codemode.RunnerSpec) (map[string]string, error) {
 	env := map[string]string{
 		codemode.EnvEndpoints:      endpoints,
 		codemode.EnvTimeoutSeconds: strconv.FormatInt(int64(spec.Timeout.Seconds()), 10),
+		"GOMEMLIMIT":               runnerGoMemLimit,
 	}
 	if spec.DiscoverTools {
 		env[codemode.EnvDiscoverTools] = "1"
@@ -337,7 +364,7 @@ func (e *Executor) createSandbox(ctx context.Context, spec codemode.RunnerSpec) 
 	// generated resources. Keep the entire name within the 19-character limit.
 	name := "cm-" + strings.ToLower(rand.Text()[:16])
 	_, err = e.gateway.Sandboxes().Create(ctx, e.workspace, name, &openv1.SandboxSpec{
-		Template: &openv1.SandboxTemplate{Image: spec.RunnerImage}, Policy: policy,
+		Template: &openv1.SandboxTemplate{Image: spec.RunnerImage, Resources: sandboxResources()}, Policy: policy,
 		Command:       []string{"/usr/bin/sleep", strconv.FormatInt(int64((spec.Timeout + 5*time.Minute).Seconds()), 10)},
 		RestartPolicy: openv1.SandboxRestartNever,
 		Providers:     providers,
@@ -352,6 +379,14 @@ func (e *Executor) createSandbox(ctx context.Context, spec codemode.RunnerSpec) 
 		return "", fmt.Errorf("creating OpenShell sandbox: %w", err)
 	}
 	return name, nil
+}
+
+// sandboxResources returns the sandbox resource requirements in the
+// Kubernetes limits shape that OpenShell expects.
+func sandboxResources() map[string]any {
+	return map[string]any{
+		"limits": map[string]any{"cpu": sandboxCPULimit, "memory": sandboxMemoryLimit},
+	}
 }
 
 // validateProviders reads the provider metadata and profile. The gateway
@@ -450,7 +485,18 @@ func labelValue(value string) string {
 func (e *Executor) SweepOrphans(ctx context.Context, namespace, toolset string) (int, error) {
 	now := time.Now()
 	return e.sweepSandboxes(ctx, namespace, toolset, func(sandbox *openv1.Sandbox) bool {
-		return sandbox.DeletionTimestamp == nil && now.Sub(sandbox.CreatedAt) > maxSandboxAge(sandbox.Labels)
+		if sandbox.DeletionTimestamp != nil {
+			return false
+		}
+		// The SDK reports a missing or invalid creation time as the zero
+		// time. Such a sandbox could still be running an execution, so keep
+		// it rather than treat it as infinitely old.
+		if sandbox.CreatedAt.IsZero() {
+			log.FromContext(ctx).V(1).Info("Skipping OpenShell sandbox without a creation time",
+				"sandbox", sandbox.Name, "namespace", namespace, "toolset", toolset)
+			return false
+		}
+		return now.Sub(sandbox.CreatedAt) > maxSandboxAge(sandbox.Labels)
 	})
 }
 
