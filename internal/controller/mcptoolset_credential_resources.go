@@ -25,7 +25,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -48,6 +52,7 @@ const (
 	ReasonInvalidProviderDelegation = "InvalidProviderDelegation"
 	ReasonBackendCredentialInvalid  = "InvalidBinding"
 	ReasonBackendCredentialConflict = "Conflict"
+	ReasonBackendCredentialDeleting = "Deleting"
 )
 
 // errBackendCredentialNotPinned marks a binding whose approval could not be
@@ -61,6 +66,96 @@ var errBackendCredentialInvalid = errors.New("invalid backend credential binding
 func toolsetForBackendCredentialBinding(_ context.Context, obj client.Object) []reconcile.Request {
 	binding := obj.(*mcpv1alpha1.MCPBackendCredentialBinding)
 	return []reconcile.Request{{Namespace: binding.Namespace, Name: binding.Spec.Toolset}}
+}
+
+// watchBackendCredentialBindings adds the binding watch if the binding CRD is
+// installed. Without it, the controller still starts: toolsets without a
+// binding are unaffected, and no binding is honored until a restart.
+func (r *MCPToolsetReconciler) watchBackendCredentialBindings(mgr ctrl.Manager, b *builder.Builder) {
+	gvk := mcpv1alpha1.GroupVersion.WithKind("MCPBackendCredentialBinding")
+	if _, err := mgr.GetRESTMapper().RESTMapping(gvk.GroupKind(), gvk.Version); meta.IsNoMatchError(err) {
+		r.credentialState.bindingWatchMissing = true
+		mgr.GetLogger().Info("The MCPBackendCredentialBinding CRD is not installed. Toolsets with bindings stay not ready until the CRD is installed and the operator restarts.")
+		return
+	}
+	// Other discovery errors keep the watch, which then reports them at start.
+	b.Watches(&mcpv1alpha1.MCPBackendCredentialBinding{}, handler.EnqueueRequestsFromMapFunc(toolsetForBackendCredentialBinding))
+}
+
+// toolsetReadFailed returns the error of reading a toolset. A toolset that
+// does not exist instead has its bindings reported.
+func (r *MCPToolsetReconciler) toolsetReadFailed(ctx context.Context, key client.ObjectKey, err error) error {
+	if apierrors.IsNotFound(err) {
+		return r.reportBindingsOfMissingToolset(ctx, key)
+	}
+	return err
+}
+
+// reportBindingsOfMissingToolset withdraws the approval reported by the
+// bindings of a toolset that does not exist, for example after it was
+// deleted. Their pins are kept, and a recreated toolset reports them stale.
+func (r *MCPToolsetReconciler) reportBindingsOfMissingToolset(ctx context.Context, key client.ObjectKey) error {
+	if r.credentialState.bindingWatchMissing {
+		return nil
+	}
+	// The cache tells cheaply whether the toolset had bindings. A binding it
+	// has not seen yet raises its own event.
+	if bindings, err := bindingsOfToolset(ctx, r.Client, key); err != nil || len(bindings) == 0 {
+		return err
+	}
+	// The cache can lag behind a toolset that was just created.
+	var live mcpv1alpha1.MCPToolset
+	if err := r.APIReader.Get(ctx, key, &live); !apierrors.IsNotFound(err) {
+		return client.IgnoreNotFound(err)
+	}
+	// The status writes below use the listed resourceVersion, which a
+	// lagging cache would make conflict, so the bindings are read live.
+	bindings, err := bindingsOfToolset(ctx, r.APIReader, key)
+	if err != nil {
+		return err
+	}
+	var statusErr error
+	for _, binding := range bindings {
+		if !binding.DeletionTimestamp.IsZero() {
+			statusErr = errors.Join(statusErr, r.reportDeletingBackendCredential(ctx, binding))
+			continue
+		}
+		statusErr = errors.Join(statusErr, r.setBackendCredentialCondition(ctx, binding, metav1.ConditionFalse,
+			ReasonBackendCredentialPending, fmt.Sprintf("MCPToolset %q does not exist", key.Name)))
+	}
+	return statusErr
+}
+
+// bindingsOfToolset lists the bindings that name a toolset. Bindings that
+// cannot be listed because access or the CRD is missing are treated as
+// absent.
+func bindingsOfToolset(ctx context.Context, reader client.Reader, key client.ObjectKey) ([]*mcpv1alpha1.MCPBackendCredentialBinding, error) {
+	var list mcpv1alpha1.MCPBackendCredentialBindingList
+	if err := reader.List(ctx, &list, client.InNamespace(key.Namespace)); err != nil {
+		if meta.IsNoMatchError(err) || apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			log.FromContext(ctx).V(1).Info("Cannot list backend credential bindings of a missing toolset", "error", err.Error())
+			return nil, nil
+		}
+		return nil, fmt.Errorf("listing backend credential bindings of a missing toolset: %w", err)
+	}
+	var bindings []*mcpv1alpha1.MCPBackendCredentialBinding
+	for i := range list.Items {
+		if list.Items[i].Spec.Toolset == key.Name {
+			bindings = append(bindings, &list.Items[i])
+		}
+	}
+	return bindings, nil
+}
+
+// reportDeletingBackendCredential reports that a binding being deleted grants
+// no credential. The binding can be gone by the time of the write.
+func (r *MCPToolsetReconciler) reportDeletingBackendCredential(ctx context.Context, binding *mcpv1alpha1.MCPBackendCredentialBinding) error {
+	err := r.setBackendCredentialCondition(ctx, binding, metav1.ConditionFalse,
+		ReasonBackendCredentialDeleting, "the binding is being deleted and grants no credential")
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // errBackendCredentialLookupUnavailable marks a binding lookup that fails
@@ -82,9 +177,51 @@ type declarativeCredentials struct {
 	unverified map[string]bool
 	// pending names the servers whose binding waits for a verified endpoint.
 	pending []string
-	// statusErr reports failed binding status writes. It never relaxes a
-	// denial and is retried separately from the credential lookup.
+	// retainable names, for an unverified server with a binding that is being
+	// deleted, the only deployed credentials it can keep: those of its other
+	// bindings with a recorded approval.
+	retainable map[string][]codemode.BackendCredential
+	// statusErr reports binding status work that failed, a failed write or a
+	// failed read for the report. It never relaxes a denial and is retried
+	// separately from the credential lookup.
 	statusErr error
+}
+
+// restrictDeletingServers keeps a server with a binding that is being deleted
+// from retaining that binding's credential while its other bindings cannot be
+// verified. Without another binding that has a recorded approval, the server
+// keeps no deployed credential. Otherwise it keeps only the credential of
+// such a binding, so a lingering deletion does not withdraw a replacement
+// that is already approved and deployed. Only an approval pinned to the
+// toolset and to the resolved identity of the server counts. A stale one
+// grants nothing once bindings can be read, and a server without a resolved
+// identity keeps nothing.
+func restrictDeletingServers(
+	out *declarativeCredentials, deleting map[string]bool, candidates []*mcpv1alpha1.MCPBackendCredentialBinding,
+	toolsetUID types.UID, identities map[string]backendIdentity,
+) {
+	for server := range deleting {
+		if !out.unverified[server] {
+			continue
+		}
+		serverUID := identities[server].UID
+		var approved []codemode.BackendCredential
+		for _, binding := range candidates {
+			approval := binding.Status.Approval
+			if binding.Spec.Server == server && approval != nil && serverUID != "" &&
+				approval.ToolsetUID == toolsetUID && approval.ServerUID == serverUID {
+				approved = append(approved, codemode.BackendCredential{Provider: binding.Spec.Provider, TokenEnv: binding.Spec.TokenEnv})
+			}
+		}
+		if len(approved) == 0 {
+			delete(out.unverified, server)
+			continue
+		}
+		if out.retainable == nil {
+			out.retainable = make(map[string][]codemode.BackendCredential)
+		}
+		out.retainable[server] = approved
+	}
 }
 
 // declarativeBackendCredentials reads bindings live so revocation and recorded
@@ -98,9 +235,15 @@ func (r *MCPToolsetReconciler) declarativeBackendCredentials(
 ) (out declarativeCredentials, err error) {
 	var list mcpv1alpha1.MCPBackendCredentialBindingList
 	if err := r.APIReader.List(ctx, &list, client.InNamespace(toolset.Namespace)); err != nil {
-		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
-			// Missing access or a missing CRD does not clear on its own. A CRD
-			// removed after its REST mapping was cached lists as NotFound.
+		if meta.IsNoMatchError(err) {
+			// The CRD is not installed, so no binding exists and none can
+			// grant a credential.
+			return declarativeCredentials{}, nil
+		}
+		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+			// Missing access does not clear on its own, and whether bindings
+			// exist cannot be told. A CRD removed after its REST mapping was
+			// cached lists as NotFound.
 			return declarativeCredentials{}, fmt.Errorf("%w: listing backend credential bindings: %w", errBackendCredentialLookupUnavailable, err)
 		}
 		unverified := make(map[string]bool, len(toolset.Spec.Servers))
@@ -111,35 +254,69 @@ func (r *MCPToolsetReconciler) declarativeBackendCredentials(
 			fmt.Errorf("%w: listing backend credential bindings: %w", errRetryBackendCredentialLookup, err)
 	}
 
-	count := make(map[string]int)
-	for _, binding := range legacy {
-		if binding.Namespace == toolset.Namespace && binding.Toolset == toolset.Name {
-			count[binding.Server]++
-		}
-	}
-	var selected []*mcpv1alpha1.MCPBackendCredentialBinding
-	var unreferencedErr error
+	var candidates []*mcpv1alpha1.MCPBackendCredentialBinding
+	// deleting names the servers with a binding that is being deleted.
+	deleting := map[string]bool{}
+	var statusErr error
 	for i := range list.Items {
 		binding := &list.Items[i]
 		if binding.Spec.Toolset != toolset.Name {
 			continue
 		}
-		if !slices.Contains(toolset.Spec.Servers, binding.Spec.Server) {
-			// A server the toolset no longer references receives no
-			// credential, so an earlier approval is not reported as current.
-			// The pin is kept for the case that the server is added back.
-			unreferencedErr = errors.Join(unreferencedErr, r.setBackendCredentialCondition(ctx, binding, metav1.ConditionFalse,
-				ReasonBackendCredentialPending, fmt.Sprintf("MCPServer %q is not referenced by MCPToolset %q", binding.Spec.Server, toolset.Name)))
+		if !binding.DeletionTimestamp.IsZero() {
+			// A binding that is being deleted is revoked, also while another
+			// finalizer holds it. Only its own server loses the credential.
+			deleting[binding.Spec.Server] = true
+			statusErr = errors.Join(statusErr, r.reportDeletingBackendCredential(ctx, binding))
 			continue
 		}
-		count[binding.Spec.Server]++
-		selected = append(selected, binding)
+		candidates = append(candidates, binding)
 	}
-	if unreferencedErr != nil {
-		defer func() { out.statusErr = errors.Join(out.statusErr, unreferencedErr) }()
+	defer func() {
+		if statusErr != nil {
+			out.statusErr = errors.Join(out.statusErr, statusErr)
+		}
+		restrictDeletingServers(&out, deleting, candidates, toolset.UID, identities)
+	}()
+	if len(candidates) == 0 {
+		return declarativeCredentials{}, nil
 	}
-	if conflict, statusErr := r.denyConflictingBackendCredentials(ctx, selected, count); conflict != nil {
-		return declarativeCredentials{statusErr: statusErr}, conflict
+	if r.credentialState.bindingWatchMissing {
+		// Without a watch, a deleted binding would not withdraw its
+		// credential promptly, so no binding is honored.
+		return declarativeCredentials{}, fmt.Errorf("%w: the operator started before the MCPBackendCredentialBinding CRD was installed; restart the operator to use bindings", errBackendCredentialLookupUnavailable)
+	}
+
+	// Bindings of servers that the cached toolset does not reference grant
+	// nothing. A conflict between the others is known from the list alone, so
+	// it is denied even if the live toolset cannot be read.
+	var selected []*mcpv1alpha1.MCPBackendCredentialBinding
+	for _, binding := range candidates {
+		if slices.Contains(toolset.Spec.Servers, binding.Spec.Server) {
+			selected = append(selected, binding)
+		}
+	}
+	conflict, conflictStatusErr := r.denyConflictingBackendCredentials(ctx, toolset, selected, legacy)
+	statusErr = errors.Join(statusErr, conflictStatusErr)
+
+	// The cached toolset can lag behind a replacement or a spec change.
+	// Recorded approvals are compared against the live UID and spec.
+	var liveToolset mcpv1alpha1.MCPToolset
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(toolset), &liveToolset); err != nil {
+		if len(selected) < len(candidates) {
+			// Unreferenced bindings are reported against the live toolset.
+			// The report is retried without affecting the credentials.
+			statusErr = errors.Join(statusErr, fmt.Errorf("reporting credential bindings of unreferenced servers: %w", err))
+		}
+		return credentialsWithoutLiveToolset(selected, conflict, err)
+	}
+	if liveToolset.UID != toolset.UID || !liveToolset.DeletionTimestamp.IsZero() {
+		return declarativeCredentials{}, fmt.Errorf("MCPToolset changed since it was read: %w", errBackendCredentialRevisionChanged)
+	}
+
+	statusErr = errors.Join(statusErr, r.reportUnreferencedBackendCredentials(ctx, toolset, &liveToolset, candidates))
+	if conflict != nil {
+		return declarativeCredentials{}, conflict
 	}
 	if len(selected) == 0 {
 		return declarativeCredentials{}, nil
@@ -148,23 +325,8 @@ func (r *MCPToolsetReconciler) declarativeBackendCredentials(
 	// A malformed delegation denies declarative bindings only. Toolsets
 	// without one never parse it.
 	delegations, delegationErr := providerNamespaces(delegationAnnotation)
-	if delegationErr != nil {
-		log.FromContext(ctx).Error(delegationErr, "denying backend credential bindings: invalid provider delegation on the OpenShell gateway Secret")
-	}
-	// The cached toolset can lag behind a replacement. Recorded approvals are
-	// compared against the live UID.
-	var liveToolset mcpv1alpha1.MCPToolset
-	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(toolset), &liveToolset); err != nil {
-		unverified := make(map[string]bool, len(selected))
-		for _, resource := range selected {
-			unverified[resource.Spec.Server] = true
-		}
-		return declarativeCredentials{unverified: unverified},
-			fmt.Errorf("%w: verifying MCPToolset for its credential bindings: %w", errRetryBackendCredentialLookup, err)
-	}
-	if liveToolset.UID != toolset.UID || !liveToolset.DeletionTimestamp.IsZero() {
-		return declarativeCredentials{}, fmt.Errorf("MCPToolset changed since it was read: %w", errBackendCredentialRevisionChanged)
-	}
+	r.credentialState.logInvalidAnnotation(ctx, providerNamespacesAnnotation, delegationAnnotation, delegationErr,
+		"denying backend credential bindings: invalid provider delegation on the OpenShell gateway Secret")
 
 	result := declarativeCredentials{unverified: make(map[string]bool)}
 	// Every binding is checked so that each one reports its own denial. Any
@@ -173,10 +335,6 @@ func (r *MCPToolsetReconciler) declarativeBackendCredentials(
 	var retryErr error
 	var denials []error
 	for _, resource := range selected {
-		if !resource.DeletionTimestamp.IsZero() {
-			denials = append(denials, fmt.Errorf("backend credential binding %q is being deleted", resource.Name))
-			continue
-		}
 		var binding backendCredentialBinding
 		var err error
 		if delegationErr != nil {
@@ -210,32 +368,104 @@ func (r *MCPToolsetReconciler) declarativeBackendCredentials(
 	return result, retryErr
 }
 
-// denyConflictingBackendCredentials denies every binding of a server that has
-// more than one credential binding, so each of them explains the outage. It
-// returns the denial and any failed status write.
-func (r *MCPToolsetReconciler) denyConflictingBackendCredentials(
-	ctx context.Context, selected []*mcpv1alpha1.MCPBackendCredentialBinding, count map[string]int,
-) (error, error) {
-	var conflicts []string
-	var result declarativeCredentials
+// credentialsWithoutLiveToolset is the outcome for the selected bindings of a
+// toolset that could not be read live: a known conflict is denied, and
+// otherwise their servers are unverified and the lookup is retried.
+func credentialsWithoutLiveToolset(
+	selected []*mcpv1alpha1.MCPBackendCredentialBinding, conflict, readErr error,
+) (declarativeCredentials, error) {
+	if conflict != nil {
+		return declarativeCredentials{}, conflict
+	}
+	if len(selected) == 0 {
+		return declarativeCredentials{}, nil
+	}
+	unverified := make(map[string]bool, len(selected))
 	for _, resource := range selected {
-		if count[resource.Spec.Server] < 2 {
+		unverified[resource.Spec.Server] = true
+	}
+	return declarativeCredentials{unverified: unverified},
+		fmt.Errorf("%w: verifying MCPToolset for its credential bindings: %w", errRetryBackendCredentialLookup, readErr)
+}
+
+// reportUnreferencedBackendCredentials reports the bindings whose server
+// neither the cached nor the live toolset references, so a lagging cache does
+// not mark a binding for a newly added server. It returns any failed status
+// write.
+func (r *MCPToolsetReconciler) reportUnreferencedBackendCredentials(
+	ctx context.Context, toolset, liveToolset *mcpv1alpha1.MCPToolset, candidates []*mcpv1alpha1.MCPBackendCredentialBinding,
+) error {
+	var statusErr error
+	for _, binding := range candidates {
+		if slices.Contains(toolset.Spec.Servers, binding.Spec.Server) || slices.Contains(liveToolset.Spec.Servers, binding.Spec.Server) {
+			// A referenced binding is handled by this reconcile, or by the
+			// reconcile for the new spec.
 			continue
 		}
-		if !slices.Contains(conflicts, resource.Spec.Server) {
-			conflicts = append(conflicts, resource.Spec.Server)
-		}
-		_ = r.denyBackendCredential(ctx, resource, ReasonBackendCredentialConflict,
-			fmt.Sprintf("MCPServer %q has more than one credential binding in this toolset", resource.Spec.Server), &result)
+		// A server the toolset no longer references receives no credential,
+		// so an earlier approval is not reported as current. The pin is kept
+		// for the case that the server is added back.
+		statusErr = errors.Join(statusErr, r.setBackendCredentialCondition(ctx, binding, metav1.ConditionFalse,
+			ReasonBackendCredentialPending, fmt.Sprintf("MCPServer %q is not referenced by MCPToolset %q", binding.Spec.Server, toolset.Name)))
 	}
-	if len(conflicts) == 0 {
+	return statusErr
+}
+
+// denyConflictingBackendCredentials denies every binding that shares its
+// server, OpenShell provider, or token environment variable with another
+// binding of the toolset, from a resource or the gateway Secret annotation.
+// OpenShell cannot serve such a configuration, so each binding explains the
+// outage instead of only the toolset. It returns the denial and any failed
+// status write.
+func (r *MCPToolsetReconciler) denyConflictingBackendCredentials(
+	ctx context.Context, toolset *mcpv1alpha1.MCPToolset, selected []*mcpv1alpha1.MCPBackendCredentialBinding, legacy []backendCredentialBinding,
+) (error, error) {
+	servers, providers, tokenEnvs := map[string]int{}, map[string]int{}, map[string]int{}
+	for _, binding := range legacy {
+		if binding.Namespace != toolset.Namespace || binding.Toolset != toolset.Name ||
+			!slices.Contains(toolset.Spec.Servers, binding.Server) {
+			continue
+		}
+		servers[binding.Server]++
+		providers[binding.Provider]++
+		tokenEnvs[binding.TokenEnv]++
+	}
+	for _, resource := range selected {
+		servers[resource.Spec.Server]++
+		providers[resource.Spec.Provider]++
+		tokenEnvs[resource.Spec.TokenEnv]++
+	}
+	var parts []error
+	reported := map[string]bool{}
+	report := func(key string, err error) {
+		if !reported[key] {
+			reported[key] = true
+			parts = append(parts, err)
+		}
+	}
+	var result declarativeCredentials
+	for _, resource := range selected {
+		spec := resource.Spec
+		var message string
+		switch {
+		case servers[spec.Server] > 1:
+			message = fmt.Sprintf("MCPServer %q has more than one credential binding in this toolset", spec.Server)
+			report("server/"+spec.Server, fmt.Errorf("more than one credential binding for MCPServer %q", spec.Server))
+		case providers[spec.Provider] > 1:
+			message = fmt.Sprintf("OpenShell provider %q is used by more than one credential binding in this toolset", spec.Provider)
+			report("provider/"+spec.Provider, fmt.Errorf("more than one credential binding uses OpenShell provider %q", spec.Provider))
+		case tokenEnvs[spec.TokenEnv] > 1:
+			message = fmt.Sprintf("token environment variable %q is used by more than one credential binding in this toolset", spec.TokenEnv)
+			report("tokenEnv/"+spec.TokenEnv, fmt.Errorf("more than one credential binding uses token environment variable %q", spec.TokenEnv))
+		default:
+			continue
+		}
+		_ = r.denyBackendCredential(ctx, resource, ReasonBackendCredentialConflict, message, &result)
+	}
+	if len(parts) == 0 {
 		return nil, result.statusErr
 	}
-	parts := make([]error, 0, len(conflicts))
-	for _, server := range conflicts {
-		parts = append(parts, fmt.Errorf("more than one credential binding for MCPServer %q", server))
-	}
-	return boundedJoinErrors(parts, "more conflicting server(s)"), result.statusErr
+	return boundedJoinErrors(parts, "more conflicts"), result.statusErr
 }
 
 // denyBackendCredential reports why no credential is granted and returns the

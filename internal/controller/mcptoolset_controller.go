@@ -135,6 +135,8 @@ type MCPToolsetReconciler struct {
 	// dispatcher NetworkPolicy. The restricted posture admits only pods in the
 	// toolset's namespace.
 	NetworkPolicyDefaultPosture NetworkPolicyDefaultPosture
+
+	credentialState backendCredentialState
 }
 
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcptoolsets,verbs=get;list;watch;update;patch
@@ -155,7 +157,7 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	var toolset mcpv1alpha1.MCPToolset
 	if err := r.Get(ctx, req.NamespacedName, &toolset); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		return ctrl.Result{}, r.toolsetReadFailed(ctx, req.NamespacedName, err)
 	}
 
 	if !toolset.DeletionTimestamp.IsZero() {
@@ -653,7 +655,7 @@ func boundedJoin(prefix, separator string, parts []string, omitted string, limit
 // trust material changes.
 func (r *MCPToolsetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	toDispatcherOwner := handler.EnqueueRequestsFromMapFunc(r.toolsetForDispatcherObject)
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&mcpv1alpha1.MCPToolset{}, builder.WithPredicates(predicate.Or(
 			predicate.GenerationChangedPredicate{},
 			predicate.AnnotationChangedPredicate{},
@@ -668,10 +670,9 @@ func (r *MCPToolsetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&mcpv1.MCPServer{},
 			handler.EnqueueRequestsFromMapFunc(r.toolsetsForServer),
 		).
-		Watches(&mcpv1alpha1.MCPBackendCredentialBinding{}, handler.EnqueueRequestsFromMapFunc(toolsetForBackendCredentialBinding)).
-		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.toolsetsForSecret)).
-		Named("mcptoolset").
-		Complete(r)
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.toolsetsForSecret))
+	r.watchBackendCredentialBindings(mgr, b)
+	return b.Named("mcptoolset").Complete(r)
 }
 
 // deletionStartedPredicate admits the update that sets the deletion timestamp,
