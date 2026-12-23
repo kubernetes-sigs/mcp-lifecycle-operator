@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +75,17 @@ func TestBackendCredentialBindingRequiresMatchingObjectsAndEndpoint(t *testing.T
 		outage    bool
 		liveURL   string
 		wantRetry bool
+		// lostVerification reports that the live server is no longer verified
+		// at the resolved generation, which the cache has not seen yet.
+		lostVerification bool
+		// unverifiedOutage reports an outage of a server that has no Verified
+		// condition at all.
+		unverifiedOutage bool
+		// unresolvedServer reports a server without a resolved identity.
+		unresolvedServer bool
+		caBundle         string
+		wantLookupRetry  bool
+		wantPending      bool
 	}{
 		{name: "match", wantBound: true},
 		{name: "same generation outage", outage: true, wantBound: true},
@@ -86,9 +98,13 @@ func TestBackendCredentialBindingRequiresMatchingObjectsAndEndpoint(t *testing.T
 		{name: "another toolset", mutate: func(b *backendCredentialBinding) { b.Toolset = "other" }},
 		{name: "recreated toolset", mutate: func(b *backendCredentialBinding) { b.ToolsetUID = "other" }, want: "MCPToolset UID"},
 		{name: "recreated server", mutate: func(b *backendCredentialBinding) { b.ServerUID = "other" }, want: "current MCPServer"},
-		{name: "deleting server", deleting: true, want: "current MCPServer"},
+		{name: "deleting server", deleting: true, wantRetry: true, want: "changed since endpoint resolution"},
 		{name: "different path", mutate: func(b *backendCredentialBinding) { b.URL += "/other" }, want: "verified endpoint"},
 		{name: "reserved env", mutate: func(b *backendCredentialBinding) { b.TokenEnv = "SSL_CERT_FILE" }, want: "MCPLO_TOOL_"},
+		{name: "live verification lost at the same generation", lostVerification: true, wantLookupRetry: true, wantBound: true},
+		{name: "outage of a server never verified", outage: true, unverifiedOutage: true, wantBound: true},
+		{name: "server without a resolved identity", unresolvedServer: true, wantPending: true},
+		{name: "endpoint with a CA bundle", caBundle: "-----BEGIN CERTIFICATE-----", want: "cannot be used with its verified endpoint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			liveServer := server.DeepCopy()
@@ -98,6 +114,13 @@ func TestBackendCredentialBindingRequiresMatchingObjectsAndEndpoint(t *testing.T
 			if tc.outage {
 				liveServer.Status.VerifiedEndpointURL = tc.liveURL
 				liveServer.Status.Conditions[0].Status = metav1.ConditionFalse
+			}
+			if tc.lostVerification {
+				liveServer.Status.Conditions[0].Status = metav1.ConditionFalse
+			}
+			if tc.unverifiedOutage {
+				liveServer.Status.VerifiedEndpointURL = ""
+				liveServer.Status.Conditions = nil
 			}
 			if tc.deleting {
 				liveServer.DeletionTimestamp = new(metav1.Now())
@@ -114,26 +137,40 @@ func TestBackendCredentialBindingRequiresMatchingObjectsAndEndpoint(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			endpoints := []codemode.Endpoint{{Server: "backend", URL: endpointURL}}
+			endpoints := []codemode.Endpoint{{Server: "backend", URL: endpointURL, CABundle: tc.caBundle}}
 			identities := map[string]backendIdentity{"backend": {UID: server.UID, Generation: server.Generation}}
 			var unresolved []UnresolvedServer
 			if tc.outage {
 				endpoints = nil
 				unresolved = []UnresolvedServer{{Server: "backend", Reason: ResolveReasonNotReady}}
 			}
-			_, err = reconciler.bindBackendCredentials(t.Context(), toolset, endpoints, unresolved, identities, openShellGatewayConfig{bindings: string(value)})
+			if tc.unresolvedServer {
+				endpoints, identities = nil, map[string]backendIdentity{}
+				unresolved = []UnresolvedServer{{Server: "backend", Reason: ResolveReasonNotFound}}
+			}
+			credentials, err := reconciler.bindBackendCredentials(t.Context(), toolset, endpoints, unresolved, identities, openShellGatewayConfig{bindings: string(value)})
 			if errors.Is(err, errBackendCredentialRevisionChanged) != tc.wantRetry {
 				t.Fatalf("got error %v, want revision retry %t", err, tc.wantRetry)
 			}
-			if tc.want != "" {
+			if errors.Is(err, errRetryBackendCredentialLookup) != tc.wantLookupRetry {
+				t.Fatalf("got error %v, want lookup retry %t", err, tc.wantLookupRetry)
+			}
+			if got := slices.Contains(credentials.pending, "backend"); got != tc.wantPending {
+				t.Fatalf("got pending %v, want %t", credentials.pending, tc.wantPending)
+			}
+			// A lookup retry keeps the credential in the expected configuration.
+			switch {
+			case tc.want != "":
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("got error %v, want %q", err, tc.want)
 				}
-			} else if err != nil {
+			case err != nil && !tc.wantLookupRetry:
 				t.Fatal(err)
 			}
 			var credential *codemode.BackendCredential
-			if tc.outage {
+			if tc.unresolvedServer {
+				credential = unresolved[0].credential
+			} else if tc.outage {
 				credential = unresolved[0].credential
 				if tc.wantBound && unresolved[0].credentialURL != endpointURL {
 					t.Errorf("got outage credential URL %q, want %q", unresolved[0].credentialURL, endpointURL)
@@ -154,8 +191,162 @@ func TestBackendCredentialBindingRequiresMatchingObjectsAndEndpoint(t *testing.T
 
 func TestBackendCredentialBindingsRejectUnexpectedContent(t *testing.T) {
 	for _, raw := range []string{`null`, `[] []`, `[{}]`, `[{"token":"unexpected"}]`} {
-		if _, err := backendCredentialBindings(raw); err == nil {
+		if _, _, err := backendCredentialBindings(raw); err == nil {
 			t.Errorf("accepted unexpected credential binding %s", raw)
+		}
+	}
+}
+
+// An invalid annotation entry denies only the toolsets it may apply to, and
+// only an entry that names exactly the toolset shows it its details.
+func TestInvalidLegacyBindingScope(t *testing.T) {
+	valid := backendCredentialBinding{
+		Namespace: "demo", Toolset: "ops", ToolsetUID: "toolset-uid",
+		Server: "backend", ServerUID: "server-uid", URL: "https://backend.demo.svc:8443/mcp",
+		Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND",
+	}
+	entry := func(mutate func(map[string]any)) string {
+		raw, err := json.Marshal(valid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		mutate(fields)
+		raw, err = json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	tenantA := &mcpv1alpha1.MCPToolset{Namespace: "demo", Name: "ops"}
+	tenantB := &mcpv1alpha1.MCPToolset{Namespace: "other", Name: "search"}
+	// tenantC has the toolset name of tenantA in another namespace.
+	tenantC := &mcpv1alpha1.MCPToolset{Namespace: "other", Name: "ops"}
+	for _, tc := range []struct {
+		name       string
+		annotation string
+		// wantA, wantB and wantC are the expected denials: "" for none,
+		// "generic", or a substring of a detailed one.
+		wantA, wantB, wantC string
+		wantValid           int
+	}{
+		{name: "not an array", annotation: `{}`, wantA: "generic", wantB: "generic", wantC: "generic"},
+		{name: "trailing value", annotation: `[] []`, wantA: "generic", wantB: "generic", wantC: "generic"},
+		{name: "unknown field of another tenant", wantValid: 1,
+			annotation: "[" + entry(func(m map[string]any) {}) + "," + entry(func(m map[string]any) { m["namespace"], m["toolset"], m["token"] = "other", "search", "x" }) + "]",
+			wantB:      "only the documented fields"},
+		{name: "insecure URL", annotation: "[" + entry(func(m map[string]any) { m["url"] = "http://backend.demo.svc:8443/mcp" }) + "]",
+			wantA: "HTTPS"},
+		{name: "non-canonical URL", annotation: "[" + entry(func(m map[string]any) { m["url"] = "https://backend.demo.svc:8443/mcp/" }) + "]",
+			wantA: "canonical"},
+		{name: "missing server", annotation: "[" + entry(func(m map[string]any) { delete(m, "server") }) + "]", wantA: "UIDs and URL"},
+		{name: "reserved env", annotation: "[" + entry(func(m map[string]any) { m["tokenEnv"] = "SSL_CERT_FILE" }) + "]", wantA: "MCPLO_TOOL_"},
+		{name: "missing toolset", annotation: "[" + entry(func(m map[string]any) { delete(m, "toolset") }) + "]", wantA: "generic"},
+		{name: "missing namespace", annotation: "[" + entry(func(m map[string]any) { delete(m, "namespace") }) + "]",
+			wantA: "generic", wantC: "generic"},
+		{name: "non-string namespace", annotation: "[" + entry(func(m map[string]any) { m["namespace"] = 7 }) + "]",
+			wantA: "generic", wantC: "generic"},
+		{name: "non-string toolset", annotation: "[" + entry(func(m map[string]any) { m["toolset"] = []string{"ops"} }) + "]",
+			wantA: "generic"},
+		{name: "non-string namespace and toolset", annotation: "[" + entry(func(m map[string]any) { m["namespace"], m["toolset"] = 7, false }) + "]",
+			wantA: "generic", wantB: "generic", wantC: "generic"},
+		{name: "null namespace", annotation: "[" + entry(func(m map[string]any) { m["namespace"] = nil }) + "]",
+			wantA: "generic", wantC: "generic"},
+		{name: "non-string other field", annotation: "[" + entry(func(m map[string]any) { m["server"] = 7 }) + "]",
+			wantA: "only the documented fields"},
+		{name: "last duplicate of the wrong type", annotation: `[{"namespace":"demo","namespace":7,"toolset":"ops"}]`,
+			wantA: "generic", wantC: "generic"},
+		{name: "first duplicate of the wrong type", annotation: `[{"namespace":7,"namespace":"demo","toolset":"ops"}]`,
+			wantA: "generic", wantC: "generic"},
+		{name: "conflicting duplicates", annotation: `[{"toolset":"ops","Namespace":"demo","NAMESPACE":"other"}]`,
+			wantA: "generic", wantC: "generic"},
+		{name: "conflicting toolset duplicates", annotation: `[{"namespace":"demo","toolset":"ops","Toolset":"search"}]`,
+			wantA: "generic"},
+		{name: "case-variant toolset duplicate of the wrong type", annotation: `[{"namespace":"demo","TOOLSET":7,"toolset":"ops"}]`,
+			wantA: "generic"},
+		{name: "Unicode-folded key", annotation: `[{"nameſpace":7,"namespace":"demo","toolset":"ops"}]`,
+			wantA: "generic", wantC: "generic"},
+		{name: "matching duplicates", annotation: `[{"namespace":"demo","Namespace":"demo","toolset":"ops"}]`,
+			wantA: "UIDs and URL"},
+		{name: "string entry", annotation: `["demo/ops"]`, wantA: "generic", wantB: "generic", wantC: "generic"},
+		{name: "number entry", annotation: `[7]`, wantA: "generic", wantB: "generic", wantC: "generic"},
+		{name: "null entry", annotation: `[null]`, wantA: "generic", wantB: "generic", wantC: "generic"},
+		{name: "array entry", annotation: `[["demo","ops"]]`, wantA: "generic", wantB: "generic", wantC: "generic"},
+		{name: "case-insensitive fields", annotation: "[" + entry(func(m map[string]any) {
+			delete(m, "namespace")
+			delete(m, "toolset")
+			m["Namespace"], m["TOOLSET"], m["url"] = "other", "search", "http://x"
+		}) + "]", wantB: "HTTPS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bindings, invalid, err := backendCredentialBindings(tc.annotation)
+			if len(bindings) != tc.wantValid {
+				t.Fatalf("got %d valid entries, want %d", len(bindings), tc.wantValid)
+			}
+			if (err != nil) != (len(invalid) > 0) {
+				t.Fatalf("got error %v for invalid scopes %v", err, invalid)
+			}
+			for _, check := range []struct {
+				toolset *mcpv1alpha1.MCPToolset
+				want    string
+			}{{tenantA, tc.wantA}, {tenantB, tc.wantB}, {tenantC, tc.wantC}} {
+				denial := invalidLegacyBindingDenial(invalid, check.toolset)
+				switch {
+				case check.want == "" && denial != nil:
+					t.Errorf("%s: unexpected denial %v", check.toolset.Name, denial)
+				case check.want == "generic" && (denial == nil || denial.Error() != invalidLegacyBindingsMessage):
+					t.Errorf("%s: got denial %v, want the generic one", check.toolset.Name, denial)
+				case check.want != "" && check.want != "generic" && (denial == nil || !strings.Contains(denial.Error(), check.want)):
+					t.Errorf("%s: got denial %v, want %q", check.toolset.Name, denial, check.want)
+				}
+				if denial != nil && regexp.MustCompile(`entry \d`).MatchString(denial.Error()) {
+					t.Errorf("%s: denial %q reveals the entry position", check.toolset.Name, denial)
+				}
+			}
+		})
+	}
+}
+
+// An entry that may apply to a toolset without naming it does not hide the
+// details of the entries that name the toolset exactly, in any order, and
+// another toolset it may apply to sees only the generic notice.
+func TestInvalidLegacyBindingDenialMixedScopes(t *testing.T) {
+	// exact is complete except for its insecure URL.
+	exact := `{"namespace":"demo","toolset":"ops","toolsetUID":"toolset-uid","server":"backend","serverUID":"server-uid",` +
+		`"url":"http://backend.demo.svc:8443/mcp","provider":"backend-dev","tokenEnv":"MCPLO_TOOL_BACKEND"}`
+	// unscoped names no namespace, so it may apply to demo/ops and other/ops.
+	unscoped := `{"toolset":"ops"}`
+	tenantA := &mcpv1alpha1.MCPToolset{Namespace: "demo", Name: "ops"}
+	tenantC := &mcpv1alpha1.MCPToolset{Namespace: "other", Name: "ops"}
+	for _, annotation := range []string{"[" + exact + "," + unscoped + "]", "[" + unscoped + "," + exact + "]"} {
+		_, invalid, err := backendCredentialBindings(annotation)
+		if err == nil || len(invalid) != 2 {
+			t.Fatalf("%s: got %d invalid scopes and error %v, want 2 and an error", annotation, len(invalid), err)
+		}
+		var own, other string
+		for _, scope := range invalid {
+			if scope.exact() {
+				own = scope.err.Error()
+			} else {
+				other = scope.err.Error()
+			}
+		}
+		if own == "" || other == "" || own == other {
+			t.Fatalf("%s: got own error %q and other error %q, want two distinct errors", annotation, own, other)
+		}
+		denial := invalidLegacyBindingDenial(invalid, tenantA)
+		if denial == nil || !strings.HasPrefix(denial.Error(), invalidLegacyBindingsMessage) ||
+			strings.Count(denial.Error(), own) != 1 {
+			t.Errorf("%s: got denial %v for demo/ops, want the generic notice and its own details", annotation, denial)
+		}
+		if denial != nil && strings.Contains(denial.Error(), other) {
+			t.Errorf("%s: denial %q for demo/ops shows details of an entry that does not name it", annotation, denial)
+		}
+		if denial := invalidLegacyBindingDenial(invalid, tenantC); denial == nil || denial.Error() != invalidLegacyBindingsMessage {
+			t.Errorf("%s: got denial %v for other/ops, want the generic one", annotation, denial)
 		}
 	}
 }
@@ -257,10 +448,13 @@ func TestBackendCredentialBindingListFailures(t *testing.T) {
 		name      string
 		err       error
 		wantRetry bool
+		wantNone  bool
 	}{
 		{name: "timeout", err: apierrors.NewTimeoutError("temporary", 1), wantRetry: true},
 		{name: "forbidden", err: apierrors.NewForbidden(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpbackendcredentialbindings"}, "", errors.New("denied"))},
 		{name: "removed CRD", err: apierrors.NewNotFound(schema.GroupResource{Group: "mcp.x-k8s.io", Resource: "mcpbackendcredentialbindings"}, "")},
+		// No binding can exist without the CRD, so nothing is denied.
+		{name: "CRD not installed", err: &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "mcp.x-k8s.io", Kind: "MCPBackendCredentialBinding"}}, wantNone: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
@@ -268,6 +462,12 @@ func TestBackendCredentialBindingListFailures(t *testing.T) {
 			}).Build()
 			reconciler := &MCPToolsetReconciler{APIReader: reader}
 			result, err := reconciler.declarativeBackendCredentials(t.Context(), toolset, nil, nil, nil, "")
+			if tc.wantNone {
+				if err != nil || len(result.unverified) > 0 {
+					t.Fatalf("got error %v and unverified %v, want neither", err, result.unverified)
+				}
+				return
+			}
 			if err == nil || errors.Is(err, errRetryBackendCredentialLookup) != tc.wantRetry {
 				t.Fatalf("got error %v, want retry %t", err, tc.wantRetry)
 			}
@@ -298,7 +498,7 @@ func TestBackendCredentialDenialsAreReportedForEveryBinding(t *testing.T) {
 			Namespace: "demo", Name: "ops-" + server,
 			Spec: mcpv1alpha1.MCPBackendCredentialBindingSpec{
 				Toolset: "ops", Server: server, URL: "https://" + server + ".demo.svc:8443/mcp",
-				Provider: "backend-dev", TokenEnv: "MCPLO_TOOL_BACKEND",
+				Provider: "backend-dev-" + server, TokenEnv: "MCPLO_TOOL_" + strings.ToUpper(server),
 			},
 			Status: mcpv1alpha1.MCPBackendCredentialBindingStatus{
 				Approval: &mcpv1alpha1.MCPBackendCredentialBindingApproval{ToolsetUID: "toolset-uid", ServerUID: types.UID(server + "-uid")},
