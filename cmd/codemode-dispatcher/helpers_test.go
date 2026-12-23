@@ -137,6 +137,28 @@ func configureTestGateway(t *testing.T) {
 	t.Setenv(codemode.EnvOpenShellConfigDir, dir)
 }
 
+func TestDispatcherTLSConfig(t *testing.T) {
+	if _, err := dispatcherTLSConfig(t.Context(), logr.Discard(), ""); err == nil {
+		t.Fatal("dispatcherTLSConfig accepted an empty certificate directory")
+	}
+	if _, err := dispatcherTLSConfig(t.Context(), logr.Discard(), t.TempDir()); err == nil ||
+		!strings.Contains(err.Error(), "loading dispatcher HTTPS certificate") {
+		t.Fatalf("dispatcherTLSConfig error = %v, want the missing certificate error", err)
+	}
+	configureTestGateway(t)
+	config, err := dispatcherTLSConfig(t.Context(), logr.Discard(), os.Getenv(codemode.EnvOpenShellConfigDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := config.GetCertificate(&tls.ClientHelloInfo{})
+	if err != nil || cert == nil || len(cert.Certificate) == 0 {
+		t.Fatalf("GetCertificate() = %v, %v; want the mounted certificate", cert, err)
+	}
+	if config.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("MinVersion = %x, want TLS 1.2", config.MinVersion)
+	}
+}
+
 func TestRunToolsetCleanup(t *testing.T) {
 	t.Setenv(envCleanupOnly, "true")
 	t.Setenv(envToolset, "")
@@ -193,6 +215,11 @@ func TestBuildDispatcher(t *testing.T) {
 	t.Setenv(envEndpoints, `[{"server":`)
 	if _, _, err := buildDispatcher(); err == nil || !strings.Contains(err.Error(), "parsing endpoints") {
 		t.Fatalf("buildDispatcher error = %v, want the malformed endpoint configuration error", err)
+	}
+
+	t.Setenv(envRunnerImage, "")
+	if _, _, err := buildDispatcher(); err == nil || !strings.Contains(err.Error(), "runner image") {
+		t.Fatalf("buildDispatcher error = %v, want the missing runner image error", err)
 	}
 }
 
@@ -300,7 +327,9 @@ func TestRunDispatcherStopsSweepBeforeClosingGateway(t *testing.T) {
 		sweepStopped: make(chan struct{}),
 	}
 	served := make(chan error, 1)
-	go func() { served <- runDispatcher(shutdown, testDispatcher(exec), listener, logr.Discard()) }()
+	go func() {
+		served <- runDispatcher(shutdown, testDispatcher(exec), listener, logr.Discard(), func(handler http.Handler) http.Handler { return handler })
+	}()
 
 	// A dedicated transport lets the test close its idle keep-alive connections.
 	// http.Server.Shutdown treats a connection that never sent a request as idle

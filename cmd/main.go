@@ -104,7 +104,7 @@ func main() {
 	var clusterDomain string
 	var dispatcherImage string
 	var runnerImage string
-	var codeModeNamespace string
+	var codeModeNamespace, dispatcherServiceAccount, dispatcherTLSSecret string
 	var openShellConfigSecret string
 	var openShellSandboxNamespace string
 	var tlsOpts []func(*tls.Config)
@@ -185,6 +185,10 @@ func main() {
 			"because the dispatchers mount the OpenShell gateway identity there. Falls back to the "+
 			"CODE_MODE_NAMESPACE env var, then to the operator pod namespace. Delete existing MCPToolsets "+
 			"and wait for dispatcher cleanup before changing this namespace.")
+	flag.StringVar(&dispatcherServiceAccount, "code-mode-dispatcher-service-account", os.Getenv("CODE_MODE_DISPATCHER_SERVICE_ACCOUNT"),
+		"ServiceAccount in the Code Mode namespace that can create Kubernetes TokenReviews and SubjectAccessReviews. Required for dispatchers.")
+	flag.StringVar(&dispatcherTLSSecret, "code-mode-dispatcher-tls-secret", os.Getenv("CODE_MODE_DISPATCHER_TLS_SECRET"),
+		"TLS Secret in the Code Mode namespace with a certificate for dispatcher Service DNS names. Required for dispatchers.")
 	flag.StringVar(&openShellConfigSecret, "openshell-config-secret", os.Getenv("OPENSHELL_CONFIG_SECRET"),
 		"Name of the Secret in the code-mode namespace with the OpenShell gateway settings (keys address, "+
 			"ca.crt, tls.crt, tls.key, and optional workspace). Falls back to the OPENSHELL_CONFIG_SECRET env var. "+
@@ -426,14 +430,17 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.MCPToolsetReconciler{
-		Recorder:              mgr.GetEventRecorder("mcptoolset-controller"),
-		Client:                mgr.GetClient(),
-		APIReader:             mgr.GetAPIReader(),
-		Scheme:                mgr.GetScheme(),
-		DispatcherImage:       dispatcherImage,
-		RunnerImage:           runnerImage,
-		DispatcherNamespace:   codeModeNamespace,
-		OpenShellConfigSecret: openShellConfigSecret,
+		Recorder:                    mgr.GetEventRecorder("mcptoolset-controller"),
+		Client:                      mgr.GetClient(),
+		APIReader:                   mgr.GetAPIReader(),
+		Scheme:                      mgr.GetScheme(),
+		DispatcherImage:             dispatcherImage,
+		RunnerImage:                 runnerImage,
+		DispatcherNamespace:         codeModeNamespace,
+		DispatcherServiceAccount:    dispatcherServiceAccount,
+		DispatcherTLSSecret:         dispatcherTLSSecret,
+		OpenShellConfigSecret:       openShellConfigSecret,
+		NetworkPolicyDefaultPosture: defaultPosture,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "MCPToolset")
 		os.Exit(1)

@@ -17,8 +17,15 @@
 # The dispatcher runs in the code-mode namespace, not in the toolset namespace,
 # so no tenant that can read Secrets in "codemode" gets the gateway identity.
 #
+# The dispatcher also needs a ServiceAccount that may create TokenReviews and
+# SubjectAccessReviews and a TLS Secret in the code-mode namespace, passed with
+# --code-mode-dispatcher-service-account and --code-mode-dispatcher-tls-secret.
+# Callers need create on mcptoolsets/execute for the toolset and a token for
+# the mcp.x-k8s.io/codemode-dispatcher audience. See the Code Mode section of
+# the README for the manifests.
+#
 # Apply the example and wait for the MCPToolset to become Ready. Submit code
-# to the URL in status.executeEndpoint.
+# over HTTPS with that bearer token to the URL in status.executeEndpoint.
 #
 #   kubectl apply -f examples/mcptoolset-ops.yaml
 #   kubectl -n codemode wait --for=condition=Ready mcptoolset/ops-toolset

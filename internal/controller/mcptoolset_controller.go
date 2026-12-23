@@ -28,6 +28,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -118,10 +119,19 @@ type MCPToolsetReconciler struct {
 	// DispatcherNamespace is the namespace the dispatchers of all toolsets run
 	// in. The operator controls it, and tenants have no access to it.
 	DispatcherNamespace string
+	// DispatcherServiceAccount has permission to create authentication and
+	// authorization reviews. Operators provision it in DispatcherNamespace.
+	DispatcherServiceAccount string
+	// DispatcherTLSSecret holds the dispatchers' serving certificate and key.
+	DispatcherTLSSecret string
 	// OpenShellConfigSecret names the Secret in DispatcherNamespace with the
 	// OpenShell gateway address, CA, mTLS client identity, and optional
 	// workspace. Toolsets stay not ready while it is unset or missing.
 	OpenShellConfigSecret string
+	// NetworkPolicyDefaultPosture selects the ingress sources of the
+	// dispatcher NetworkPolicy. The restricted posture admits only pods in the
+	// toolset's namespace.
+	NetworkPolicyDefaultPosture NetworkPolicyDefaultPosture
 }
 
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcptoolsets,verbs=get;list;watch;update;patch
@@ -134,6 +144,7 @@ type MCPToolsetReconciler struct {
 // +kubebuilder:rbac:groups=mcp.x-k8s.io,resources=mcpbackendcredentialbindings/status,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;create;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile drives an MCPToolset toward its desired state.
 func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
@@ -151,6 +162,14 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if err := r.Update(ctx, &toolset); err != nil {
 			return ctrl.Result{}, fmt.Errorf("adding finalizer: %w", err)
 		}
+	}
+
+	// Stop a dispatcher without caller authentication or the current serving
+	// identity before any backend read can return early, so a backend outage
+	// cannot keep it serving, for example after an operator upgrade.
+	if err := r.stopDispatcherWithoutCurrentAccess(ctx, &toolset); err != nil {
+		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
+			fmt.Sprintf("stopping dispatcher without current access configuration: %v", err), err)
 	}
 
 	// Resolve each referenced server to a reachable endpoint.
@@ -193,9 +212,8 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if resolveErr != nil {
 		return ctrl.Result{}, resolveErr
 	}
-	if r.DispatcherImage == "" || r.RunnerImage == "" {
-		return r.markNotReady(ctx, &toolset, ReasonDispatcherError,
-			"Code Mode requires both --dispatcher-image and --runner-image")
+	if missing := r.missingDispatcherSettings(); missing != "" {
+		return r.markNotReady(ctx, &toolset, ReasonDispatcherError, missing)
 	}
 	credentials, credentialErr := r.bindBackendCredentials(ctx, &toolset, endpoints, unresolved, identities, gatewayConfig)
 	if credentials.statusErr != nil {
@@ -224,6 +242,14 @@ func (r *MCPToolsetReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
 				fmt.Sprintf("stopping dispatcher with obsolete configuration: %v", err), err)
 		}
+	}
+	// Keep the dispatcher NetworkPolicy current on every reconcile that can
+	// leave a dispatcher serving, including during a backend outage. It runs
+	// after an obsolete dispatcher is stopped, so a policy error cannot keep
+	// an obsolete dispatcher serving, and before any replacement is created.
+	if err := r.reconcileDispatcherNetworkPolicy(ctx, &toolset); err != nil {
+		return r.markTransientFailure(ctx, &toolset, ReasonDispatcherError,
+			fmt.Sprintf("reconciling dispatcher NetworkPolicy: %v", err), err)
 	}
 
 	if credentialErr != nil {
@@ -314,6 +340,18 @@ func serversNotResolvedMessage(pending []string) string {
 	}
 	return boundedJoin(message+"; credential bindings wait for a verified endpoint of: ", ", ",
 		pending, "more server(s)", maxConditionMessageBytes)
+}
+
+// missingDispatcherSettings describes the operator settings that a dispatcher
+// requires but that are unset, or returns the empty string.
+func (r *MCPToolsetReconciler) missingDispatcherSettings() string {
+	if r.DispatcherImage == "" || r.RunnerImage == "" {
+		return "Code Mode requires both --dispatcher-image and --runner-image"
+	}
+	if r.DispatcherServiceAccount == "" || r.DispatcherTLSSecret == "" {
+		return "Code Mode requires --code-mode-dispatcher-service-account and --code-mode-dispatcher-tls-secret"
+	}
+	return ""
 }
 
 func (r *MCPToolsetReconciler) dispatcherProgressing(ctx context.Context, toolset *mcpv1alpha1.MCPToolset, message string) (ctrl.Result, error) {
@@ -533,6 +571,7 @@ func (r *MCPToolsetReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&appsv1.Deployment{}, toDispatcherOwner).
 		Watches(&corev1.Service{}, toDispatcherOwner).
 		Watches(&corev1.ServiceAccount{}, toDispatcherOwner).
+		Watches(&networkingv1.NetworkPolicy{}, toDispatcherOwner).
 		Watches(
 			&mcpv1.MCPServer{},
 			handler.EnqueueRequestsFromMapFunc(r.toolsetsForServer),

@@ -73,7 +73,7 @@ func TestCodeModeBackendCredentials(t *testing.T) {
 					if toolset == "" {
 						t.Fatal("fixture dispatcher has no toolset annotation")
 					}
-					checkCredentialedDispatcher(ctx, t, cfg, ns, name, toolset, tc.allowed)
+					checkCredentialedDispatcher(ctx, t, cfg, &deployment, toolset, tc.allowed)
 				})
 			}
 			return ctx
@@ -81,11 +81,11 @@ func TestCodeModeBackendCredentials(t *testing.T) {
 	testenv.Test(t, feature)
 }
 
-func checkCredentialedDispatcher(ctx context.Context, t *testing.T, cfg *envconf.Config, namespace, name, toolset string, allowed bool) {
+func checkCredentialedDispatcher(ctx context.Context, t *testing.T, cfg *envconf.Config, deployment *appsv1.Deployment, toolset string, allowed bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	httpClient, endpoint := f.ServiceProxyHTTPClient(t, cfg, namespace, name, dispatcherServicePort, dispatcherMCPPath)
+	httpClient, endpoint := authorizedCodeModeClient(ctx, t, cfg, deployment)
 	client := mcp.NewClient(&mcp.Implementation{Name: "credential-e2e", Version: "1"}, nil)
 	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: endpoint, HTTPClient: httpClient, DisableStandaloneSSE: true,

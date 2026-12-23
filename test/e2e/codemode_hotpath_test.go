@@ -59,6 +59,8 @@ const (
 //     namespace that holds its address and mTLS client identity,
 //   - the dispatcher and OpenShell runner images built and reachable
 //     (the latter wired as the operator's --runner-image), and
+//   - dispatcher authentication configured, with the serving CA PEM in
+//     CODEMODE_DISPATCHER_CA_FILE, and
 //   - an MCPToolset already reconciled to Ready on the cluster.
 const (
 	// codeModeE2EEnv, when set to a non-empty value, enables this scenario.
@@ -183,18 +185,16 @@ func TestCodeModeOperatorOffHotPath(t *testing.T) {
 			t.Logf("dispatcher %s/%s still has %d available replica(s) with the operator scaled to zero",
 				dispatcherNs, dispatcherName, after.Status.AvailableReplicas)
 
-			// Connect to the dispatcher Service over the API-server proxy (the same
-			// node-agnostic transport the MCP handshake test uses) and drive a real
-			// execute_code round-trip while the operator is down.
-			httpClient, dispatcherURL := f.ServiceProxyHTTPClient(t, cfg,
-				dispatcherNs, dispatcherName, dispatcherServicePort, dispatcherMCPPath)
+			// Drive a real execute_code round-trip with the dispatcher caller's
+			// token over a TLS connection while the operator is down.
+			httpClient, dispatcherURL := authorizedCodeModeClient(ctx, t, cfg, after)
 			mcpClient := mcp.NewClient(&mcp.Implementation{Name: "e2e-codemode-client", Version: "v0.0.1"}, nil)
 			connectCtx, cancelConnect := context.WithTimeout(ctx, time.Minute)
 			session, err := mcpClient.Connect(connectCtx,
 				&mcp.StreamableClientTransport{Endpoint: dispatcherURL, HTTPClient: httpClient}, nil)
 			cancelConnect()
 			if err != nil {
-				t.Fatalf("connecting to dispatcher %s/%s over the API-server proxy: %v", dispatcherNs, dispatcherName, err)
+				t.Fatalf("connecting to dispatcher %s/%s over port-forward: %v", dispatcherNs, dispatcherName, err)
 			}
 			defer func() { _ = session.Close() }()
 

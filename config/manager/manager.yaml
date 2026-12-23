@@ -66,6 +66,8 @@ spec:
           # Uncomment to enable Code Mode. The Secret holds the OpenShell gateway
           # settings and lives in this namespace (or in --code-mode-namespace):
           # - --openshell-config-secret=openshell-gateway
+          # - --code-mode-dispatcher-service-account=codemode-dispatcher
+          # - --code-mode-dispatcher-tls-secret=codemode-dispatcher-tls
         image: controller:latest
         name: manager
         ports:

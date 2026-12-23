@@ -23,6 +23,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -56,6 +57,10 @@ func (r *MCPToolsetReconciler) cleanUpToolset(ctx context.Context, toolset *mcpv
 	if dispatcherOwnedBy(&deployment, toolset) {
 		// Foreground deletion keeps the Deployment visible until its old pods stop.
 		return false, nil
+	}
+	// The NetworkPolicy protects the dispatcher pods until they are gone.
+	if err := r.deleteDispatcherObjects(ctx, toolset, dispatcherPropagation, &networkingv1.NetworkPolicy{}); err != nil {
+		return false, fmt.Errorf("deleting dispatcher NetworkPolicy: %w", err)
 	}
 
 	var account corev1.ServiceAccount
