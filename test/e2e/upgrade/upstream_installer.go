@@ -23,13 +23,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -203,33 +202,45 @@ func ValidateImageTransition(base, upgraded string) error {
 	return nil
 }
 
+// githubReleasesURL is the web (non-API) releases page of the upstream
+// repository. It is a variable so tests can point it at a local server.
+var githubReleasesURL = "https://github.com/kubernetes-sigs/mcp-lifecycle-operator/releases"
+
+// stableReleaseTag matches the plain vMAJOR.MINOR.PATCH tags of stable releases.
+var stableReleaseTag = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+
+// latestStableManifest returns the install manifest URL of the latest stable
+// upstream release, pinned to its tag. It resolves the tag from the redirect
+// of the web releases/latest page instead of the GitHub REST API, which is
+// rate limited per IP for unauthenticated clients and shared by CI runners.
+// GitHub's latest release is never a draft or a prerelease.
 func latestStableManifest(ctx context.Context, client *http.Client) (string, error) {
 	requestCtx, cancel := context.WithTimeout(ctx, latestStableManifestTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, "https://api.github.com/repos/kubernetes-sigs/mcp-lifecycle-operator/releases/latest", nil)
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, githubReleasesURL+"/latest", nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Do(req)
+	noRedirect := *client
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("get latest stable release: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("get latest stable release: GitHub returned %s", resp.Status)
+	if resp.StatusCode/100 != 3 {
+		return "", fmt.Errorf("get latest stable release: GitHub returned %s, want a redirect to the release tag", resp.Status)
 	}
-	var release struct {
-		TagName    string `json:"tag_name"`
-		Prerelease bool   `json:"prerelease"`
-		Draft      bool   `json:"draft"`
+	location, err := resp.Location()
+	if err != nil {
+		return "", fmt.Errorf("get latest stable release: %w", err)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&release); err != nil {
-		return "", fmt.Errorf("decode latest release: %w", err)
+	location.RawQuery, location.Fragment = "", ""
+	tag, ok := strings.CutPrefix(location.String(), githubReleasesURL+"/tag/")
+	if !ok || !stableReleaseTag.MatchString(tag) {
+		return "", fmt.Errorf("get latest stable release: redirect %q does not point at a stable release tag", location)
 	}
-	if release.TagName == "" || release.Prerelease || release.Draft {
-		return "", fmt.Errorf("GitHub latest release is not a stable release")
-	}
-	return "https://github.com/kubernetes-sigs/mcp-lifecycle-operator/releases/download/" + release.TagName + "/install.yaml", nil
+	return githubReleasesURL + "/download/" + tag + "/install.yaml", nil
 }
 
 func pinFreshKindClient(ctx context.Context, cfg *envconf.Config, cluster string) error {

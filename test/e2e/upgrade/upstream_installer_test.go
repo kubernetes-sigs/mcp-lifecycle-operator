@@ -22,9 +22,11 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,15 +49,6 @@ func TestUpstreamInstallerBuildsFeatureOperations(t *testing.T) {
 type responseTransport func(*http.Request) (*http.Response, error)
 
 func (f responseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-type stalledResponseBody struct{ ctx context.Context }
-
-func (b stalledResponseBody) Read([]byte) (int, error) {
-	<-b.ctx.Done()
-	return 0, b.ctx.Err()
-}
-
-func (stalledResponseBody) Close() error { return nil }
 
 func TestCommandOutputSeparatesDiagnostics(t *testing.T) {
 	t.Setenv("MCPLO_COMMAND_OUTPUT_HELPER", "success")
@@ -315,7 +308,7 @@ func TestLatestStableManifestTimeout(t *testing.T) {
 		if !ok || remaining <= 0 || remaining > latestStableManifestTimeout {
 			t.Errorf("request deadline = %v, remaining %v", ok, remaining)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v1.2.3"}`)), Header: make(http.Header)}, nil
+		return latestRedirectResponse(), nil
 	})}
 	if _, err := latestStableManifest(context.Background(), client); err != nil {
 		t.Fatal(err)
@@ -331,7 +324,7 @@ func TestLatestStableManifestParentDeadline(t *testing.T) {
 		if !ok || !deadline.Equal(parentDeadline) {
 			t.Errorf("request deadline = %v, want parent deadline %v", deadline, parentDeadline)
 		}
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v1.2.3"}`)), Header: make(http.Header)}, nil
+		return latestRedirectResponse(), nil
 	})}
 	if _, err := latestStableManifest(ctx, client); err != nil {
 		t.Fatal(err)
@@ -348,41 +341,89 @@ func TestLatestStableManifestCancelsStalledResponse(t *testing.T) {
 			t.Fatal("latestStableManifest succeeded with stalled response headers")
 		}
 	})
+}
 
-	t.Run("body", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-		client := &http.Client{Transport: responseTransport(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Body: stalledResponseBody{ctx: r.Context()}, Header: make(http.Header)}, nil
-		})}
-		if _, err := latestStableManifest(ctx, client); err == nil {
-			t.Fatal("latestStableManifest succeeded with stalled response body")
-		}
-	})
+func latestRedirectResponse() *http.Response {
+	header := make(http.Header)
+	header.Set("Location", githubReleasesURL+"/tag/v1.2.3")
+	return &http.Response{StatusCode: http.StatusFound, Status: "302 Found", Body: io.NopCloser(strings.NewReader("")), Header: header}
 }
 
 func TestLatestStableManifest(t *testing.T) {
 	for _, tc := range []struct {
-		name, body string
-		status     int
-		wantErr    bool
+		name     string
+		status   int
+		location string
+		want     string
+		wantErr  string
 	}{
-		{"stable", `{"tag_name":"v1.2.3","prerelease":false,"draft":false}`, http.StatusOK, false},
-		{"prerelease", `{"tag_name":"v1.2.3-rc.1","prerelease":true}`, http.StatusOK, true},
-		{"empty", `{}`, http.StatusOK, true},
-		{"http failure", `no`, http.StatusNotFound, true},
+		{name: "tag redirect", status: http.StatusFound, location: "/releases/tag/v1.2.3", want: "/releases/download/v1.2.3/install.yaml"},
+		{name: "absolute tag redirect", status: http.StatusFound, location: "{base}/tag/v10.20.30", want: "/releases/download/v10.20.30/install.yaml"},
+		{name: "temporary redirect", status: http.StatusTemporaryRedirect, location: "/releases/tag/v1.2.3", want: "/releases/download/v1.2.3/install.yaml"},
+		{name: "redirect with query and fragment", status: http.StatusFound, location: "/releases/tag/v1.2.3?ref=latest#notes", want: "/releases/download/v1.2.3/install.yaml"},
+		{name: "no releases", status: http.StatusFound, location: "/releases", wantErr: "does not point at a stable release tag"},
+		{name: "prerelease tag", status: http.StatusFound, location: "/releases/tag/v1.2.3-rc.1", wantErr: "does not point at a stable release tag"},
+		{name: "tag without v", status: http.StatusFound, location: "/releases/tag/1.2.3", wantErr: "does not point at a stable release tag"},
+		{name: "nested path", status: http.StatusFound, location: "/releases/tag/v1.2.3/evil", wantErr: "does not point at a stable release tag"},
+		{name: "other host", status: http.StatusFound, location: "https://example.com/releases/tag/v1.2.3", wantErr: "does not point at a stable release tag"},
+		{name: "missing location", status: http.StatusFound, wantErr: "no Location header"},
+		{name: "not found", status: http.StatusNotFound, wantErr: "404 Not Found"},
+		{name: "server error", status: http.StatusInternalServerError, wantErr: "500 Internal Server Error"},
+		{name: "ok without redirect", status: http.StatusOK, wantErr: "200 OK"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := &http.Client{Transport: responseTransport(func(*http.Request) (*http.Response, error) {
-				return &http.Response{StatusCode: tc.status, Status: http.StatusText(tc.status), Body: io.NopCloser(strings.NewReader(tc.body)), Header: make(http.Header)}, nil
-			})}
-			got, err := latestStableManifest(context.Background(), client)
-			if (err != nil) != tc.wantErr {
+			var followed atomic.Bool
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/releases/latest" {
+					followed.Store(true)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				if tc.location != "" {
+					w.Header().Set("Location", strings.ReplaceAll(tc.location, "{base}", server.URL+"/releases"))
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			original := githubReleasesURL
+			githubReleasesURL = server.URL + "/releases"
+			defer func() { githubReleasesURL = original }()
+
+			got, err := latestStableManifest(context.Background(), server.Client())
+			if followed.Load() {
+				t.Fatal("latestStableManifest followed the redirect")
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("latestStableManifest error = %v, want it to contain %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("latestStableManifest error = %v", err)
 			}
-			if !tc.wantErr && got != "https://github.com/kubernetes-sigs/mcp-lifecycle-operator/releases/download/v1.2.3/install.yaml" {
-				t.Fatalf("unexpected manifest URL: %s", got)
+			if want := server.URL + tc.want; got != want {
+				t.Fatalf("manifest URL = %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+func TestLatestStableManifestDoesNotMutateClient(t *testing.T) {
+	client := &http.Client{Transport: responseTransport(func(*http.Request) (*http.Response, error) {
+		return latestRedirectResponse(), nil
+	})}
+	if _, err := latestStableManifest(context.Background(), client); err != nil {
+		t.Fatal(err)
+	}
+	if client.CheckRedirect != nil {
+		t.Fatal("latestStableManifest changed the caller's redirect policy")
+	}
+}
+
+func TestLatestStableManifestDefaultURL(t *testing.T) {
+	if want := "https://github.com/kubernetes-sigs/mcp-lifecycle-operator/releases"; githubReleasesURL != want {
+		t.Fatalf("githubReleasesURL = %q, want %q", githubReleasesURL, want)
 	}
 }
