@@ -23,8 +23,10 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -299,6 +301,25 @@ func finishTestForegroundDeletion(ctx context.Context, key client.ObjectKey, obj
 	Expect(k8sClient.Get(ctx, key, obj)).To(MatchError(apierrors.IsNotFound, "foreground deletion finished"))
 }
 
+// expireCleanupBackoff moves the last recorded cleanup failure into the past.
+func expireCleanupBackoff(ctx context.Context, key client.ObjectKey) {
+	var account corev1.ServiceAccount
+	Expect(k8sClient.Get(ctx, key, &account)).To(Succeed())
+	account.Annotations[cleanupLastFailureAnnotation] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	Expect(k8sClient.Update(ctx, &account)).To(Succeed())
+}
+
+func TestCleanupBackoff(t *testing.T) {
+	tests := map[int]time.Duration{
+		1: time.Minute, 2: 2 * time.Minute, 3: 4 * time.Minute, 4: 8 * time.Minute, 5: 15 * time.Minute, 60: 15 * time.Minute,
+	}
+	for attempts, want := range tests {
+		if got := cleanupBackoff(attempts); got != want {
+			t.Errorf("cleanupBackoff(%d) = %s, want %s", attempts, got, want)
+		}
+	}
+}
+
 func TestDispatcherName(t *testing.T) {
 	long := strings.Repeat("a", 63)
 	tests := []struct{ namespace, toolset string }{
@@ -343,6 +364,20 @@ func (c dispatcherCacheMissClient) Get(ctx context.Context, key client.ObjectKey
 func (c dispatcherCacheMissClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
 	if _, ok := obj.(*corev1.Service); ok && c.onServiceDelete != nil {
 		c.onServiceDelete(ctx)
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+// failJobDeleteClient fails the given number of Job deletions.
+type failJobDeleteClient struct {
+	client.Client
+	failures int
+}
+
+func (c *failJobDeleteClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*batchv1.Job); ok && c.failures > 0 {
+		c.failures--
+		return apierrors.NewServiceUnavailable("injected Job delete failure")
 	}
 	return c.Client.Delete(ctx, obj, opts...)
 }
@@ -693,6 +728,11 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(pod.Containers[0].Image).To(Equal(toolsetDispImage))
 			Expect(pod.Containers[0].Env).To(ContainElement(corev1.EnvVar{Name: envDispCleanupOnly, Value: "true"}))
 			Expect(pod.Volumes[0].Secret.SecretName).To(Equal(toolsetOpenShellSecret))
+			resources := pod.Containers[0].Resources
+			Expect(resources.Requests.Cpu().String()).To(Equal("10m"))
+			Expect(resources.Requests.Memory().String()).To(Equal("64Mi"))
+			Expect(resources.Limits.Cpu().String()).To(Equal("100m"))
+			Expect(resources.Limits.Memory().String()).To(Equal("128Mi"))
 			reconcileDeleting()
 
 			Expect(recorder.Events).NotTo(Receive())
@@ -706,8 +746,16 @@ var _ = Describe("MCPToolset Controller", func() {
 			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
 			failedID := job.UID
 			reconcileDeleting()
-			Expect(recorder.Events).To(Receive(ContainSubstring("Warning CleanupJobFailed")))
+			Expect(recorder.Events).To(Receive(ContainSubstring("attempt 1 of 5 failed and will be retried")))
+			reconcileDeleting()
+			Expect(recorder.Events).NotTo(Receive(), "a failed Job is counted once")
 			finishTestForegroundDeletion(ctx, disp, &batchv1.Job{})
+
+			By("waiting for the backoff before creating another Job")
+			reconcileDeleting()
+			Expect(k8sClient.Get(ctx, disp, &batchv1.Job{})).To(MatchError(apierrors.IsNotFound, "backoff"))
+			Expect(meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)).To(HaveField("Reason", ReasonCleanupRetrying))
+			expireCleanupBackoff(ctx, disp)
 			reconcileDeleting()
 			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
 			job = &batchv1.Job{}
@@ -731,6 +779,344 @@ var _ = Describe("MCPToolset Controller", func() {
 			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, key, toolset)).To(MatchError(apierrors.IsNotFound, "toolset removed"))
+		})
+
+		// deletedProvisionedToolset deploys a dispatcher for a toolset, deletes
+		// the toolset, and lets the dispatcher Deployment stop, so that the
+		// next reconcile reaches sandbox cleanup.
+		deletedProvisionedToolset := func(name, backend string) (*MCPToolsetReconciler, *events.FakeRecorder, client.ObjectKey) {
+			createReadyServer(ctx, backend, fmt.Sprintf("http://%s.default.svc:8080/mcp", backend))
+			DeferCleanup(func() { deleteToolsetResources(ctx, name, backend) })
+			toolset := &mcpv1alpha1.MCPToolset{
+				Name: name, Namespace: toolsetTestNamespace,
+				Spec: mcpv1alpha1.MCPToolsetSpec{Servers: []string{backend}},
+			}
+			Expect(k8sClient.Create(ctx, toolset)).To(Succeed())
+			key := client.ObjectKeyFromObject(toolset)
+			r := newToolsetReconciler()
+			recorder := events.NewFakeRecorder(testRecorderBuffer)
+			r.Recorder = recorder
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Delete(ctx, toolset)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			finishTestForegroundDeletion(ctx, dispatcherKey(name), &appsv1.Deployment{})
+			for len(recorder.Events) > 0 {
+				<-recorder.Events
+			}
+			return r, recorder, key
+		}
+
+		readyCondition := func(key client.ObjectKey) *metav1.Condition {
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			Expect(toolset.Finalizers).To(ContainElement(mcpToolsetFinalizer))
+			return meta.FindStatusCondition(toolset.Status.Conditions, ConditionTypeReady)
+		}
+
+		It("stops creating cleanup Jobs after the attempt cap and reports CleanupFailed", func() {
+			const name = "capped-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "capped-backend")
+			disp := dispatcherKey(name)
+			var account corev1.ServiceAccount
+			Expect(k8sClient.Get(ctx, disp, &account)).To(Succeed())
+			account.Annotations[cleanupAttemptsAnnotation] = strconv.Itoa(cleanupMaxAttempts - 1)
+			account.Annotations[cleanupLastFailureAnnotation] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+			Expect(k8sClient.Update(ctx, &account)).To(Succeed())
+
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			job.Status.StartTime = new(metav1.Now())
+			job.Status.Conditions = []batchv1.JobCondition{
+				{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue},
+				{Type: batchv1.JobFailed, Status: corev1.ConditionTrue},
+			}
+			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("attempt 5 of 5 failed; no further attempts")))
+			finishTestForegroundDeletion(ctx, disp, &batchv1.Job{})
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Warning CleanupFailed")))
+			Expect(k8sClient.Get(ctx, disp, &batchv1.Job{})).To(MatchError(apierrors.IsNotFound, "no Job after the cap"))
+			condition := readyCondition(key)
+			Expect(condition).To(HaveField("Reason", ReasonCleanupFailed))
+			Expect(condition.Message).To(ContainSubstring(skipSandboxCleanupAnnotation))
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive(), "the condition is reported once")
+			Expect(k8sClient.Get(ctx, disp, &batchv1.Job{})).To(MatchError(apierrors.IsNotFound, "still no Job"))
+		})
+
+		It("does not create a cleanup Job while the gateway Secret is missing, and releases on the escape hatch", func() {
+			const name = "blocked-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "blocked-backend")
+			disp := dispatcherKey(name)
+			secret := ensureOpenShellConfig(ctx)
+			Expect(k8sClient.Delete(ctx, secret)).To(Succeed())
+
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Warning CleanupBlocked")))
+			Expect(k8sClient.Get(ctx, disp, &batchv1.Job{})).To(MatchError(apierrors.IsNotFound, "no Job without the Secret"))
+			Expect(readyCondition(key)).To(HaveField("Reason", ReasonCleanupBlocked))
+
+			By("releasing the toolset without sandbox cleanup")
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			toolset.Annotations = map[string]string{skipSandboxCleanupAnnotation: "true"}
+			Expect(k8sClient.Update(ctx, &toolset)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(And(
+				ContainSubstring("Warning SandboxCleanupSkipped"),
+				ContainSubstring("app.kubernetes.io/managed-by=mcp-lifecycle-operator,app.kubernetes.io/component=code-mode-execution,"+
+					"mcp.x-k8s.io/toolset="+name+",mcp.x-k8s.io/toolset-namespace="+toolsetTestNamespace),
+			)))
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(MatchError(apierrors.IsNotFound, "toolset released"))
+			Expect(k8sClient.Get(ctx, disp, &corev1.ServiceAccount{})).To(MatchError(apierrors.IsNotFound, "account removed"))
+		})
+
+		It("honors the escape hatch only after a cleanup attempt failed, and deletes the running Job", func() {
+			const name = "skipped-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "skipped-backend")
+			disp := dispatcherKey(name)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
+			Expect(readyCondition(key)).To(HaveField("Reason", ReasonCleanupInProgress))
+
+			By("ignoring the annotation while the first attempt runs")
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			toolset.Annotations = map[string]string{skipSandboxCleanupAnnotation: "true"}
+			Expect(k8sClient.Update(ctx, &toolset)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive())
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			Expect(job.DeletionTimestamp.IsZero()).To(BeTrue())
+
+			By("releasing once an earlier attempt has failed")
+			var account corev1.ServiceAccount
+			Expect(k8sClient.Get(ctx, disp, &account)).To(Succeed())
+			account.Annotations[cleanupAttemptsAnnotation] = "1"
+			Expect(k8sClient.Update(ctx, &account)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("keeping the finalizer and the attempt count until the Job pods stop")
+			Expect(recorder.Events).NotTo(Receive())
+			Expect(readyCondition(key).Message).To(ContainSubstring("waiting for the pods of cleanup Job"))
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			Expect(job.DeletionTimestamp.IsZero()).To(BeFalse())
+			Expect(job.Finalizers).To(ContainElement(metav1.FinalizerDeleteDependents), "foreground deletion")
+			Expect(k8sClient.Get(ctx, disp, &corev1.ServiceAccount{})).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive())
+			Expect(readyCondition(key)).NotTo(BeNil())
+
+			finishTestForegroundDeletion(ctx, disp, &batchv1.Job{})
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Warning SandboxCleanupSkipped")))
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(MatchError(apierrors.IsNotFound, "toolset released"))
+			Expect(k8sClient.Get(ctx, disp, &corev1.ServiceAccount{})).To(MatchError(apierrors.IsNotFound, "account removed"))
+		})
+
+		It("does not honor the escape hatch on a stale CleanupBlocked condition", func() {
+			const name = "unblocked-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "unblocked-backend")
+			disp := dispatcherKey(name)
+			Expect(k8sClient.Delete(ctx, ensureOpenShellConfig(ctx))).To(Succeed())
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Warning CleanupBlocked")))
+
+			ensureOpenShellConfig(ctx)
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			toolset.Annotations = map[string]string{skipSandboxCleanupAnnotation: "true"}
+			Expect(k8sClient.Update(ctx, &toolset)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
+			Expect(readyCondition(key)).To(HaveField("Reason", ReasonCleanupInProgress))
+			Expect(k8sClient.Get(ctx, disp, &batchv1.Job{})).To(Succeed())
+		})
+
+		It("does not honor the escape hatch on a stale CleanupBlocked condition while a Job runs", func() {
+			const name = "blocked-running-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "blocked-running-backend")
+			disp := dispatcherKey(name)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
+			secret := ensureOpenShellConfig(ctx)
+			DeferCleanup(func() { ensureOpenShellConfig(ctx) })
+			Expect(k8sClient.Delete(ctx, secret)).To(Succeed())
+
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+				Type: ConditionTypeReady, Status: metav1.ConditionFalse, Reason: ReasonCleanupBlocked, Message: "stale",
+			})
+			Expect(k8sClient.Status().Update(ctx, &toolset)).To(Succeed())
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			toolset.Annotations = map[string]string{skipSandboxCleanupAnnotation: "true"}
+			Expect(k8sClient.Update(ctx, &toolset)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			Expect(job.DeletionTimestamp.IsZero()).To(BeTrue(), "a started Job is not skipped")
+			Expect(readyCondition(key)).To(HaveField("Reason", ReasonCleanupInProgress))
+		})
+
+		It("does not honor the escape hatch on the attempt count of a foreign ServiceAccount", func() {
+			const name = "foreign-account-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "foreign-account-backend")
+			disp := dispatcherKey(name)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
+
+			var account corev1.ServiceAccount
+			Expect(k8sClient.Get(ctx, disp, &account)).To(Succeed())
+			account.Annotations[labelToolset] = "another-toolset"
+			account.Annotations[cleanupAttemptsAnnotation] = "1"
+			Expect(k8sClient.Update(ctx, &account)).To(Succeed())
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			toolset.Annotations = map[string]string{skipSandboxCleanupAnnotation: "true"}
+			Expect(k8sClient.Update(ctx, &toolset)).To(Succeed())
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive())
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			Expect(job.DeletionTimestamp.IsZero()).To(BeTrue(), "the running Job is not skipped")
+			Expect(readyCondition(key)).To(HaveField("Reason", ReasonCleanupInProgress))
+		})
+
+		It("repairs the condition of a running Job and reports a late success as cleanup, not a skip", func() {
+			const name = "late-success-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "late-success-backend")
+			disp := dispatcherKey(name)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
+
+			By("restoring CleanupInProgress when the status write after creating the Job was lost")
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			meta.SetStatusCondition(&toolset.Status.Conditions, metav1.Condition{
+				Type: ConditionTypeReady, Status: metav1.ConditionFalse, Reason: ReasonCleanupRetrying, Message: "stale",
+			})
+			Expect(k8sClient.Status().Update(ctx, &toolset)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(readyCondition(key)).To(HaveField("Reason", ReasonCleanupInProgress))
+
+			By("finishing a Job that succeeded after the skip annotation was set")
+			var account corev1.ServiceAccount
+			Expect(k8sClient.Get(ctx, disp, &account)).To(Succeed())
+			account.Annotations[cleanupAttemptsAnnotation] = "1"
+			Expect(k8sClient.Update(ctx, &account)).To(Succeed())
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			now := metav1.Now()
+			job.Status.StartTime = &now
+			job.Status.Conditions = []batchv1.JobCondition{
+				{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue},
+			}
+			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			toolset.Annotations = map[string]string{skipSandboxCleanupAnnotation: "true"}
+			Expect(k8sClient.Update(ctx, &toolset)).To(Succeed())
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			Expect(job.DeletionTimestamp.IsZero()).To(BeTrue(), "a Job that met its success criteria is not skipped")
+			job.Status.CompletionTime = &now
+			job.Status.Succeeded = 1
+			job.Status.Conditions = append(job.Status.Conditions, batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue})
+			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+			for range 2 {
+				_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobSucceeded")))
+			finishTestForegroundDeletion(ctx, disp, &batchv1.Job{})
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive(), "no SandboxCleanupSkipped event")
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(MatchError(apierrors.IsNotFound, "toolset released"))
+		})
+
+		It("counts a failed Job once when deleting it fails", func() {
+			const name = "dedup-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "dedup-backend")
+			disp := dispatcherKey(name)
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Normal CleanupJobCreated")))
+			job := &batchv1.Job{}
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			job.Status.StartTime = new(metav1.Now())
+			job.Status.Conditions = []batchv1.JobCondition{
+				{Type: batchv1.JobFailureTarget, Status: corev1.ConditionTrue},
+				{Type: batchv1.JobFailed, Status: corev1.ConditionTrue},
+			}
+			Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+
+			failing := &failJobDeleteClient{Client: r.Client, failures: 1}
+			r.Client = failing
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).To(HaveOccurred())
+			Expect(recorder.Events).NotTo(Receive())
+			Expect(k8sClient.Get(ctx, disp, job)).To(Succeed())
+			Expect(job.DeletionTimestamp.IsZero()).To(BeTrue(), "the counted Job is still present")
+
+			_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("attempt 1 of 5 failed and will be retried")))
+			var account corev1.ServiceAccount
+			Expect(k8sClient.Get(ctx, disp, &account)).To(Succeed())
+			Expect(account.Annotations).To(HaveKeyWithValue(cleanupAttemptsAnnotation, "1"))
+		})
+
+		It("deletes the dispatcher NetworkPolicy when the escape hatch releases the toolset", func() {
+			const name = "skipped-netpol-toolset"
+			r, recorder, key := deletedProvisionedToolset(name, "skipped-netpol-backend")
+			disp := dispatcherKey(name)
+			Expect(k8sClient.Get(ctx, disp, &networkingv1.NetworkPolicy{})).To(Succeed(), "policy outlives the Deployment")
+
+			var account corev1.ServiceAccount
+			Expect(k8sClient.Get(ctx, disp, &account)).To(Succeed())
+			account.Annotations[cleanupAttemptsAnnotation] = "1"
+			Expect(k8sClient.Update(ctx, &account)).To(Succeed())
+			var toolset mcpv1alpha1.MCPToolset
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(Succeed())
+			toolset.Annotations = map[string]string{skipSandboxCleanupAnnotation: "true"}
+			Expect(k8sClient.Update(ctx, &toolset)).To(Succeed())
+
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(recorder.Events).To(Receive(ContainSubstring("Warning SandboxCleanupSkipped")))
+			Expect(k8sClient.Get(ctx, key, &toolset)).To(MatchError(apierrors.IsNotFound, "toolset released"))
+			Expect(k8sClient.Get(ctx, disp, &networkingv1.NetworkPolicy{})).To(MatchError(apierrors.IsNotFound, "no orphaned policy"))
+			Expect(k8sClient.Get(ctx, disp, &corev1.ServiceAccount{})).To(MatchError(apierrors.IsNotFound, "account removed"))
 		})
 
 		It("does not remove an unrelated Job for a toolset that never provisioned a dispatcher", func() {
