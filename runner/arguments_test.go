@@ -118,11 +118,6 @@ func TestNestedProxyToolArgumentsOnTheWire(t *testing.T) {
 			})()`,
 			want: `{"a":{"inner":{"v":1}},"b":[{"v":1}]}`,
 		},
-		{
-			name: "Set with proxy",
-			args: "{s: new Set([1, new Proxy({x: 1}, {})])}",
-			want: `{"s":[1,{"x":1}]}`,
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caller, received := newEchoBackend(t)
@@ -175,13 +170,13 @@ func TestInvalidNestedToolArgumentsAreCatchableScriptErrors(t *testing.T) {
 			name:    "self-referencing Set",
 			setup:   "var s = new Set(); s.add(s);",
 			args:    "{s: s}",
-			message: "arguments for ops/scale must not contain a cycle",
+			message: "arguments for ops/scale must not contain a Set",
 		},
 		{
 			name:    "self-referencing Set in proxy",
 			setup:   "var s = new Set(); s.add(s);",
 			args:    "{spec: new Proxy({s: s}, {})}",
-			message: "arguments for ops/scale must not contain a cycle",
+			message: "arguments for ops/scale must not contain a Set",
 		},
 		{
 			name:    "self-referencing Map",
@@ -210,17 +205,38 @@ func TestInvalidNestedToolArgumentsAreCatchableScriptErrors(t *testing.T) {
 		{
 			name:    "NaN",
 			args:    "{replicas: NaN}",
-			message: "arguments for ops/scale are not JSON-serializable",
+			message: "arguments for ops/scale must not contain NaN or Infinity",
 		},
 		{
 			name:    "Infinity",
 			args:    "{replicas: [Infinity]}",
-			message: "arguments for ops/scale are not JSON-serializable",
+			message: "arguments for ops/scale must not contain NaN or Infinity",
 		},
 		{
 			name:    "nested function",
 			args:    "{fn: function () {}}",
-			message: "arguments for ops/scale are not JSON-serializable",
+			message: "arguments for ops/scale must not contain a function",
+		},
+		{
+			name:    "Set",
+			args:    "{s: new Set([1, new Proxy({x: 1}, {})])}",
+			message: "arguments for ops/scale must not contain a Set",
+		},
+		{
+			name:    "Set proxy",
+			args:    "{s: new Proxy(new Set([1]), {})}",
+			message: "arguments for ops/scale must not contain a Set",
+		},
+		{
+			name:    "Date proxy",
+			args:    "{d: new Proxy(new Date(0), {})}",
+			message: "arguments for ops/scale must not contain a Proxy of a Date",
+		},
+		{
+			name:    "revoked nested proxy",
+			setup:   "var r = Proxy.revocable({}, {}); r.revoke();",
+			args:    "{spec: r.proxy}",
+			message: "arguments for ops/scale must not contain a revoked Proxy",
 		},
 		{
 			name:    "nested Promise",
@@ -419,9 +435,17 @@ func TestInvalidResultIsScriptError(t *testing.T) {
 		{"return {m: new Map([['a', 1]])};", "result must not contain a Map"},
 		{"var m = new Map(); m.set('self', m); return {m: m};", "result must not contain a Map"},
 		{"var m = new Map(); m.set('self', m); return new Proxy({m: m}, {});", "result must not contain a Map"},
-		{"var s = new Set(); s.add(s); return [s];", "result must not contain a cycle"},
+		{"var s = new Set(); s.add(s); return [s];", "result must not contain a Set"},
 		{"function deeper() { return {get next() { return deeper(); }}; } return deeper();",
 			"result is nested more than 9000 levels deep"},
+		{"return function () {};", "result must not contain a function"},
+		{"return [1, function () {}];", "result must not contain a function"},
+		{"return {f: new Proxy(function () {}, {})};", "result must not contain a function"},
+		{"return {n: NaN};", "result must not contain NaN or Infinity"},
+		{"return [-Infinity];", "result must not contain NaN or Infinity"},
+		{"return new Set([1]);", "result must not contain a Set"},
+		{"return {s: new Proxy(new Set([1]), {})};", "result must not contain a Set"},
+		{"return new Proxy(new Date(0), {});", "result must not contain a Proxy of a Date"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			_, err := runEngine(t, &fakeCaller{}, nil, tc.code, 5*time.Second)
@@ -441,7 +465,7 @@ func TestToolResultsAreScriptObjects(t *testing.T) {
 	}{
 		// Assigning to a tool result does not export the assigned value.
 		{"var r = tools.ops.get({}); var s = new Set(); s.add(s); r.x = s; " +
-			"try { tools.ops.put(r); } catch (e) { return e.message; }", "arguments for ops/put must not contain a cycle"},
+			"try { tools.ops.put(r); } catch (e) { return e.message; }", "arguments for ops/put must not contain a Set"},
 		{"var r = tools.ops.get({}); return r.spec === r.spec;", true},
 	} {
 		t.Run(tc.code, func(t *testing.T) {

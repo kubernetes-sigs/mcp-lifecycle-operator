@@ -293,8 +293,9 @@ func TestRunEmitsErrorForUnserializableResult(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
 		t.Fatalf("decode envelope: %v (%q)", err, buf.String())
 	}
-	if decoded.Result != nil || decoded.Error == nil || decoded.Error.Type != ErrorTypeBackend {
-		t.Fatalf("envelope = %+v, want only a BackendError", decoded)
+	if decoded.Result != nil || decoded.Error == nil || decoded.Error.Type != ErrorTypeScript ||
+		decoded.Error.Message != "result must not contain a function" {
+		t.Fatalf("envelope = %+v, want only a ScriptError for the function", decoded)
 	}
 }
 

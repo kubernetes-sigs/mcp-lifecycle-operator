@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -67,25 +68,47 @@ func main() {
 	}
 
 	// Env-var mode: local/standalone runs and the existing test path.
-	env := runnerEnv{
-		endpoints:     os.Getenv(codemode.EnvEndpoints),
-		code:          os.Getenv(codemode.EnvCode),
-		timeout:       os.Getenv(codemode.EnvTimeoutSeconds),
-		discoverTools: discoverTools,
-		discoverTool:  discoverTool,
+	env, err := envFromEnviron(os.LookupEnv)
+	if err != nil {
+		writeEnvelope(os.Stdout, errorEnvelope(backendError("reading the environment: %v", err)))
+		return
 	}
-
 	env.run(context.Background(), os.Stdout)
 }
 
-// envFromDir reads the required code file and the optional endpoints and timeout
-// files. Absent optional files read as empty, matching unset environment variables.
+// envFromEnviron reads the inputs of env-var mode. As in file-input mode, a
+// script run requires the code; an unset code variable is an error, while an
+// empty one is an empty script. Tool discovery runs without code. Unset
+// endpoints and timeout variables read as empty.
+func envFromEnviron(lookup func(string) (string, bool)) (runnerEnv, error) {
+	get := func(name string) string {
+		value, _ := lookup(name)
+		return value
+	}
+	env := runnerEnv{
+		endpoints:     get(codemode.EnvEndpoints),
+		timeout:       get(codemode.EnvTimeoutSeconds),
+		discoverTools: get(codemode.EnvDiscoverTools),
+		discoverTool:  get(codemode.EnvDiscoverTool),
+	}
+	code, ok := lookup(codemode.EnvCode)
+	if !ok && env.discoverTools == "" {
+		return runnerEnv{}, fmt.Errorf("%s is not set", codemode.EnvCode)
+	}
+	env.code = code
+	return env, nil
+}
+
+// envFromDir reads the required code and endpoints files and the optional
+// timeout file. The executor always writes the endpoints file, so a missing one
+// means the inputs are incomplete. An absent timeout file reads as empty,
+// matching an unset environment variable.
 func envFromDir(dir string) (runnerEnv, error) {
 	code, err := os.ReadFile(filepath.Join(dir, fileNameCode))
 	if err != nil {
 		return runnerEnv{}, err
 	}
-	endpoints, err := readOptionalInputFile(dir, fileNameEndpoints)
+	endpoints, err := os.ReadFile(filepath.Join(dir, fileNameEndpoints))
 	if err != nil {
 		return runnerEnv{}, err
 	}
@@ -93,7 +116,7 @@ func envFromDir(dir string) (runnerEnv, error) {
 	if err != nil {
 		return runnerEnv{}, err
 	}
-	return runnerEnv{endpoints: endpoints, code: string(code), timeout: timeout}, nil
+	return runnerEnv{endpoints: string(endpoints), code: string(code), timeout: timeout}, nil
 }
 
 // readOptionalInputFile reads dir/name, treating a missing file as empty.

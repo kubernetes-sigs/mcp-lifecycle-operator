@@ -24,6 +24,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/internal/codemode"
@@ -123,9 +124,9 @@ func TestEnvFromDirMatchesEnvPath(t *testing.T) {
 	}
 }
 
-func TestEnvFromDirOptionalFilesAbsent(t *testing.T) {
+func TestEnvFromDirTimeoutAbsent(t *testing.T) {
 	for _, code := range []string{"return 1", ""} {
-		dir := writeInputDir(t, map[string]*string{fileNameCode: &code})
+		dir := writeInputDir(t, map[string]*string{fileNameCode: &code, fileNameEndpoints: new("")})
 		got, err := envFromDir(dir)
 		if err != nil {
 			t.Fatalf("envFromDir with code %q: %v", code, err)
@@ -133,6 +134,51 @@ func TestEnvFromDirOptionalFilesAbsent(t *testing.T) {
 		if want := (runnerEnv{code: code}); got != want {
 			t.Errorf("envFromDir = %+v, want %+v", got, want)
 		}
+	}
+}
+
+func TestEnvFromDirMissingEndpoints(t *testing.T) {
+	dir := writeInputDir(t, map[string]*string{fileNameCode: new("return 1")})
+
+	_, err := envFromDir(dir)
+	var pathErr *os.PathError
+	if !errors.Is(err, os.ErrNotExist) || !errors.As(err, &pathErr) || pathErr.Path != filepath.Join(dir, fileNameEndpoints) {
+		t.Fatalf("envFromDir error = %v, want missing %s file", err, fileNameEndpoints)
+	}
+}
+
+func TestEnvFromEnviron(t *testing.T) {
+	lookup := func(vars map[string]string) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			value, ok := vars[name]
+			return value, ok
+		}
+	}
+
+	got, err := envFromEnviron(lookup(map[string]string{
+		codemode.EnvCode:           "return 1",
+		codemode.EnvEndpoints:      "[]",
+		codemode.EnvTimeoutSeconds: "5",
+	}))
+	if want := (runnerEnv{code: "return 1", endpoints: "[]", timeout: "5"}); err != nil || got != want {
+		t.Fatalf("envFromEnviron = %+v, %v; want %+v", got, err, want)
+	}
+
+	// An empty script is valid, as is an empty code file.
+	if got, err := envFromEnviron(lookup(map[string]string{codemode.EnvCode: ""})); err != nil || got != (runnerEnv{}) {
+		t.Fatalf("envFromEnviron with empty code = %+v, %v; want an empty script", got, err)
+	}
+
+	// An unset code variable is an error, as is a missing code file.
+	if _, err := envFromEnviron(lookup(map[string]string{codemode.EnvEndpoints: "[]"})); err == nil ||
+		!strings.Contains(err.Error(), codemode.EnvCode) {
+		t.Fatalf("envFromEnviron without code: error %v; want one naming %s", err, codemode.EnvCode)
+	}
+
+	// Tool discovery runs without code.
+	got, err = envFromEnviron(lookup(map[string]string{codemode.EnvDiscoverTools: "1", codemode.EnvDiscoverTool: "get"}))
+	if want := (runnerEnv{discoverTools: "1", discoverTool: "get"}); err != nil || got != want {
+		t.Fatalf("envFromEnviron for discovery = %+v, %v; want %+v", got, err, want)
 	}
 }
 
