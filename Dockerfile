@@ -134,7 +134,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o /o
 # decode the script and sleep to keep the sandbox alive, so the runner image
 # uses a UBI base instead of distroless. The tag is pinned like the other base
 # images, and Dependabot keeps it current.
-FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9-1797914194 AS runner
+FROM registry.access.redhat.com/ubi9/ubi-minimal:1798011059 AS runner
 COPY --from=runner-builder /out/runner /usr/local/bin/runner
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/runner"]
