@@ -53,9 +53,9 @@ type MCPGatewayBindingStatus struct {
 
 	// IngressSources are the sources the gateway uses to reach the MCP server
 	// (e.g. the gateway's data-plane pods and, for brokered gateways, the broker),
-	// set by the integration controller. Under the operator's restricted
-	// NetworkPolicy posture they are admitted to the MCP server port unless the
-	// MCPServer sets spec.network.ingressFrom.
+	// set by the integration controller. They are admitted to the MCP server port
+	// under the restricted posture, and under the open posture when
+	// spec.network.ingressFrom is set.
 	// +listType=atomic
 	// +optional
 	IngressSources []networkingv1.NetworkPolicyPeer `json:"ingressSources,omitempty"`

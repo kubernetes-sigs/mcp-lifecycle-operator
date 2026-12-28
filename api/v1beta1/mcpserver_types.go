@@ -396,19 +396,19 @@ type RuntimeConfig struct {
 
 // NetworkConfig defines network policies for the MCP server pod.
 type NetworkConfig struct {
-	// IngressFrom restricts which sources can reach the MCP server port.
+	// IngressFrom lists sources that can reach the MCP server port, in addition
+	// to the operator controller pods, the sources a gateway reports on the
+	// MCPGatewayBinding, and Code Mode clients when a toolset lists this server.
+	// Those peers are included under both the "open" and "restricted" postures.
 	// Uses standard Kubernetes NetworkPolicyPeer selectors (podSelector,
 	// namespaceSelector, ipBlock).
-	// When empty, the source is governed by the operator's default NetworkPolicy
+	// When empty, ingress is governed by the operator's default NetworkPolicy
 	// posture: under the "open" posture (the default) any pod in the cluster can
 	// reach the MCP server, while under the "restricted" posture the
-	// operator-generated policy denies ingress by default. That deny only takes
-	// effect where a NetworkPolicy-enforcing network plugin is installed, and it is
-	// unioned with any other NetworkPolicy selecting the same pod, so another policy
-	// may still admit traffic. Under "restricted" this field must include peers
-	// matching the operator pods and each required gateway source; otherwise, where
-	// the policy is enforced, the operator handshake cannot reach the server, so it
-	// never becomes Verified and its address is not published.
+	// operator-generated policy denies ingress by default except for those
+	// derived peers. That deny only takes effect where a NetworkPolicy-enforcing
+	// network plugin is installed, and it is unioned with any other NetworkPolicy
+	// selecting the same pod, so another policy may still admit traffic.
 	// +optional
 	IngressFrom []networkingv1.NetworkPolicyPeer `json:"ingressFrom,omitempty"`
 

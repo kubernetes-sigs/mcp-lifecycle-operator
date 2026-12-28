@@ -64,7 +64,7 @@ type CodeModeNetworkConfig struct {
 }
 
 // codeModeIngressPeers returns the ingress peers that let Code Mode reach an
-// MCP server under the restricted default ingress posture. Two clients call
+// MCP server. Two clients call
 // the server of an MCPToolset: the toolset's dispatcher, for live tool
 // discovery, and the runner in the OpenShell execution sandbox, for the tool
 // calls of a script.
@@ -90,17 +90,14 @@ type CodeModeNetworkConfig struct {
 // A toolset without a running dispatcher has no pods that its dispatcher peer
 // could select.
 //
-// It returns nil when the posture is not restricted, Code Mode is disabled, or
-// the server declares its own ingress sources, which are always honored and
-// must then list every client.
+// The peers are returned under the restricted posture, and under the open
+// posture when IngressFrom is set. The result is nil when the open posture has
+// an empty IngressFrom, or when Code Mode is disabled.
 func (r *MCPServerReconciler) codeModeIngressPeers(
 	ctx context.Context,
 	mcpServer *mcpv1.MCPServer,
 ) ([]networkingv1.NetworkPolicyPeer, error) {
-	if r.NetworkPolicyDefaultPosture != PostureRestricted || !r.CodeMode.Enabled || r.CodeMode.DispatcherNamespace == "" {
-		return nil, nil
-	}
-	if mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.IngressFrom) > 0 {
+	if !r.CodeMode.Enabled || r.CodeMode.DispatcherNamespace == "" || !admitsDerivedIngressPeers(r.NetworkPolicyDefaultPosture, mcpServer) {
 		return nil, nil
 	}
 
