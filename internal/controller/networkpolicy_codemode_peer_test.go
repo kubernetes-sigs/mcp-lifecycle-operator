@@ -116,13 +116,24 @@ func TestCodeModeIngressPeers(t *testing.T) {
 			objects:  []client.Object{toolset("ops", "other")},
 		},
 		{
-			name:     "explicit IngressFrom takes precedence",
+			name:     "explicit IngressFrom is merged with the Code Mode peers",
 			posture:  PostureRestricted,
 			codeMode: enabled,
 			server: postureTestServer("backend", &mcpv1.NetworkConfig{
 				IngressFrom: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
 			}),
 			objects: []client.Object{toolset("ops", "backend")},
+			want:    append([]networkingv1.NetworkPolicyPeer{dispatcherPeer("ops")}, supervisorPeers...),
+		},
+		{
+			name:     "open posture with IngressFrom returns the Code Mode peers",
+			posture:  PostureOpen,
+			codeMode: enabled,
+			server: postureTestServer("backend", &mcpv1.NetworkConfig{
+				IngressFrom: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
+			}),
+			objects: []client.Object{toolset("ops", "backend")},
+			want:    append([]networkingv1.NetworkPolicyPeer{dispatcherPeer("ops")}, supervisorPeers...),
 		},
 		{
 			name:     "admits the dispatcher of every listing toolset and the OpenShell supervisors once",

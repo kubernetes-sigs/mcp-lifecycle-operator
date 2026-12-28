@@ -93,7 +93,7 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 		}
 	})
 
-	It("should honor IngressFrom unchanged under restricted posture", func() {
+	It("should merge IngressFrom with the operator peer under restricted posture", func() {
 		mcpServer := newTestMCPServer("test-netpol-restricted-ingress")
 		mcpServer.Spec.Network = &mcpv1.NetworkConfig{
 			IngressFrom: []networkingv1.NetworkPolicyPeer{
@@ -109,12 +109,6 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 			_ = k8sClient.Delete(ctx, mcpServer)
 		}()
 
-		// Configure operator identity so this exercises the realistic restricted
-		// case where a self-peer could be derived, and guards that it still does
-		// not leak into the final policy when the server declares its own source:
-		// a regression in the derived-peer suppression would surface here as a
-		// second From peer (the isolated operatorIngressFrom guard is covered by
-		// the unit test).
 		reconciler := restrictedReconciler()
 		reconciler.OperatorNamespace = "mcp-operator-system"
 		reconciler.OperatorPodLabels = map[string]string{"control-plane": "controller-manager"}
@@ -126,12 +120,16 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 			Namespace: "default",
 		}, netpol)).To(Succeed())
 
-		By("Verifying only the declared source is honored (no derived operator peer) with the server port")
+		By("Verifying the declared source is followed by the operator peer")
 		Expect(netpol.Spec.Ingress).To(HaveLen(1))
-		Expect(netpol.Spec.Ingress[0].From).To(HaveLen(1))
+		Expect(netpol.Spec.Ingress[0].From).To(HaveLen(2))
 		Expect(netpol.Spec.Ingress[0].From[0].NamespaceSelector).NotTo(BeNil())
 		Expect(netpol.Spec.Ingress[0].From[0].NamespaceSelector.MatchLabels).To(
 			HaveKeyWithValue("mcp-client", "true"))
+		Expect(netpol.Spec.Ingress[0].From[1].NamespaceSelector.MatchLabels).To(
+			HaveKeyWithValue(namespaceNameLabel, "mcp-operator-system"))
+		Expect(netpol.Spec.Ingress[0].From[1].PodSelector.MatchLabels).To(
+			HaveKeyWithValue("control-plane", "controller-manager"))
 		Expect(netpol.Spec.Ingress[0].Ports).To(HaveLen(1))
 		Expect(netpol.Spec.Ingress[0].Ports[0].Port.IntValue()).To(Equal(8080))
 		Expect(*netpol.Spec.Ingress[0].Ports[0].Protocol).To(Equal(corev1.ProtocolTCP))
@@ -293,5 +291,95 @@ var _ = Describe("MCPServer Controller - NetworkPolicy Restricted Posture (ingre
 		}
 		Expect(operatorAdmitted).To(BeTrue(), "operator pod peer must be present")
 		Expect(gatewayAdmitted).To(BeTrue(), "gateway namespace peer must be present")
+	})
+
+	It("should merge IngressFrom with the operator and gateway peers", func() {
+		reconciler := restrictedReconciler()
+		reconciler.OperatorNamespace = "mcp-operator-system"
+		reconciler.OperatorPodLabels = map[string]string{"control-plane": "controller-manager"}
+
+		mcpServer := newTestMCPServer("test-netpol-ingressfrom-merge")
+		mcpServer.Spec.Gateway = &mcpv1.GatewaySpec{Provider: "httproute", ConfigRef: "gw-cfg-merge"}
+		mcpServer.Spec.Network = &mcpv1.NetworkConfig{
+			IngressFrom: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "client"}}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, mcpServer)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, mcpServer) }()
+		binding := createReportedBinding(mcpServer, NamespaceNamePeer("gateway-system"))
+		defer func() { _ = k8sClient.Delete(ctx, binding) }()
+
+		Expect(reconciler.reconcileNetworkPolicy(ctx, mcpServer)).To(Succeed())
+
+		netpol := &networkingv1.NetworkPolicy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{
+			Name:      "test-netpol-ingressfrom-merge",
+			Namespace: "default",
+		}, netpol)).To(Succeed())
+
+		Expect(netpol.Spec.Ingress).To(HaveLen(1))
+		Expect(netpol.Spec.Ingress[0].From).To(HaveLen(3))
+		Expect(netpol.Spec.Ingress[0].From[0].PodSelector.MatchLabels).To(HaveKeyWithValue("app", "client"))
+		Expect(netpol.Spec.Ingress[0].From[1].PodSelector.MatchLabels).To(HaveKeyWithValue("control-plane", "controller-manager"))
+		Expect(netpol.Spec.Ingress[0].From[2].NamespaceSelector.MatchLabels).To(
+			HaveKeyWithValue(namespaceNameLabel, "gateway-system"))
+	})
+})
+
+var _ = Describe("MCPServer Controller - NetworkPolicy Open Posture ingress merge", func() {
+	ctx := context.Background()
+
+	openReconciler := func() *MCPServerReconciler {
+		return &MCPServerReconciler{
+			Client:                      k8sClient,
+			Scheme:                      k8sClient.Scheme(),
+			APIReader:                   k8sClient,
+			NetworkPolicyDefaultPosture: PostureOpen,
+			OperatorNamespace:           "mcp-operator-system",
+			OperatorPodLabels:           map[string]string{"control-plane": "controller-manager"},
+		}
+	}
+
+	It("should keep a port-only rule when IngressFrom is empty", func() {
+		mcpServer := newTestMCPServer("test-netpol-open-empty")
+		Expect(k8sClient.Create(ctx, mcpServer)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, mcpServer) }()
+
+		Expect(openReconciler().reconcileNetworkPolicy(ctx, mcpServer)).To(Succeed())
+
+		netpol := &networkingv1.NetworkPolicy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{
+			Name:      "test-netpol-open-empty",
+			Namespace: "default",
+		}, netpol)).To(Succeed())
+		Expect(netpol.Spec.Ingress).To(HaveLen(1))
+		Expect(netpol.Spec.Ingress[0].From).To(BeEmpty())
+	})
+
+	It("should merge IngressFrom with the operator peer", func() {
+		mcpServer := newTestMCPServer("test-netpol-open-merge")
+		mcpServer.Spec.Network = &mcpv1.NetworkConfig{
+			IngressFrom: []networkingv1.NetworkPolicyPeer{
+				{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "client"}}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, mcpServer)).To(Succeed())
+		defer func() { _ = k8sClient.Delete(ctx, mcpServer) }()
+
+		Expect(openReconciler().reconcileNetworkPolicy(ctx, mcpServer)).To(Succeed())
+
+		netpol := &networkingv1.NetworkPolicy{}
+		Expect(k8sClient.Get(ctx, client.ObjectKey{
+			Name:      "test-netpol-open-merge",
+			Namespace: "default",
+		}, netpol)).To(Succeed())
+		Expect(netpol.Spec.Ingress).To(HaveLen(1))
+		Expect(netpol.Spec.Ingress[0].From).To(HaveLen(2))
+		Expect(netpol.Spec.Ingress[0].From[0].PodSelector.MatchLabels).To(HaveKeyWithValue("app", "client"))
+		Expect(netpol.Spec.Ingress[0].From[1].NamespaceSelector.MatchLabels).To(
+			HaveKeyWithValue(namespaceNameLabel, "mcp-operator-system"))
+		Expect(netpol.Spec.Ingress[0].From[1].PodSelector.MatchLabels).To(
+			HaveKeyWithValue("control-plane", "controller-manager"))
 	})
 })

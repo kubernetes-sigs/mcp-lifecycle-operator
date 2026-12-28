@@ -48,39 +48,27 @@ func NamespaceNamePeer(namespace string) networkingv1.NetworkPolicyPeer {
 	}
 }
 
-// gatewayIngressPeers returns the ingress peers that keep a gateway-routed
-// MCPServer reachable under the restricted default ingress posture, which would
-// otherwise deny all ingress when the server declares no source of its own.
+// gatewayIngressPeers returns the ingress peers reported on the MCPServer's
+// MCPGatewayBinding status.ingressSources. The binding is owned by the
+// MCPServer, so a status change re-triggers this reconcile.
 //
-// The peers are the ingress sources the gateway integration controller reported
-// in the status of the MCPServer's MCPGatewayBinding, so the operator needs no
-// knowledge of a specific provider. The binding is owned by the MCPServer, so a
-// status change re-triggers this reconcile.
-//
-// It returns a nil peer slice - leaving the deny-by-default behavior intact -
-// whenever no gateway peer applies: the posture is not restricted, the server is
-// not gateway-routed, the server already declares its own ingress sources (which
-// are always honored and must include any gateway source), the binding does not
+// The peers are returned under the restricted posture, and under the open
+// posture when IngressFrom is set. The result is nil when the open posture has
+// an empty IngressFrom, the server is not gateway-routed, the binding does not
 // exist yet or is not controlled by this MCPServer, or the provider has not
-// reported any (valid) ingress source.
+// reported a valid ingress source.
 //
-// A transient failure to read the binding (any error other than NotFound) is
-// returned instead: collapsing it to deny-by-default would overwrite an existing
-// gateway-allowing policy on a read blip, so the caller propagates the error and
-// leaves the current policy unchanged until the next reconcile.
+// A read error other than NotFound is returned. Collapsing it to an empty peer
+// list would drop a gateway source that is already on the policy, so the
+// caller leaves the current policy unchanged until the next reconcile.
 func (r *MCPServerReconciler) gatewayIngressPeers(
 	ctx context.Context,
 	mcpServer *mcpv1.MCPServer,
 ) ([]networkingv1.NetworkPolicyPeer, error) {
-	if r.NetworkPolicyDefaultPosture != PostureRestricted {
+	if !admitsDerivedIngressPeers(r.NetworkPolicyDefaultPosture, mcpServer) {
 		return nil, nil
 	}
 	if mcpServer.Spec.Gateway == nil {
-		return nil, nil
-	}
-	// An explicit ingress source is honored as-is and must already list every
-	// peer that needs to reach the server, including the gateway.
-	if mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.IngressFrom) > 0 {
 		return nil, nil
 	}
 
@@ -113,10 +101,7 @@ func (r *MCPServerReconciler) gatewayIngressPeers(
 		peers = append(peers, *source.DeepCopy())
 	}
 	if len(peers) == 0 {
-		logger.Info(
-			"Restricted posture: gateway reported no ingress sources yet; ingress remains deny-by-default",
-			keyName, mcpServer.Name,
-		)
+		logger.Info("Gateway reported no ingress sources yet", keyName, mcpServer.Name)
 		return nil, nil
 	}
 	return peers, nil

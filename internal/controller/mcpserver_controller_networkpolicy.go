@@ -53,12 +53,10 @@ func (r *MCPServerReconciler) ensureNetworkPolicy(
 ) (*networkingv1.NetworkPolicy, error) {
 	logger := log.FromContext(ctx)
 
-	// Compose the derived restricted-posture ingress peers additively: the
-	// operator's own controller pod (so verification can reach the operand), any
-	// gateway peer, and the Code Mode clients of the MCPToolsets that list the
-	// server. NetworkPolicy "from" peers are OR'ed, so all sources are admitted.
-	// All are nil outside the restricted posture or when the server declares its
-	// own ingress source.
+	// Compose the derived ingress peers: the operator controller pod, the gateway
+	// sources, and the Code Mode clients of MCPToolsets that list the server.
+	// NetworkPolicy "from" peers are OR'ed. defaultIngressRules merges them with
+	// IngressFrom. All are nil under the open posture when IngressFrom is empty.
 	derivedPeers := r.operatorIngressPeers(ctx, mcpServer)
 	gatewayPeers, gwErr := r.gatewayIngressPeers(ctx, mcpServer)
 	if gwErr != nil {
@@ -151,8 +149,8 @@ func (r *MCPServerReconciler) ensureNetworkPolicy(
 // createNetworkPolicy builds the desired operand NetworkPolicy. It is pure (no
 // API access): the caller resolves any derived ingress peers beforehand and
 // passes them in, so the posture-reporting path can rebuild the policy without a
-// client. derivedPeers is nil unless the restricted posture derived at least one
-// source (the operator's own pod, a gateway peer, or both).
+// client. derivedPeers is nil under the open posture when IngressFrom is empty.
+// When IngressFrom is set, those peers are included too.
 func (r *MCPServerReconciler) createNetworkPolicy(
 	mcpServer *mcpv1.MCPServer,
 	derivedPeers []networkingv1.NetworkPolicyPeer,

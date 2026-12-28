@@ -39,8 +39,8 @@ example and guide links below when known.
   listens on a different port.
 - Use the installed controller's network defaults and the
   [production guide](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/blob/main/site-src/operating/production.md) for `spec.network`.
-  An explicit ingress peer list must preserve the paths needed by operator
-  verification and by the intended clients or gateway. Check the selected pods,
+  An explicit ingressFrom is merged with the operator controller pods, reported
+  gateway sources, and Code Mode clients. Check the selected pods,
   namespaces, and ports. Configure any required TLS using the
   [TLS guide](https://github.com/kubernetes-sigs/mcp-lifecycle-operator/blob/main/site-src/operating/tls.md) and the target schema.
 - For gateway exposure, start from the

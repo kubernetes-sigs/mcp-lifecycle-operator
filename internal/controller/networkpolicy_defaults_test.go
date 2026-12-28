@@ -163,6 +163,37 @@ func TestDefaultIngressRules(t *testing.T) {
 	}
 }
 
+// TestDefaultIngressRulesMergesDerivedPeers checks that listed sources are
+// copied and derived peers are appended after them.
+func TestDefaultIngressRulesMergesDerivedPeers(t *testing.T) {
+	userPeer := networkingv1.NetworkPolicyPeer{
+		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "caller"}},
+	}
+	derived := networkingv1.NetworkPolicyPeer{
+		NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "gateway-system"}},
+	}
+	server := &mcpv1.MCPServer{}
+	server.Spec.Config.Port = 8080
+	server.Spec.Network = &mcpv1.NetworkConfig{IngressFrom: []networkingv1.NetworkPolicyPeer{userPeer}}
+
+	got := defaultIngressRules(server, PostureOpen, []networkingv1.NetworkPolicyPeer{derived})
+	if len(got) != 1 || len(got[0].From) != 2 {
+		t.Fatalf("defaultIngressRules() = %#v, want the user peer then the derived peer", got)
+	}
+	if got[0].From[0].PodSelector.MatchLabels["app"] != "caller" {
+		t.Fatalf("first peer = %#v, want the user peer", got[0].From[0])
+	}
+	if got[0].From[1].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "gateway-system" {
+		t.Fatalf("second peer = %#v, want the derived peer", got[0].From[1])
+	}
+
+	got[0].From[0].PodSelector.MatchLabels["app"] = "changed"
+	if server.Spec.Network.IngressFrom[0].PodSelector.MatchLabels["app"] != "caller" {
+		t.Fatalf("defaultIngressRules() aliased IngressFrom; source label is %q",
+			server.Spec.Network.IngressFrom[0].PodSelector.MatchLabels["app"])
+	}
+}
+
 // TestRestrictedPostureReportingComposition verifies that the restricted ingress
 // end-state composes with the informational NetworkPolicyRestricted condition:
 // a deny-by-default ingress (empty ingress rules) must be reported as ingress

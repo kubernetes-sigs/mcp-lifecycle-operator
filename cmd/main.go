@@ -155,11 +155,11 @@ func main() {
 			"env var (true/false) only when this flag is not explicitly provided.")
 	flag.StringVar(&networkPolicyDefaultPosture, "network-policy-default-posture", "open",
 		"Default NetworkPolicy posture applied to a managed workload when a network dimension is left "+
-			"unconfigured. \"open\" keeps the historical default; \"restricted\" denies unconfigured ingress by "+
-			"default. Under \"restricted\", set Spec.Network.IngressFrom to include peers matching the operator "+
-			"pods and each required gateway source; otherwise an enforcing CNI blocks the operator handshake and "+
-			"gateway traffic, so the server never becomes Verified and status.address/ServerReady are not "+
-			"published. Unconfigured egress is left unmanaged. Explicit Spec.Network values are always honored.")
+			"unconfigured. \"open\" keeps the historical default; \"restricted\" denies unconfigured ingress "+
+			"except for the operator controller pod (when its identity is known), reported gateway sources, "+
+			"and Code Mode clients of toolsets that list the server. Spec.Network.IngressFrom is merged with "+
+			"those peers under both postures. Unconfigured egress is left unmanaged. Explicit Spec.Network "+
+			"egress values are honored as specified.")
 	flag.StringVar(&httprouteAllowedGatewayNamespaces, "httproute-allowed-gateway-namespaces", "",
 		"Comma-separated allowlist of namespaces the httproute gateway provider may attach an HTTPRoute to. "+
 			"The gateway namespace and name are supplied by a tenant-controlled ConfigMap and used verbatim as "+
@@ -368,9 +368,9 @@ func main() {
 		ClusterDomain:               clusterDomain,
 		TLSProfile:                  tlsCfg.tlsConfigFunc(),
 		NetworkPolicyDefaultPosture: defaultPosture,
-		// Operator identity for the restricted-posture self ingress peer, so the
-		// MCP verification handshake can reach an operand that declares no ingress
-		// source of its own. These are the controller Deployment's own
+		// Operator identity for the derived ingress peer. The peer is included under
+		// the restricted posture, and under the open posture when
+		// spec.network.ingressFrom is set. These are the controller Deployment's own
 		// selector.matchLabels (config/manager/manager.yaml): Kubernetes forbids
 		// mutating a Deployment selector after creation, so the operator pod is
 		// guaranteed to carry them. The podSelector matches on a label subset, so
@@ -390,8 +390,7 @@ func main() {
 	}
 	if defaultPosture == controller.PostureRestricted && reconciler.OperatorNamespace == "" {
 		setupLog.Info("Restricted NetworkPolicy posture is set but the operator namespace could not be " +
-			"determined; operator verification traffic to operands without an explicit ingress source will " +
-			"be blocked and they may never become Ready")
+			"determined; no operator ingress peer is derived and operands may never become Ready")
 	}
 	if strings.EqualFold(os.Getenv("PROPAGATE_TLS_ENV_VARS"), "true") {
 		reconciler.TLSEnvVars = tlsCfg.envVars()

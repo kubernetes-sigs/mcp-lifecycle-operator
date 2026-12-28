@@ -227,24 +227,18 @@ type MCPServerReconciler struct {
 
 	// NetworkPolicyDefaultPosture selects the default operand NetworkPolicy
 	// content emitted when a network dimension is left unconfigured. The zero
-	// value behaves as PostureOpen, so a reconciler that does not set it keeps
-	// the historical default-open behavior. User-supplied Spec.Network values
-	// are always honored regardless of posture.
+	// value behaves as PostureOpen. IngressFrom is merged with the derived
+	// peers. Egress values are honored as specified.
 	NetworkPolicyDefaultPosture NetworkPolicyDefaultPosture
 
-	// OperatorNamespace is the namespace the operator pod runs in. Under the
-	// restricted posture it is used to derive an ingress peer admitting the
-	// operator's own controller pod, so the MCP verification handshake can reach
-	// an operand that declares no ingress source of its own. Empty when the
-	// namespace cannot be determined, in which case no operator peer is derived.
+	// OperatorNamespace is the namespace the operator pod runs in. It selects
+	// the operator ingress peer under the restricted posture, and under the
+	// open posture when ingressFrom is set. Empty when the namespace cannot be
+	// determined, in which case no operator peer is derived.
 	OperatorNamespace string
 
 	// OperatorPodLabels identifies the operator controller pod within
-	// OperatorNamespace. It narrows the derived operator ingress peer from the
-	// whole operator namespace to the controller pod. Empty means the operator
-	// cannot pin its own identity, so no operator peer is derived (the operand
-	// stays deny-by-default) rather than admitting the whole namespace.
-	// User-supplied Spec.Network values are unaffected.
+	// OperatorNamespace. Empty means no operator peer is derived.
 	OperatorPodLabels map[string]string
 
 	// WebhookEnabled reflects whether the validating admission webhook was

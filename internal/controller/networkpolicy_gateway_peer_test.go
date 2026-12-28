@@ -100,12 +100,12 @@ func TestDefaultIngressRulesGatewayPeer(t *testing.T) {
 			want:         []networkingv1.NetworkPolicyIngressRule{},
 		},
 		{
-			name:         "explicit IngressFrom is honored and the gateway peer is ignored",
+			name:         "explicit IngressFrom is merged with the gateway peer",
 			server:       gatewayServer(&mcpv1.NetworkConfig{IngressFrom: userPeer}),
 			posture:      PostureRestricted,
 			gatewayPeers: peer,
 			want: []networkingv1.NetworkPolicyIngressRule{
-				{Ports: ingressPorts(gatewayServer(nil)), From: userPeer},
+				{Ports: ingressPorts(gatewayServer(nil)), From: append(append([]networkingv1.NetworkPolicyPeer{}, userPeer...), peer...)},
 			},
 		},
 		{
@@ -212,13 +212,22 @@ func TestGatewayIngressPeers(t *testing.T) {
 			want:    nil,
 		},
 		{
-			name:    "explicit IngressFrom takes precedence",
+			name:    "explicit IngressFrom is merged with the reported gateway source",
 			posture: PostureRestricted,
 			server: server(&mcpv1.NetworkConfig{
 				IngressFrom: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
 			}),
 			objects: []client.Object{binding(serverUID, gateway)},
-			want:    nil,
+			want:    []networkingv1.NetworkPolicyPeer{gateway},
+		},
+		{
+			name:    "open posture with IngressFrom returns the reported gateway source",
+			posture: PostureOpen,
+			server: server(&mcpv1.NetworkConfig{
+				IngressFrom: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
+			}),
+			objects: []client.Object{binding(serverUID, gateway)},
+			want:    []networkingv1.NetworkPolicyPeer{gateway},
 		},
 		{
 			name:    "binding does not exist yet",

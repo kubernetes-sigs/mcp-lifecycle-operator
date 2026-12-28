@@ -39,32 +39,20 @@ import (
 	"github.com/kubernetes-sigs/mcp-lifecycle-operator/test/e2e/framework/labels/speed"
 )
 
-// TestNetworkPolicyIngressRestrictionEnforced verifies that an ingress
-// restriction is actually enforced by the cluster CNI (not merely reflected in
-// the generated NetworkPolicy object). The operator's own MCP handshake probe
-// runs from the operator namespace, so an ingress restriction that does not
-// admit that namespace blocks the probe and drives Verified=False, even though
-// the workload itself is healthy (Available=True; kubelet readiness probes are
-// not subject to NetworkPolicy).
+// TestNetworkPolicyIngressRestrictionEnforced verifies that an explicit
+// ingressFrom is merged with the operator controller peer. The listed selector
+// matches no namespace. The generated policy also admits the operator pod, and
+// the handshake reaches the server, so Verified becomes True.
 //
-// It then confirms the recovery path: widening the ingress rule to admit the
-// operator namespace, which also bumps the generation and re-triggers
-// verification, flips Verified back to True. This documents that Verified does
-// not auto-recover once handshake retries are exhausted - a spec change (or
-// operator restart) is required.
-//
-// The structural NetworkPolicy e2e tests only cover the default allow-all
-// policy; this is the only e2e coverage of a *restricted* ingress policy and
-// its effect on the Verified condition.
+// This relies on the CNI preserving the operator pod's namespace and labels for
+// east-west traffic, which holds for kindnet.
 func TestNetworkPolicyIngressRestrictionEnforced(t *testing.T) {
 	t.Parallel()
 
-	// A namespace label that no namespace in the cluster carries, so the
-	// generated ingress rule admits nothing - in particular not the operator
-	// namespace from which the verify probe originates.
+	// A namespace label that no namespace in the cluster carries.
 	const clientNamespaceLabel = "mcp-client"
 
-	feature := features.New("Ingress restriction blocks operator verification and recovers when widened").
+	feature := features.New("Explicit ingressFrom is merged with the operator peer and verification succeeds").
 		WithLabel(category.Label, category.Networking).
 		WithLabel(speed.Label, speed.Slow).
 		Setup(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
@@ -80,9 +68,10 @@ func TestNetworkPolicyIngressRestrictionEnforced(t *testing.T) {
 				}),
 			)
 		}).
-		Assess("generated NetworkPolicy carries the restricted ingress selector", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+		Assess("generated NetworkPolicy merges the listed peer with the operator pod", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
 			server := f.ServerFromContext(ctx)
 			r := cfg.Client().Resources()
+			opRef := f.MustDiscoverOperatorOnce(ctx, cfg, t)
 
 			netpol := &networkingv1.NetworkPolicy{}
 			if err := r.Get(ctx, server.Name, server.Namespace, netpol); err != nil {
@@ -92,70 +81,29 @@ func TestNetworkPolicyIngressRestrictionEnforced(t *testing.T) {
 				t.Fatalf("expected 1 ingress rule, got %d", len(netpol.Spec.Ingress))
 			}
 			from := netpol.Spec.Ingress[0].From
-			if len(from) != 1 || from[0].NamespaceSelector == nil {
-				t.Fatalf("expected a single namespaceSelector ingress peer, got %#v", from)
+			// No gateway and no toolset lists this server, so the peers are the
+			// listed selector and the operator pod.
+			if len(from) != 2 {
+				t.Fatalf("expected 2 ingress peers, got %#v", from)
 			}
-			if got := from[0].NamespaceSelector.MatchLabels[clientNamespaceLabel]; got != "true" {
-				t.Fatalf("expected ingress namespaceSelector {%s: true}, got %v",
-					clientNamespaceLabel, from[0].NamespaceSelector.MatchLabels)
+			if from[0].NamespaceSelector == nil || from[0].NamespaceSelector.MatchLabels[clientNamespaceLabel] != "true" {
+				t.Fatalf("expected the listed namespaceSelector first, got %#v", from[0])
 			}
-			t.Logf("NetworkPolicy %s restricts ingress to namespaces labeled %s=true", netpol.Name, clientNamespaceLabel)
+			op := from[1]
+			if op.NamespaceSelector == nil || op.NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != opRef.Namespace {
+				t.Fatalf("expected operator namespace %q, got %#v", opRef.Namespace, op.NamespaceSelector)
+			}
+			if op.PodSelector == nil ||
+				op.PodSelector.MatchLabels["control-plane"] != "controller-manager" ||
+				op.PodSelector.MatchLabels["app.kubernetes.io/name"] != "mcp-lifecycle-operator" {
+				t.Fatalf("expected the operator pod labels, got %#v", op.PodSelector)
+			}
 			return ctx
 		}).
-		Assess("workload is Available but Verified is False because the probe is blocked", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
+		Assess("verification succeeds through the merged operator peer", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
 			server := f.ServerFromContext(ctx)
 			r := cfg.Client().Resources()
-
-			// The operator's verify handshake, originating from the operator
-			// namespace, is dropped by the ingress rule.
-			f.WaitForMCPServerConditionReason(ctx, t, r, server,
-				mcpcontroller.ConditionTypeVerified, metav1.ConditionFalse, mcpcontroller.ReasonEndpointUnavailable,
-				2*time.Minute)
-
-			// The workload itself stays healthy: kubelet readiness probes bypass
-			// NetworkPolicy, so Available remains True even while the operator's
-			// cross-namespace probe is blocked. Setup already waited for
-			// Available=True; here we assert the two conditions co-occur rather
-			// than waiting again.
-			if err := r.Get(ctx, server.Name, server.Namespace, server); err != nil {
-				t.Fatalf("failed to get MCPServer: %v", err)
-			}
-			if c := f.GetMCPServerCondition(server, mcpcontroller.ConditionTypeAvailable); c == nil || c.Status != metav1.ConditionTrue {
-				t.Fatalf("expected Available=True while Verified=False, got %#v", c)
-			}
-			t.Log("ingress restriction enforced: Available=True, Verified=False (EndpointUnavailable)")
-			return ctx
-		}).
-		Assess("widening ingress to admit the operator namespace restores Verified=True", func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
-			server := f.ServerFromContext(ctx)
-			r := cfg.Client().Resources()
-
-			opRef := f.MustDiscoverOperatorOnce(ctx, cfg, t)
-
-			// Every namespace carries the immutable kubernetes.io/metadata.name
-			// label, so selecting the operator namespace by name admits its
-			// pods without mutating any shared cluster state. This spec change
-			// also bumps the generation, which resets the handshake retry budget
-			// and re-triggers verification - Verified does not self-heal once
-			// retries are exhausted.
-			//
-			// This relies on the CNI preserving the operator pod's namespace
-			// identity for east-west traffic (no SNAT or proxy rewrite of the
-			// source), which holds for kindnet. On a CNI that SNATs pod-to-pod
-			// traffic the widened selector would not match the probe source and
-			// this step would time out.
-			f.UpdateWithRetry(ctx, t, r, server, func(s *mcpv1beta1.MCPServer) {
-				s.Spec.Network.IngressFrom = []networkingv1.NetworkPolicyPeer{
-					{
-						NamespaceSelector: &metav1.LabelSelector{
-							MatchLabels: map[string]string{corev1.LabelMetadataName: opRef.Namespace},
-						},
-					},
-				}
-			})
-
 			f.WaitForMCPServerReconciledAndReady(ctx, t, r, server, 3*time.Minute)
-			t.Logf("verification recovered after admitting operator namespace %q: Verified=True", opRef.Namespace)
 			return ctx
 		}).
 		Teardown(func(ctx context.Context, t *testing.T, cfg *envconf.Config) context.Context {
@@ -325,11 +273,9 @@ func TestNetworkPolicyEgressRestrictionApplied(t *testing.T) {
 // Posture confound: under the restricted default posture the target's own
 // ingress is deny-by-default and would block the probe regardless of the
 // subject's egress. The target is therefore given an explicit ingressFrom that
-// admits the subject's namespace, so the probe is valid under BOTH the open and
-// restricted postures and the subject's egress remains the sole variable. (The
-// operator's own verification probe to the target is then blocked, so the target
-// only reaches Available, not Verified - which is all this test needs: a running,
-// reachable listener.)
+// admits the subject's namespace. The operator peer is merged into that list.
+// The probe is valid under both postures, and the subject's egress remains the
+// variable this test checks. The test only needs a running listener.
 //
 // Like TestNetworkPolicyIngressRestrictionEnforced, this relies on the e2e CNI
 // (kindnet) preserving pod/namespace identity for east-west traffic with no SNAT

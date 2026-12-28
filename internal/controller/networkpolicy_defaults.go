@@ -28,10 +28,10 @@ import (
 )
 
 // NetworkPolicyDefaultPosture selects the operand NetworkPolicy content emitted
-// for an MCPServer that leaves a network dimension unconfigured. It never
-// affects user-supplied Spec.Network values, which are always honored. The empty
-// value is treated as PostureOpen, so a reconciler that does not set it behaves
-// exactly as it did before this option existed.
+// for an MCPServer that leaves a network dimension unconfigured. User-supplied
+// egress values are honored as specified. IngressFrom is merged with the
+// derived operator, gateway, and Code Mode peers. The empty value is treated as
+// PostureOpen, so a reconciler that does not set it behaves as PostureOpen.
 type NetworkPolicyDefaultPosture string
 
 const (
@@ -59,31 +59,44 @@ func ParseDefaultPosture(value string) (NetworkPolicyDefaultPosture, error) {
 	}
 }
 
+// hasExplicitIngressFrom reports whether the server lists ingress sources.
+func hasExplicitIngressFrom(mcpServer *mcpv1.MCPServer) bool {
+	return mcpServer != nil && mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.IngressFrom) > 0
+}
+
+// admitsDerivedIngressPeers reports whether the operator, gateway, and Code
+// Mode peers belong on the operand NetworkPolicy. The restricted posture always
+// admits them. The open posture admits them only when IngressFrom is set, so an
+// empty IngressFrom stays open to any source.
+func admitsDerivedIngressPeers(posture NetworkPolicyDefaultPosture, mcpServer *mcpv1.MCPServer) bool {
+	return posture == PostureRestricted || hasExplicitIngressFrom(mcpServer)
+}
+
 // defaultIngressRules returns the ingress rules for an operand NetworkPolicy.
 //
-// When the MCPServer declares an ingress source (Spec.Network.IngressFrom), that
-// source is honored regardless of posture. When no source is declared:
+// When the MCPServer lists IngressFrom, those peers are copied and derivedPeers
+// are appended. When IngressFrom is empty:
 //   - PostureOpen emits a single rule scoped to the server port with no source
-//     (historical behavior; any source may reach the port).
-//   - PostureRestricted emits no rule (deny-by-default), unless the caller
-//     resolved one or more derived ingress peers (the operator's own pod, a
-//     gateway peer, Code Mode clients, or a combination): then it emits a single port-scoped rule admitting
-//     those peers, so verification and the gateway can still reach the server. It
-//     never fabricates a placeholder source such as an empty peer or a universal
-//     CIDR.
+//     (historical behavior; any source may reach the port). derivedPeers must
+//     be nil in that case: an empty From already admits every source.
+//   - PostureRestricted emits no rule (deny-by-default), unless derivedPeers is
+//     non-empty: then it emits one port-scoped rule admitting those peers. It
+//     never fabricates a placeholder source such as an empty peer or a
+//     universal CIDR.
 //
-// derivedPeers is consulted only under PostureRestricted; it is resolved by the
-// caller (which has API access) and is nil whenever no peer applies.
+// The caller resolves derivedPeers.
 func defaultIngressRules(
 	mcpServer *mcpv1.MCPServer,
 	posture NetworkPolicyDefaultPosture,
 	derivedPeers []networkingv1.NetworkPolicyPeer,
 ) []networkingv1.NetworkPolicyIngressRule {
-	if mcpServer.Spec.Network != nil && len(mcpServer.Spec.Network.IngressFrom) > 0 {
+	if hasExplicitIngressFrom(mcpServer) {
+		from := append([]networkingv1.NetworkPolicyPeer{}, mcpServer.Spec.Network.DeepCopy().IngressFrom...)
+		from = append(from, derivedPeers...)
 		return []networkingv1.NetworkPolicyIngressRule{
 			{
 				Ports: ingressPorts(mcpServer),
-				From:  mcpServer.Spec.Network.DeepCopy().IngressFrom,
+				From:  from,
 			},
 		}
 	}
